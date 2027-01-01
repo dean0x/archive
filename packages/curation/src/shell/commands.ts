@@ -143,7 +143,7 @@ function withFileFacts(p: ProjectRef, report: StatusReport, archive: CommandArch
 /**
  * Report the state of the store: counts by state and type, pending forgets, purge debt, sources gone,
  * promoted-skill notices, parked batches, the review state and what waits among the sessions of other agents. The
- * store opens read-only. A project without a store reports as not installed, in the data. The report holds counts,
+ * command upgrades an old store when it can. A project without a store reports as not installed. The report holds counts,
  * codes and paths and never item text.
  */
 export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.freeze({
@@ -152,7 +152,7 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
     const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
-    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'command');
     if (!report.ok) return report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
     // Read after the store is closed, so no read of these files lies inside its transaction.
     return ok(withFileFacts(p, report.value, deps.archive));
@@ -212,7 +212,7 @@ export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Objec
   parse: parseItemArgs,
   run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
-    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'read');
+    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'command');
     return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
   },
 });

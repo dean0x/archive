@@ -8,12 +8,12 @@ import { withTx } from './db.js';
 import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
 import { guardedWrite, hasPendingPurge, readBudgets, readIdentity } from './store.js';
-import type { ClaimInfo, WriteGuard } from './store.js';
+import type { WriteGuard } from './store.js';
+import { claimIsLive } from '../core/claim-lease.js';
+export { CLAIM_STALE_MS, claimIsLive } from '../core/claim-lease.js';
 
 /** The worker calls `heartbeatClaim` at this interval. */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
-/** A claim whose last heartbeat is this old, or older, belongs to a dead owner. */
-export const CLAIM_STALE_MS = 900_000;
 
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 
@@ -85,11 +85,6 @@ export function mintToken(newToken: () => string): ShellResult<string> {
     return err('INTERNAL');
   }
   return isToken(token) ? ok(token) : err('BAD_INPUT');
-}
-
-/** A claim of an older install generation was revoked, whatever its heartbeat says. */
-export function claimIsLive(claim: Pick<ClaimInfo, 'generation' | 'heartbeatMs'>, generation: number, nowMs: number): boolean {
-  return claim.generation === generation && within(nowMs, claim.heartbeatMs, CLAIM_STALE_MS);
 }
 
 function isLive(claim: Row, generation: number, nowMs: number): boolean | undefined {

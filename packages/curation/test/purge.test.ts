@@ -1999,3 +1999,23 @@ describe('purge residue in the database file', () => {
     expect(readFileSync(env.dbPath).includes(KEEP)).toBe(true);
   });
 });
+
+it('clears replacement links and attempts that name purged notes and sessions', () => {
+  const env = setup();
+  seedWorld(env);
+  raw(env, db => {
+    db.prepare('UPDATE items SET replaces = ? WHERE id = ?').run(itemId('alpha'), itemId('keep'));
+    db.prepare(`INSERT INTO graveyard (item_id, type, title, line, body, why, removed_ms, replaces)
+      VALUES (?, 'lesson', 't', 'l', 'b', 'w', 1, ?)`).run(itemId('buried-keep'), itemId('alpha'));
+    const add = db.prepare('INSERT INTO attempts (mode, key, count, updated_ms) VALUES (?, ?, 1, 1)');
+    add.run('check', itemId('alpha'));
+    add.run('check', itemId('keep'));
+    add.run('extract', `${sid(S1)}#1`);
+  });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(rows(env, 'SELECT replaces FROM items')).toEqual([{ replaces: null }]);
+  expect(rows(env, 'SELECT replaces FROM graveyard')).toEqual([{ replaces: null }]);
+  expect(rows(env, 'SELECT mode, key FROM attempts')).toEqual([{ mode: 'check', key: itemId('keep') }]);
+});

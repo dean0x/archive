@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
@@ -5,12 +6,14 @@ import {
 } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { archive } from '../src/shell/ports.js';
 import {
-  APPLICATION_ID, JOURNAL_MODE, SCHEMA_SQL, SCHEMA_VERSION, closeStore, createStore, deadlineIn, openStore,
+  APPLICATION_ID, JOURNAL_MODE, closeStore, createStore, deadlineIn, openStore,
   openStoreReadOnly, withTx,
 } from '../src/shell/db.js';
 import type { ReadTx, Store, StoreDeadline, StoreOptions, WriteTx } from '../src/shell/db.js';
@@ -19,6 +22,7 @@ import type { ShellResult } from '../src/core/errors.js';
 import { isPrivateStat, newFileMatches, openFileIdentities } from '../src/shell/fsguard.js';
 import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
 import { recordBusyTimeouts } from './fixtures/busy.js';
+import { SCHEMA_SQL as SCHEMA_1, makeFormat1 } from './fixtures/schema-v1.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
@@ -68,8 +72,8 @@ describe('createStore', () => {
     expect(readdirSync(curationDir)).toEqual([DB]);
     rawRead(dbPath, db => {
       expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: JOURNAL_MODE });
-      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-      expect(db.prepare('SELECT project, enabled, generation, revision, debt FROM identity').all()).toEqual([
+      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+      expect(db.prepare('SELECT project, enabled, generation, store_revision AS revision, debt FROM identity').all()).toEqual([
         { project: project.projectId, enabled: 1, generation: 1, revision: 0, debt: 0 },
       ]);
     });
@@ -303,6 +307,153 @@ function raw(dbPath: string, sql: string): void {
   try { db.exec(sql); } finally { db.close(); }
 }
 
+const SESSION = '00000000-0000-4000-8000-000000000001';
+const OLD_ITEM = 'lantern-lesson-123456';
+const NOW = 1_800_000_000_000;
+const migrationOptions = { ...options, now: () => NOW };
+
+function legacy(): ReturnType<typeof fresh> {
+  const env = fresh();
+  makeFormat1(env.curationDir, env.project.projectId, 7);
+  return env;
+}
+
+const schemaOf = (db: DatabaseSync) => db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name').all();
+
+function seedLegacy(dbPath: string): void {
+  raw(dbPath, `INSERT INTO items (id, type, state, title, line, body, why, pinned, created_ms, updated_ms) VALUES
+    ('${OLD_ITEM}', 'lesson', 'active', 't', 'l', 'b', 'w', 0, 1, 2),
+    ('signal-lesson-123456', 'lesson', 'active', 't', 'l', 'b', 'w', 1, 1, 2),
+    ('handle-lesson-123456', 'lesson', 'candidate', 't', 'l', 'b', 'w', 0, 1, 2),
+    ('switch-lesson-123456', 'lesson', 'deprecated', 't', 'l', 'b', 'w', 0, 1, 2);
+    INSERT INTO history VALUES (4, '${OLD_ITEM}', 1, 'lesson', 'h', 'l', 'b', 'w', 3);
+    INSERT INTO graveyard VALUES (9, '${OLD_ITEM}', 'lesson', 'g', 'l', 'b', 'w', 'kept', 4);
+    INSERT INTO item_sources VALUES ('${OLD_ITEM}', '${SESSION}', 2, 0);
+    INSERT INTO history_sources VALUES (4, '${SESSION}', 3, 1);
+    INSERT INTO graveyard_sources VALUES (9, '${SESSION}', 4, 0);
+    INSERT INTO signals VALUES ('${OLD_ITEM}', '${SESSION}', 'applied', 2);
+    INSERT INTO session_scan VALUES ('${SESSION}', 9, 5, 2, 10);`);
+}
+
+function legacyRows(db: DatabaseSync) {
+  return ['item_sources', 'history_sources', 'graveyard_sources', 'signals', 'history', 'graveyard'].map(table =>
+    db.prepare(`SELECT * FROM ${table}`).all().map(({ replaces: _replaces, ...row }) => row));
+}
+
+describe('format 1 upgrade', () => {
+  it('upgrades with the exact new schema and preserves old rows and source links', () => {
+    const env = legacy();
+    seedLegacy(env.dbPath);
+    const before = rawRead(env.dbPath, legacyRows);
+    const newStore = storeWith(() => undefined);
+    const upgraded = openStore(env.project, migrationOptions);
+    expect(upgraded.ok).toBe(true);
+    closeStore(unwrapStore(upgraded));
+
+    expect(readdirSync(env.curationDir)).toEqual([DB]);
+    rawRead(env.dbPath, db => {
+      expect(schemaOf(db)).toEqual(rawRead(newStore.dbPath, schemaOf));
+      expect(legacyRows(db)).toEqual(before);
+      expect(db.prepare('SELECT id, look, replaces FROM items ORDER BY id').all()).toEqual([
+        { id: 'handle-lesson-123456', look: 'none', replaces: null },
+        { id: OLD_ITEM, look: 'ready', replaces: null },
+        { id: 'signal-lesson-123456', look: 'kept', replaces: null },
+        { id: 'switch-lesson-123456', look: 'none', replaces: null },
+      ]);
+      expect(db.prepare('SELECT chars, oldest_ms FROM session_scan').get()).toEqual({ chars: 0, oldest_ms: 10 });
+      expect(db.prepare('SELECT side_runs, review_clock_ms, review_new FROM budgets').get())
+        .toEqual({ side_runs: 0, review_clock_ms: NOW, review_new: 0 });
+      expect(db.prepare('SELECT count(*) AS n FROM attempts').get()).toEqual({ n: 0 });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    });
+  });
+
+  it.each([null, 20])('uses the last review time %s with no active items', lastReview => {
+    const env = legacy();
+    if (lastReview !== null) raw(env.dbPath, `UPDATE budgets SET last_review_ms = ${lastReview}`);
+    const upgraded = openStore(env.project, migrationOptions);
+    expect(upgraded.ok).toBe(true);
+    closeStore(unwrapStore(upgraded));
+    expect(rawRead(env.dbPath, db => db.prepare('SELECT review_clock_ms FROM budgets').get()))
+      .toEqual({ review_clock_ms: lastReview });
+  });
+
+  it('opens a format 1 store read-only and changes no file', () => {
+    const env = legacy();
+    const before = snapshot(env.curationDir);
+    const opened = openStoreReadOnly(env.project, options);
+    expect(opened.ok).toBe(true);
+    closeStore(unwrapStore(opened));
+    expect(snapshot(env.curationDir)).toEqual(before);
+  });
+
+  it('waits for an old reader and leaves the original bytes when the lock is busy', () => {
+    const env = legacy();
+    const old = new DatabaseSync(env.dbPath);
+    const before = snapshot(env.curationDir);
+    try {
+      old.exec('BEGIN; SELECT project FROM identity');
+      expect(openStore(env.project, { deadline: remaining(0) })).toEqual(err('LOCK_BUSY'));
+      expect(snapshot(env.curationDir)).toEqual(before);
+    } finally {
+      old.close();
+    }
+  });
+
+  it('refuses a live old claim, then upgrades when the same lease expires', () => {
+    const env = legacy();
+    const old = new DatabaseSync(env.dbPath);
+    try {
+      old.prepare('INSERT INTO claims VALUES (1, ?, 1, 42, ?, ?, 7)').run('old-worker-token', NOW, NOW);
+      const before = snapshot(env.curationDir);
+      expect(openStore(env.project, migrationOptions)).toEqual(curationErr('CURATION_CLAIM_HELD'));
+      expect(snapshot(env.curationDir)).toEqual(before);
+      const upgraded = openStore(env.project, { ...options, now: () => NOW + 900_000 });
+      expect(upgraded.ok).toBe(true);
+      closeStore(unwrapStore(upgraded));
+    } finally {
+      old.close();
+    }
+  });
+
+  it('refuses a stale format 1 writer at its identity check and preserves the note', () => {
+    const env = legacy();
+    seedLegacy(env.dbPath);
+    const old = new DatabaseSync(env.dbPath);
+    try {
+      expect(old.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+      const opened = openStore(env.project, migrationOptions);
+      expect(opened.ok).toBe(true);
+      closeStore(unwrapStore(opened));
+      expect(old.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+      old.exec('BEGIN IMMEDIATE');
+      expect(() => old.prepare('SELECT project, enabled, generation, revision, debt FROM identity WHERE id = 1').get())
+        .toThrow(/no such column/);
+      old.exec('ROLLBACK');
+      expect(old.prepare('SELECT look FROM items WHERE id = ?').get(OLD_ITEM)).toEqual({ look: 'ready' });
+    } finally {
+      old.close();
+    }
+  });
+
+  it('rolls back when the check finds a broken source link', () => {
+    const env = legacy();
+    raw(env.dbPath, `PRAGMA foreign_keys = OFF; INSERT INTO history_sources VALUES (999, '${SESSION}', 0, 0)`);
+    const before = sha(env.dbPath);
+    expect(openStore(env.project, migrationOptions)).toEqual(curationErr('CURATION_STORE_FOREIGN'));
+    expect(sha(env.dbPath)).toBe(before);
+    expect(readdirSync(env.curationDir)).toEqual([DB]);
+  });
+
+  it('refuses a format 1 store with an extra schema object without a write', () => {
+    const env = legacy();
+    raw(env.dbPath, 'CREATE TABLE extra (x)');
+    const before = snapshot(env.curationDir);
+    expect(openStore(env.project, migrationOptions)).toEqual(curationErr('CURATION_STORE_FOREIGN'));
+    expect(snapshot(env.curationDir)).toEqual(before);
+  });
+});
+
 const JOURNAL_MAGIC = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
 describe.each([['openStore', openStore, 'write'], ['openStoreReadOnly', openStoreReadOnly, 'read']] as const)(
@@ -410,7 +561,7 @@ describe.each([['openStore', openStore, 'write'], ['openStoreReadOnly', openStor
       it('refuses a trigger', () => refused(db => raw(db, `CREATE TRIGGER extra_trigger AFTER INSERT ON config
         BEGIN SELECT 1; END`)));
       it('refuses a changed table definition', () => refused(db => raw(db, 'ALTER TABLE config ADD COLUMN extra TEXT')));
-      it('refuses a wrong schema version', () => refused(db => raw(db, 'PRAGMA user_version = 2')));
+      it('refuses a wrong schema version', () => refused(db => raw(db, 'PRAGMA user_version = 3')));
       it('refuses a wrong application id', () => refused(db => raw(db, 'PRAGMA application_id = 7')));
       it('refuses an empty file and never adopts it', () => refused((db, dir) => {
         rmSync(db);
@@ -436,13 +587,13 @@ describe.each([['openStore', openStore, 'write'], ['openStoreReadOnly', openStor
       it('refuses a budgets table without the review columns (TP-172)', () => {
         const { project, curationDir } = fresh();
         mkdirSync(curationDir, { mode: 0o700 });
-        const legacy = SCHEMA_SQL.replace(/\n {2}last_review_ms[^\n]*/, '').replace(/,\n {2}review_due[^\n]*/, '');
-        expect(legacy).not.toBe(SCHEMA_SQL);
+        const legacy = SCHEMA_1.replace(/\n {2}last_review_ms[^\n]*/, '').replace(/,\n {2}review_due[^\n]*/, '');
+        expect(legacy).not.toBe(SCHEMA_1);
         const dbPath = join(curationDir, DB);
         writeFileSync(dbPath, '', { mode: 0o600 });
         raw(dbPath, `${legacy};
           INSERT INTO identity (id, project, enabled, generation, revision) VALUES (1, '${project.projectId}', 1, 1, 0);
-          PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION}`);
+          PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = 1`);
         const before = snapshot(curationDir);
         expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
         expect(snapshot(curationDir)).toEqual(before);
@@ -550,7 +701,7 @@ function readTx<T>(store: Store, run: (tx: ReadTx) => ShellResult<T>, limit = op
 }
 
 function revisionOf(store: Store): unknown {
-  return value(readTx(store, tx => ok(tx.get('SELECT revision FROM identity')?.revision)));
+  return value(readTx(store, tx => ok(tx.get('SELECT store_revision AS revision FROM identity')?.revision)));
 }
 
 function openWriter(env: ReturnType<typeof fresh>): Store {
@@ -890,4 +1041,32 @@ describe('read-only open beside a running writer', () => {
     expect(seen).toEqual({ journalExists: true, opened: true, count: ok({ n: 0 }) });
     closeStore(writer);
   });
+});
+
+it('recovers the original format when the upgrader dies after writing the new schema', async () => {
+  const env = legacy();
+  seedLegacy(env.dbPath);
+  const bundle = join(env.root, 'curation-crash-bundle.mjs');
+  const built = await build({
+    entryPoints: [fileURLToPath(new URL('./fixtures/concurrency-entry.ts', import.meta.url))],
+    outfile: bundle, bundle: true, platform: 'node', target: 'node22', format: 'esm', conditions: ['@internal/source', 'types'],
+  });
+  expect(built.warnings).toEqual([]);
+  const before = sha(env.dbPath);
+  const child = fileURLToPath(new URL('./fixtures/upgrade-crash-child.mjs', import.meta.url));
+  const terminated = spawnSync(process.execPath, ['--no-warnings', child, bundle, env.root], {
+    encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
+  });
+  expect(terminated.error).toBeUndefined();
+  expect(terminated.signal, terminated.stderr).toBe('SIGKILL');
+  expect(existsSync(`${env.dbPath}-journal`)).toBe(true);
+
+  // SQLite recovers the rollback journal when a writer can access it.
+  raw(env.dbPath, 'SELECT project FROM identity');
+  expect(sha(env.dbPath)).toBe(before);
+  expect(rawRead(env.dbPath, db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 1 });
+  const opened = openStore(env.project, migrationOptions);
+  expect(opened.ok).toBe(true);
+  closeStore(unwrapStore(opened));
+  expect(rawRead(env.dbPath, db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
 });

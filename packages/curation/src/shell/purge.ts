@@ -6,7 +6,7 @@ import { MAX_PENDING_ROWS, parseForgetSessions, planDeletions } from '../core/pu
 import { markSourceGone } from '../core/rules.js';
 import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
-import { closeStore, openStore, openStoreReadOnly, withTx } from './db.js';
+import { closeStore, openStore, openStoreForReadCommand, openStoreReadOnly, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { refreshIndexFile, removeIndexFile } from './index-file.js';
 import { matchCopies } from './match.js';
@@ -438,12 +438,12 @@ export interface ForgetOptions {
  * starts here; the call gets it as its second argument.
  */
 export function withStore<T>(
-  p: ProjectRef, access: Omit<PurgeEnv, 'now'>, run: (store: Store, deadline: StoreDeadline) => ShellResult<T>,
-  mode: 'read' | 'write' = 'write',
+  p: ProjectRef, access: Omit<PurgeEnv, 'now'> & { readonly now?: () => number },
+  run: (store: Store, deadline: StoreDeadline) => ShellResult<T>, mode: 'read' | 'write' | 'command' = 'write',
 ): ShellResult<T> {
-  const open = mode === 'read' ? openStoreReadOnly : openStore;
+  const open = { read: openStoreReadOnly, write: openStore, command: openStoreForReadCommand }[mode];
   const deadline = callDeadline(access);
-  const opened = open(p, { deadline, archive: access.archive, stages: access.stages });
+  const opened = open(p, { deadline, archive: access.archive, stages: access.stages, ...(access.now === undefined ? {} : { now: access.now }) });
   if (!opened.ok) return opened;
   try {
     return run(opened.value, deadline);

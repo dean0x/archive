@@ -139,7 +139,7 @@ function raw(env: Env, run: (db: DatabaseSync) => void): void {
 }
 
 const identityOf = (env: Env): Record<string, unknown> | undefined =>
-  rows(env, 'SELECT project, enabled, generation, revision FROM identity')[0];
+  rows(env, 'SELECT project, enabled, generation, store_revision AS revision FROM identity')[0];
 
 function recordOf(env: Env): Record<string, unknown> {
   return JSON.parse(readFileSync(env.recordPath, 'utf8')) as Record<string, unknown>;

@@ -127,7 +127,7 @@ describe('readSnapshot', () => {
     expect(snapshot.header).toEqual({ position: 0, upper: null });
     expect(snapshot.budgets).toEqual({
       spawnStampMs: 0, failureCount: 0, failureKey: null, backoffUntilMs: 0, maintenanceMs: null,
-      lastReviewMs: null, reviewDue: false,
+      lastReviewMs: null, reviewDue: false, sideRuns: 0, reviewClockMs: null, reviewNew: 0,
     });
     expect(snapshot.claim).toBeNull();
   });
@@ -151,7 +151,7 @@ describe('readSnapshot', () => {
       id: itemId('dec-a'), state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0 - 5,
       fields: { type: 'decision', title: 'Title dec-a', line: 'Line dec-a', body: 'Body text', why: 'Why text' },
       sources: [{ sessionId: sid(1), gone: false }, { sessionId: sid(2), gone: true }],
-      revision: 1, updatedAtMs: T0, lastUsedAtMs: T0 - 1, contradictionSessions: [sid(2)],
+      revision: 1, updatedAtMs: T0, lastUsedAtMs: T0 - 1, look: 'none', replaces: null, contradictionSessions: [sid(2)],
     });
     expect(snapshot.items.find(item => item.id === itemId('pit-a'))?.pinned).toBe(true);
   });
@@ -205,10 +205,10 @@ describe('readSnapshot', () => {
 
     expect([...snapshot.cursors]).toEqual([['delivered', 40], ['published', 41]]);
     expect(snapshot.header).toEqual({ position: 7, upper: 9 });
-    expect(snapshot.sessions).toEqual([{ sessionId: sid(1), scanSeq: 5, deliverSeq: 4, userEvents: 3, updatedAtMs: 99 }]);
+    expect(snapshot.sessions).toEqual([{ sessionId: sid(1), scanSeq: 5, deliverSeq: 4, userEvents: 3, updatedAtMs: 99, chars: 0, oldestMs: null }]);
     expect(snapshot.budgets).toEqual({
       spawnStampMs: 11, failureCount: 2, failureKey: 'range-a', backoffUntilMs: 12, maintenanceMs: 13,
-      lastReviewMs: 14, reviewDue: true,
+      lastReviewMs: 14, reviewDue: true, sideRuns: 0, reviewClockMs: null, reviewNew: 0,
     });
     expect(snapshot.claim).toEqual({ generation: 1, pid: 4242, claimedMs: 21, heartbeatMs: 22 });
     expect(JSON.stringify(snapshot)).not.toContain('claim-token');
@@ -234,9 +234,9 @@ describe('readSnapshot', () => {
       }));
 
       expect(snapshot.sessions).toEqual([
-        { sessionId: sid(7), scanSeq: 7, deliverSeq: 7, userEvents: 1, updatedAtMs: T0 + 7 },
+        { sessionId: sid(7), scanSeq: 7, deliverSeq: 7, userEvents: 1, updatedAtMs: T0 + 7, chars: 0, oldestMs: null },
         { sessionId: sid(MAX_SNAPSHOT_SESSIONS + 1), scanSeq: MAX_SNAPSHOT_SESSIONS + 1,
-          deliverSeq: MAX_SNAPSHOT_SESSIONS + 1, userEvents: 1, updatedAtMs: T0 + MAX_SNAPSHOT_SESSIONS + 1 },
+          deliverSeq: MAX_SNAPSHOT_SESSIONS + 1, userEvents: 1, updatedAtMs: T0 + MAX_SNAPSHOT_SESSIONS + 1, chars: 0, oldestMs: null },
       ]);
       expect(good(readSnapshot(env.store, { deadline: limit })).sessions).toEqual([]);
     });
@@ -394,7 +394,7 @@ function dump(env: Env): string {
 }
 
 function revision(env: Env): unknown {
-  return rows(env, 'SELECT revision FROM identity')[0]?.revision;
+  return rows(env, 'SELECT store_revision AS revision FROM identity')[0]?.revision;
 }
 
 function insertClaim(env: Env): void {
@@ -1601,4 +1601,39 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     expect(commit(env, { guard: { generation: 1, claimToken: grant.token, storeRevision: packedAt }, ops: [{ op: 'curate' }] }))
       .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
   });
+});
+
+it('writes and reads the new fields without changes from a patch that omits them', () => {
+  const env = setup();
+  good(commit(env, { items: [put('old')] }));
+  const move = { sessionId: sid(1), scanSeq: 2, deliverSeq: 1, userEvents: 1 };
+  good(commit(env, {
+    items: [{ ...put('new'), kind: 'put', item: ruleItem('new'), look: 'ready', replaces: itemId('old') }],
+    cursors: { sessions: [{ ...move, chars: 16, oldestMs: T0 }] },
+    budget: { sideRuns: 2, reviewClockMs: T0, reviewNew: 1 },
+  }));
+  good(commit(env, { items: [put('new')], cursors: { sessions: [move] }, budget: { reviewDue: true } }));
+  const snapshot = good(readSnapshot(env.store, { deadline: limit, sessions: [sid(1)] }));
+  expect(snapshot.items.find(({ id }) => id === itemId('new'))).toMatchObject({ look: 'ready', replaces: itemId('old') });
+  expect(snapshot.sessions[0]).toMatchObject({ chars: 16, oldestMs: T0 });
+  expect(snapshot.budgets).toMatchObject({ sideRuns: 2, reviewClockMs: T0, reviewNew: 1 });
+});
+
+it('counts, refunds and removes attempts without changing a different mode', async () => {
+  const storeFns = await import('../src/shell/store.js');
+  const { store } = setup();
+  const result = withTx(store, { mode: 'write', deadline: limit }, tx => {
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toBeNull();
+    good(storeFns.addAttempt(tx, 'review', 'note', T0));
+    good(storeFns.addAttempt(tx, 'check', 'note', T0));
+    good(storeFns.addAttempt(tx, 'check', 'note', T0 + 1));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toEqual({ count: 2, updatedMs: T0 + 1 });
+    good(storeFns.takeBackAttempt(tx, 'check', 'note', T0 + 2));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toEqual({ count: 1, updatedMs: T0 + 2 });
+    good(storeFns.takeBackAttempt(tx, 'check', 'note', T0 + 3));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toBeNull();
+    good(storeFns.deleteAttempt(tx, 'review', 'note'));
+    return storeFns.readAttempt(tx, 'review', 'note');
+  });
+  expect(result).toEqual(ok(null));
 });

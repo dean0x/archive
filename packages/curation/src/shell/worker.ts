@@ -929,7 +929,7 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const p = worker.value;
   const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
-  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
+  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages, now: deps.now });
   if (!opened.ok) {
     if (opened.error.code === 'NO_ANCHOR') return ok(idle('no-anchor'));
     return opened.error.code === 'NOT_FOUND' ? ok(idle('no-store')) : opened;

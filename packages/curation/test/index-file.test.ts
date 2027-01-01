@@ -358,7 +358,7 @@ describe('the index file writer', () => {
       try {
         other.exec('PRAGMA busy_timeout = 0');
         other.exec('BEGIN IMMEDIATE');
-        other.exec(`UPDATE identity SET revision = revision + 1 WHERE id = 1`);
+        other.exec(`UPDATE identity SET store_revision = store_revision + 1 WHERE id = 1`);
         try {
           other.exec('COMMIT');
           probes.push('committed');
@@ -381,7 +381,7 @@ describe('the index file writer', () => {
     const env = setup();
     const revision = seed(env);
     good(refreshIndexFile(env.store, depsOf(), limit));
-    expect(rawDb(env, db => db.prepare('SELECT revision FROM identity WHERE id = 1').get())).toEqual({ revision });
+    expect(rawDb(env, db => db.prepare('SELECT store_revision AS revision FROM identity WHERE id = 1').get())).toEqual({ revision });
   });
 
   it('removes the file at the call of a caller that must fail when it stays, and reports a link at its place', () => {

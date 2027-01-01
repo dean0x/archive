@@ -1069,7 +1069,7 @@ describe('TP-95 a pending purge blocks the dispatch', () => {
         readEvents: (p, id, options) => {
           if (armed) {
             armed = false;
-            holder.rig!.raw(db => db.exec('UPDATE identity SET revision = revision + 1'));
+            holder.rig!.raw(db => db.exec('UPDATE identity SET store_revision = store_revision + 1'));
           }
           return archive.readEvents(p, id, options);
         },
@@ -3628,4 +3628,19 @@ describe('a signed-out answer is free', () => {
     expect(slotStates(rig)).toEqual(['used', 'freed']);
     expect(usageOf(rig).usage).toMatchObject({ calls: 1, tokens: FULL });
   });
+});
+
+it('doctor reports a format 1 store without an upgrade, and the worker upgrades it without a model call', async () => {
+  const rig = createRig({ format1: true });
+  const before = readFileSync(rig.dbPath);
+  const report = good(doctor(rig.project.project, {
+    archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock,
+    env: () => startEnv(rig.project), version: () => ok('2.1.300'),
+  }));
+  expect(report.store).toEqual({ state: 'open', check: 'ok', upgradeNote: 'The store waits for the format 2 upgrade.' });
+  expect(readFileSync(rig.dbPath).equals(before)).toBe(true);
+
+  expect(await rig.go()).toMatchObject({ status: 'idle' });
+  expect(rig.raw(db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
+  expect(rig.requests).toHaveLength(0);
 });

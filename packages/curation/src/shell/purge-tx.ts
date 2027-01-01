@@ -135,6 +135,9 @@ function holdsCopy(tx: ReadTx, itemId: string): boolean {
  */
 function clearKeptRows(tx: WriteTx, itemId: string): void {
   if (holdsCopy(tx, itemId)) return;
+  tx.run('UPDATE items SET replaces = NULL WHERE replaces = ?', itemId);
+  tx.run('UPDATE graveyard SET replaces = NULL WHERE replaces = ?', itemId);
+  tx.run('DELETE FROM attempts WHERE key = ?', itemId);
   tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', purgedReference(itemId), itemId);
   for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
     tx.run(`DELETE FROM ${table} WHERE item_id = ?`, itemId);
@@ -258,6 +261,7 @@ export function purgeCopies(
     tx.run('DELETE FROM outbox WHERE session_id = ?', session);
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);
     tx.run('DELETE FROM signals WHERE session_id = ?', session);
+    tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', session, `${session}#*`);
     tx.run('DELETE FROM session_scan WHERE session_id = ?', session);
     tx.run('DELETE FROM parked_batches WHERE session_id = ?', session);
   }

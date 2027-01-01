@@ -75,26 +75,19 @@ const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
 interface Differences {
   /** Its worker removes the wake flag of a hook of another agent, and can wait up to 60 s for its scan. */
   readonly usesWakeFlag: boolean;
-  /** Its `forget` adds a line to `held.jsonl` for a session with long prompts. */
-  readonly writesHeld: boolean;
-  /** The side file of a thread of Codex stays when it forgets the thread. */
-  readonly keepsSideFile: boolean;
   /** Its answer to the MCP entry that this build wrote for Codex. */
   readonly agentServer: { readonly status: number; readonly stdout: string; readonly stderr: string };
-  /** Its `init` writes its own entries in the files of other agents. */
-  readonly setsUpAgents: boolean;
   /** Two sessions can share a number while one of its workers runs next to a new one. */
   readonly sharesNumbers: boolean;
 }
 const EXPECTED: Readonly<Record<OldArchive, Differences>> = {
   '0.2.5': {
-    usesWakeFlag: false, writesHeld: false, keepsSideFile: true,
-    agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, setsUpAgents: false, sharesNumbers: false,
+    usesWakeFlag: false,
+    agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, sharesNumbers: false,
   },
   '0.3.0': {
-    usesWakeFlag: true, writesHeld: true,
-    keepsSideFile: false, agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' },
-    setsUpAgents: true, sharesNumbers: true,
+    usesWakeFlag: true,
+    agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' }, sharesNumbers: true,
   },
 };
 
@@ -403,7 +396,7 @@ const outcomes = (runs: Record<string, Run>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(runs).map(([name, { status, stderr }]) => [name, { status, stderr }]));
 
 /** What `doctor` says of the hooks, the MCP entry, the error log and the note store. */
-function health(runs: Record<string, Run>): unknown {
+function health(runs: Record<string, Run>) {
   const output = runs['doctor']!.stdout;
   const { hooks, recall, errorLog } = report(output, NAMES.archiveDir);
   return { hooks, recall, errorLog, notes: report(output, NAMES.curationDir)['store'] };
@@ -445,7 +438,7 @@ describe('old and new versions on one store', () => {
   afterEach(({ task }) => (task.result?.state === 'pass' ? workersEnded() : workersEndedWithin(SCAN_WAIT_LIMIT_MS)),
     SCAN_WAIT_LIMIT_MS + 10_000);
 
-  it.each(OLD_ARCHIVES)('runs each command of %s on a store that this build wrote', async version => {
+  it.each(OLD_ARCHIVES)('reads the archive with %s and refuses forget with a format 2 note store', async version => {
     const own = createWorld();
     const ownInstall = makeInstall(released);
     ownInstall.old(version);
@@ -464,12 +457,15 @@ describe('old and new versions on one store', () => {
 
     const runs = await everyCommand(w, install.bin, codex, 'gamma');
 
-    expect(outcomes(runs)).toEqual(outcomes(expected));
-    expect(health(runs)).toEqual(health(expected));
+    expect(outcomes(runs)).toEqual({ ...outcomes(expected),
+      list: { status: 1, stderr: 'not clean: the search did not finish' },
+      forget: { status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') },
+    });
+    expect(health(runs)).toEqual({ ...health(expected), notes: { state: 'refused', check: 'UNTRUSTED_FILE' } });
     for (const id of stored) expect(runs['list']!.stdout).toContain(id);
     expect(runs['search']!.stdout).toContain(codex.slice(0, 8));
     expect(runs['show']!.stdout).toContain('gamma request');
-    expect(storedEvents(w)).toEqual(without(before, claudeId(1)));
+    expect(storedEvents(w)).toEqual(before);
     // The prompts of the forgotten session are too short for a line in this list.
     expect(readFileSync(join(w.archive, NAMES.heldFile), 'utf8')).toBe(held);
     expect(damage(w)).toEqual([]);
@@ -481,20 +477,23 @@ describe('old and new versions on one store', () => {
     await w.ok(install.bin, 'doctor');
   }, 120_000);
 
-  it.each(OLD_CURATIONS)('runs status and the note worker of curation %s on a store that this build wrote', async library => {
+  it.each(OLD_CURATIONS)('refuses format 2 in curation %s and lets this build write notes', async library => {
     const w = createWorld();
     const install = makeInstall(released);
     install.update('codex');
     await newStore(w, install.bin);
     const before = storedEvents(w);
-    const status = () => w.start([...released.curation[library], 'status']).done;
-    const first = await status();
+    const old = released.curation[library];
+    const { status, stderr } = await w.start([...old, 'status']).done;
+    expect(status).toBe(1);
+    expect(stderr).toContain('CURATION_STORE_FOREIGN');
+    await w.start([...old, 'worker'], '', {
+      [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: w.root, [NAMES.claudeProjectDirEnv]: w.root,
+    }, w.home).done;
+    expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 0');
 
-    await noteWorker(w, [...released.curation[library], 'worker']);
+    await noteWorker(w, [released.program, THIS_CURATION, 'worker']);
 
-    const after = await status();
-    expect([first.status, first.stderr, after.status, after.stderr]).toEqual([0, '', 0, '']);
-    expect([first.stdout, after.stdout]).toEqual([expect.stringContaining('items: 0'), expect.stringContaining('items: 1')]);
     expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
     expect(storedEvents(w)).toEqual(before);
@@ -619,13 +618,18 @@ describe('old and new versions on one store', () => {
     const heldFile = join(w.archive, NAMES.heldFile);
     const held = readFileSync(heldFile, 'utf8');
     install.old(version);
+    const refused = await w.cli(install.bin, 'forget', claudeId(3), forgottenThread);
+    expect(refused).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
+    expect(storedEvents(w)).toEqual(before);
+    install.update('codex');
     await w.ok(install.bin, 'forget', claudeId(3), forgottenThread);
+    install.old(version);
     const heldNow = readFileSync(heldFile, 'utf8');
     expect(heldNow.startsWith(held)).toBe(true);
     // Only the thread has prompts that are long enough for a line.
     expect(heldNow.slice(held.length).split('\n').filter(line => line !== '')
       .map(line => (JSON.parse(line) as { session_id: string }).session_id))
-      .toEqual(EXPECTED[version].writesHeld ? [forgottenThread] : []);
+      .toEqual([forgottenThread]);
     // The source files of the forgotten sessions are still there, and they grow.
     w.write(1, 'sigma question in the old version');
     w.write(3, 'tau question after the forget');
@@ -639,7 +643,7 @@ describe('old and new versions on one store', () => {
     await w.ok(install.bin, 'redact', '--rerun');
     await w.ok(install.bin, 'reindex');
     const sideFile = `${forgottenThread}${NAMES.agentSuffix}`;
-    expect(sessionFiles(w).has(sideFile)).toBe(EXPECTED[version].keepsSideFile);
+    expect(sessionFiles(w).has(sideFile)).toBe(false);
 
     install.update('codex');
     w.write(1, 'phi question in the new version');
@@ -807,10 +811,13 @@ describe('old and new versions on one store', () => {
     for (const [id, events] of Object.entries(before)) expect(after[id]?.slice(0, events.length)).toEqual(events);
     expect(storedTexts(w)).toContain('rho question after the repair');
 
+    await w.ok(install.bin, 'curation', 'status');
     install.old('0.3.0');
-    const listed = await w.ok(install.bin, 'forget', '--match', '.');
-    for (const id of sessionIds(w)) expect(listed).toContain(id);
+    const listed = await w.cli(install.bin, 'forget', '--match', '.');
+    expect(listed).toMatchObject({ status: 1, stderr: 'not clean: the search did not finish' });
+    for (const id of sessionIds(w)) expect(listed.stdout).toContain(id);
     expect(await w.add(install.bin, 'run-51', 'added request after the repair')).toMatchObject({ status: 0, stderr: '' });
+    install.update('codex');
     await w.ok(install.bin, 'forget', claudeId(3));
     await workersEnded();
     expect(storedTexts(w)).toContain('added request after the repair');
@@ -818,7 +825,7 @@ describe('old and new versions on one store', () => {
     expect(damage(w)).toEqual([]);
   }, 120_000);
 
-  it.each(OLD_ARCHIVES)('works again with %s after `uninstall` of this build, with no entry in another agent', async version => {
+  it.each(OLD_ARCHIVES)('leaves no agent entry after uninstall and refuses init with %s', async version => {
     const w = createWorld();
     const install = makeInstall(released);
     for (const key of EVERY_AGENT) mkdirSync(join(w.home, AGENT_FOLDERS[key]!), { recursive: true });
@@ -864,12 +871,14 @@ describe('old and new versions on one store', () => {
     };
     expectNoEntry();
     install.old(version);
+    expect(await w.cli(install.bin, 'init')).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
+    expectNoEntry();
+    install.update(...EVERY_AGENT);
     await w.ok(install.bin, 'init');
     w.write(1, 'sigma question after the way back');
     await w.capture(install.bin, 1);
 
-    if (EXPECTED[version].setsUpAgents) expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
-    else expectNoEntry();
+    expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
     expect(await w.ok(install.bin, 'recall', 'search', 'sigma')).toContain('sigma question after the way back');
     // The session of the other agent stays readable, and its side file stays.
     expect(await w.ok(install.bin, 'recall', 'search', 'gamma')).toContain(codex.slice(0, 8));

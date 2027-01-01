@@ -23,6 +23,7 @@ import { createWorkerDeps, runWorker } from '../../src/shell/worker.js';
 import type { WorkerArchive, WorkerDeps, WorkerOutcome } from '../../src/shell/worker.js';
 import type { ScanLimits } from '../../src/shell/worker-scan.js';
 import { stoppedClock } from './busy.js';
+import { makeFormat1 } from './schema-v1.js';
 import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 import { createRecordWriter, sessionId } from './real-archive.js';
@@ -225,6 +226,7 @@ export function fakeTimers(): FakeTimers {
 }
 
 export interface RigOptions {
+  readonly format1?: boolean;
   readonly recordUsage?: false;
   readonly archive?: Partial<WorkerArchive>;
   readonly limits?: Partial<ScanLimits>;
@@ -268,8 +270,8 @@ const ALL_STATES = ['candidate', 'active', 'deprecated', 'retired', 'promoted'] 
 export function createRig(options: RigOptions = {}): Rig {
   const project = createTestProject();
   const writer = createRecordWriter(project.project);
-  const created = good(createStore(project.project, { deadline: LIMIT }));
-  closeStore(created);
+  if (options.format1 === true) makeFormat1(project.curationDir, project.project.projectId);
+  else closeStore(good(createStore(project.project, { deadline: LIMIT })));
   // The fake child starts no file, so the record names one that does not exist.
   if (options.runner !== false) {
     const record = encodeInstallRecord({ path: '/opt/tool/claude', dev: '1', ino: '1' });

@@ -62,7 +62,7 @@ export interface DoctorReport extends CallSummary {
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
-  readonly store: { readonly state: 'absent' | 'open' | 'refused'; readonly check: Check };
+  readonly store: { readonly state: 'absent' | 'open' | 'refused'; readonly check: Check; readonly upgradeNote?: string };
   readonly identity: { readonly enabled: boolean; readonly generation: number; readonly revision: number } | null;
   readonly pending: { readonly forgetRows: number; readonly purgeDebt: boolean };
   readonly parkedBatches: number;
@@ -98,6 +98,7 @@ const checkOf = (result: ShellResult<unknown>): Check => {
 };
 
 interface StoreFacts {
+  readonly upgradePending: boolean;
   readonly identity: NonNullable<DoctorReport['identity']>;
   readonly forgetRows: number;
   readonly purgeDebt: boolean;
@@ -126,7 +127,7 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
     if (forgetRows === undefined || parkedBatches === undefined || undoRows === undefined) return damaged();
     const { enabled, generation, revision, purgeDebt } = identity.value;
     const usage = readDailyUsage(store, tx, deps.now());
-    return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
+    return ok({ upgradePending: store.version === 1, identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
       runnerWait: readRunnerWait(tx), dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
   });
   if (!counted.ok) return counted;
@@ -239,6 +240,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     store: {
       state: opened.ok ? 'open' : opened.error.code === 'NOT_FOUND' ? 'absent' : 'refused',
       check: opened.ok || opened.error.code === 'NOT_FOUND' ? 'ok' : checkOf(opened),
+      ...(facts?.upgradePending === true ? { upgradeNote: 'The store waits for the format 2 upgrade.' } : {}),
     },
     identity: facts?.identity ?? null,
     pending: { forgetRows: facts?.forgetRows ?? 0, purgeDebt: facts?.purgeDebt ?? false },

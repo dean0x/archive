@@ -422,7 +422,7 @@ function pendingRow(env: Env, token: string, session: number, confirmed: 0 | 1):
 }
 
 function revisionOf(env: Env): number {
-  return Number(rows(env, 'SELECT revision FROM identity')[0]?.revision);
+  return Number(rows(env, 'SELECT store_revision AS revision FROM identity')[0]?.revision);
 }
 
 /** Item `alpha` cites S1 and has a history version. Item `keep` cites S3. Item `promo` cites S1 and is promoted. */
@@ -1170,4 +1170,28 @@ describe('the package exports', () => {
     expect(args.ok && commands.status.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
     expect(commands.show.parse(['not an id'])).toMatchObject({ ok: false });
   });
+});
+
+it('reads a format 1 store while a live claim holds it, then upgrades it when the claim ends', async () => {
+  const { SCHEMA_SQL } = await import('./fixtures/schema-v1.js');
+  const { APPLICATION_ID } = await import('../src/shell/db.js');
+  const env = createTestProject();
+  mkdirSync(env.curationDir, { mode: 0o700 });
+  const dbPath = join(env.curationDir, 'curation.db');
+  writeFileSync(dbPath, '', { mode: 0o600 });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`${SCHEMA_SQL}; PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = 1;
+      INSERT INTO budgets (id) VALUES (1); INSERT INTO header_scan (id) VALUES (1);`);
+    db.prepare('INSERT INTO identity VALUES (1, ?, 1, 1, 0, 0)').run(env.project.projectId);
+    db.prepare('INSERT INTO claims VALUES (1, ?, 1, 42, ?, ?, 0)').run('old-worker-token', T0, T0);
+    const run = () => commands.status.run(env.project, {}, options);
+    expect(run()).toMatchObject({ ok: true, value: { installed: true } });
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+    db.exec('DELETE FROM claims');
+    expect(run()).toMatchObject({ ok: true, value: { installed: true } });
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+  } finally {
+    db.close();
+  }
 });

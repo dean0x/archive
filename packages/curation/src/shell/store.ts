@@ -28,7 +28,12 @@ export interface StoreIdentity {
 }
 
 /** A stored item: the core rule item plus the stored values that the rules and the commands also read. */
+const LOOKS = ['none', 'ready', 'wait', 'kept'] as const;
+export type ItemLook = typeof LOOKS[number];
+
 export interface StoredItem extends RuleItem {
+  readonly look: ItemLook;
+  readonly replaces: ItemId | null;
   readonly revision: number;
   readonly updatedAtMs: number;
   readonly lastUsedAtMs: number | null;
@@ -46,6 +51,8 @@ export interface SessionPosition {
   readonly deliverSeq: number;
   readonly userEvents: number;
   readonly updatedAtMs: number;
+  readonly chars: number;
+  readonly oldestMs: number | null;
 }
 
 export interface StoreBudgets {
@@ -56,6 +63,9 @@ export interface StoreBudgets {
   readonly maintenanceMs: number | null;
   readonly lastReviewMs: number | null;
   readonly reviewDue: boolean;
+  readonly sideRuns: number;
+  readonly reviewClockMs: number | null;
+  readonly reviewNew: number;
 }
 
 /** What a reader sees of the live claim. The owner token never leaves the claim functions. */
@@ -117,12 +127,12 @@ function sessionOf(value: unknown): SessionId | undefined {
 
 /** Read the identity row. A store of another project is refused here, in every transaction that uses it. */
 export function readIdentity(tx: ReadTx, store: Store): ShellResult<StoreIdentity> {
-  const row = tx.get('SELECT project, enabled, generation, revision, debt FROM identity WHERE id = 1');
+  const row = tx.get('SELECT * FROM identity WHERE id = 1');
   if (row === undefined || row.project !== store.project.projectId) return damaged();
   const enabled = flag(row, 'enabled');
   const purgeDebt = flag(row, 'debt');
   const generation = int(row, 'generation');
-  const revision = int(row, 'revision');
+  const revision = int(row, 'store_revision' in row ? 'store_revision' : 'revision');
   if (enabled === undefined || purgeDebt === undefined || generation === undefined || revision === undefined) {
     return damaged();
   }
@@ -147,6 +157,12 @@ function readCounts(tx: ReadTx): ShellResult<ItemCounts> {
   return ok(Object.freeze({ active: Object.freeze(active), candidates }));
 }
 
+function replacementOf(row: Row): ItemId | null | undefined {
+  if (!('replaces' in row) || row.replaces === null) return null;
+  const parsed = parseItemId(row.replaces);
+  return parsed.ok ? parsed.value : undefined;
+}
+
 function parseItem(row: Row, sources: readonly ItemSource[], contradictions: readonly SessionId[]): StoredItem | undefined {
   const id = parseItemId(row.id);
   const type = ITEM_TYPES.find(known => known === row.type);
@@ -161,7 +177,9 @@ function parseItem(row: Row, sources: readonly ItemSource[], contradictions: rea
   const activeSinceMs = optionalInt(row, 'active_since_ms');
   const lastUsedAtMs = optionalInt(row, 'last_used_ms');
   const updatedAtMs = int(row, 'updated_ms');
-  if (!id.ok || type === undefined || state === undefined || title === undefined || line === undefined ||
+  const look = LOOKS.find(value => value === ('look' in row ? row.look : 'none'));
+  const replaces = replacementOf(row);
+  if (look === undefined || replaces === undefined || !id.ok || type === undefined || state === undefined || title === undefined || line === undefined ||
     body === undefined || why === undefined || pinned === undefined || revision === undefined ||
     createdAtMs === undefined || activeSinceMs === undefined || lastUsedAtMs === undefined || updatedAtMs === undefined) {
     return undefined;
@@ -169,7 +187,7 @@ function parseItem(row: Row, sources: readonly ItemSource[], contradictions: rea
   return Object.freeze({
     id: id.value, state, fields: Object.freeze({ type, title, line, body, why }), pinned, createdAtMs, activeSinceMs,
     sources: Object.freeze(sources), revision, updatedAtMs, lastUsedAtMs,
-    contradictionSessions: Object.freeze(contradictions),
+    look, replaces, contradictionSessions: Object.freeze(contradictions),
   });
 }
 
@@ -246,7 +264,7 @@ function readSessions(tx: ReadTx, named: readonly SessionId[]): ShellResult<read
   if (named.length > MAX_SNAPSHOT_SESSIONS) return curationErr('CURATION_LIMIT');
   const rows: Row[] = [];
   for (const id of [...new Set(named)].sort()) {
-    const row = tx.get(`SELECT session_id, scan_seq, deliver_seq, user_events, updated_ms FROM session_scan
+    const row = tx.get(`SELECT * FROM session_scan
       WHERE session_id = ?`, id);
     if (row !== undefined) rows.push(row);
   }
@@ -257,18 +275,19 @@ function readSessions(tx: ReadTx, named: readonly SessionId[]): ShellResult<read
     const deliverSeq = int(row, 'deliver_seq');
     const userEvents = int(row, 'user_events');
     const updatedAtMs = int(row, 'updated_ms');
-    if (sessionId === undefined || scanSeq === undefined || deliverSeq === undefined || userEvents === undefined ||
+    const chars = 'chars' in row ? int(row, 'chars') : 0;
+    const oldestMs = 'oldest_ms' in row ? optionalInt(row, 'oldest_ms') : null;
+    if (chars === undefined || oldestMs === undefined || sessionId === undefined || scanSeq === undefined || deliverSeq === undefined || userEvents === undefined ||
       updatedAtMs === undefined) {
       return damaged();
     }
-    sessions.push(Object.freeze({ sessionId, scanSeq, deliverSeq, userEvents, updatedAtMs }));
+    sessions.push(Object.freeze({ sessionId, scanSeq, deliverSeq, userEvents, updatedAtMs, chars, oldestMs }));
   }
   return ok(Object.freeze(sessions));
 }
 
 export function readBudgets(tx: ReadTx): ShellResult<StoreBudgets> {
-  const row = tx.get(`SELECT spawn_stamp_ms, failure_count, failure_key, backoff_until_ms, maintenance_ms,
-    last_review_ms, review_due FROM budgets WHERE id = 1`);
+  const row = tx.get(`SELECT * FROM budgets WHERE id = 1`);
   if (row === undefined) return damaged();
   const spawnStampMs = int(row, 'spawn_stamp_ms');
   const failureCount = int(row, 'failure_count');
@@ -277,13 +296,59 @@ export function readBudgets(tx: ReadTx): ShellResult<StoreBudgets> {
   const maintenanceMs = optionalInt(row, 'maintenance_ms');
   const lastReviewMs = optionalInt(row, 'last_review_ms');
   const reviewDue = flag(row, 'review_due');
-  if (spawnStampMs === undefined || failureCount === undefined || failureKey === undefined ||
+  const sideRuns = 'side_runs' in row ? int(row, 'side_runs') : 0;
+  const reviewClockMs = 'review_clock_ms' in row ? optionalInt(row, 'review_clock_ms') : lastReviewMs;
+  const reviewNew = 'review_new' in row ? int(row, 'review_new') : 0;
+  if (sideRuns === undefined || reviewClockMs === undefined || reviewNew === undefined || spawnStampMs === undefined || failureCount === undefined || failureKey === undefined ||
     backoffUntilMs === undefined || maintenanceMs === undefined || lastReviewMs === undefined || reviewDue === undefined) {
     return damaged();
   }
   return ok(Object.freeze({
-    spawnStampMs, failureCount, failureKey, backoffUntilMs, maintenanceMs, lastReviewMs, reviewDue,
+    spawnStampMs, failureCount, failureKey, backoffUntilMs, maintenanceMs, lastReviewMs, reviewDue, sideRuns, reviewClockMs, reviewNew,
   }));
+}
+
+const ATTEMPT_MODES = ['extract', 'check', 'review'] as const;
+export type AttemptMode = typeof ATTEMPT_MODES[number];
+const MAX_ATTEMPT_KEY = 128;
+
+interface Attempt {
+  readonly count: number;
+  readonly updatedMs: number;
+}
+
+function validAttemptKey(mode: AttemptMode, key: string): boolean {
+  return ATTEMPT_MODES.includes(mode) && key.length > 0 && key.length <= MAX_ATTEMPT_KEY && !key.includes('\0');
+}
+
+export function readAttempt(tx: ReadTx, mode: AttemptMode, key: string): ShellResult<Attempt | null> {
+  if (!validAttemptKey(mode, key)) return err('BAD_INPUT');
+  const row = tx.get('SELECT count, updated_ms FROM attempts WHERE mode = ? AND key = ?', mode, key);
+  if (row === undefined) return ok(null);
+  const count = int(row, 'count');
+  const updatedMs = int(row, 'updated_ms');
+  return count === undefined || count < 1 || updatedMs === undefined ? damaged() : ok(Object.freeze({ count, updatedMs }));
+}
+
+export function addAttempt(tx: WriteTx, mode: AttemptMode, key: string, nowMs: number): ShellResult<void> {
+  if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
+  tx.run(`INSERT INTO attempts (mode, key, count, updated_ms) VALUES (?, ?, 1, ?)
+    ON CONFLICT (mode, key) DO UPDATE SET count = attempts.count + 1, updated_ms = excluded.updated_ms`, mode, key, nowMs);
+  return ok(undefined);
+}
+
+export function takeBackAttempt(tx: WriteTx, mode: AttemptMode, key: string, nowMs: number): ShellResult<void> {
+  if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
+  if (tx.run('DELETE FROM attempts WHERE mode = ? AND key = ? AND count = 1', mode, key).changes === 0) {
+    tx.run('UPDATE attempts SET count = count - 1, updated_ms = ? WHERE mode = ? AND key = ?', nowMs, mode, key);
+  }
+  return ok(undefined);
+}
+
+export function deleteAttempt(tx: WriteTx, mode: AttemptMode, key: string): ShellResult<void> {
+  if (!validAttemptKey(mode, key)) return err('BAD_INPUT');
+  tx.run('DELETE FROM attempts WHERE mode = ? AND key = ?', mode, key);
+  return ok(undefined);
 }
 
 export function readClaim(tx: ReadTx): ShellResult<ClaimInfo | null> {
@@ -401,6 +466,8 @@ export interface WriteGuard {
 export type ItemPut = {
   readonly kind: 'put';
   readonly item: RuleItem;
+  readonly look?: ItemLook;
+  readonly replaces?: ItemId | null;
   /** The citations that link this item to its source sessions. Each one must name a session of the item. */
   readonly evidence?: readonly Citation[];
 };
@@ -428,6 +495,8 @@ export interface SessionMove {
   readonly scanSeq: number;
   readonly deliverSeq: number;
   readonly userEvents: number;
+  readonly chars?: number;
+  readonly oldestMs?: number | null;
 }
 
 export interface CursorMoves {
@@ -443,6 +512,9 @@ export interface BudgetPatch {
   readonly maintenanceMs?: number | null;
   readonly lastReviewMs?: number | null;
   readonly reviewDue?: boolean;
+  readonly sideRuns?: number;
+  readonly reviewClockMs?: number | null;
+  readonly reviewNew?: number;
 }
 
 export interface ParkedBatch {
@@ -703,24 +775,24 @@ function linkSources(tx: WriteTx, item: RuleItem, evidence: readonly Citation[])
   return total > MAX_SOURCE_SESSIONS ? curationErr('CURATION_LIMIT') : ok(changed);
 }
 
-function insertItem(tx: WriteTx, item: RuleItem, nowMs: number): void {
+function insertItem(tx: WriteTx, { item, look = 'none', replaces = null }: ItemPut, nowMs: number): void {
   const { type, title, line, body, why } = item.fields;
   tx.run(`INSERT INTO items (id, type, state, title, line, body, why, pinned, revision, created_ms, active_since_ms,
-    updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-  item.id, type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.createdAtMs, item.activeSinceMs, nowMs);
+    updated_ms, look, replaces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+  item.id, type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.createdAtMs, item.activeSinceMs, nowMs, look, replaces);
 }
 
 function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> {
-  const { item } = write;
+  const { item, look, replaces } = write;
   const evidence = write.evidence ?? [];
   if (item.sources.length > MAX_SOURCE_SESSIONS || evidence.length > MAX_DELTA_CITATIONS) {
     return curationErr('CURATION_LIMIT');
   }
   const sessions = new Set(item.sources.map(source => source.sessionId));
   if (evidence.some(({ sessionId }) => !sessions.has(sessionId))) return schema();
-  const stored = tx.get('SELECT type, state, title, line, body, why, pinned, active_since_ms FROM items WHERE id = ?', item.id);
+  const stored = tx.get('SELECT type, state, title, line, body, why, pinned, active_since_ms, look, replaces FROM items WHERE id = ?', item.id);
   if (stored === undefined) {
-    insertItem(tx, item, nowMs);
+    insertItem(tx, write, nowMs);
     const linked = linkSources(tx, item, evidence);
     return linked.ok ? ok(undefined) : linked;
   }
@@ -740,11 +812,14 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> 
   const linked = linkSources(tx, item, evidence);
   if (!linked.ok) return linked;
   const itemChanged = fieldsChanged || from !== item.state || (stored.pinned === 1) !== item.pinned ||
-    stored.active_since_ms !== item.activeSinceMs;
+    stored.active_since_ms !== item.activeSinceMs || (look !== undefined && look !== stored.look) ||
+    (replaces !== undefined && replaces !== stored.replaces);
   if (itemChanged || linked.value) {
     tx.run(`UPDATE items SET type = ?, state = ?, title = ?, line = ?, body = ?, why = ?, pinned = ?,
-      active_since_ms = ?, revision = revision + 1, updated_ms = ? WHERE id = ?`,
-    type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.activeSinceMs, nowMs, item.id);
+      active_since_ms = ?, revision = revision + 1, updated_ms = ?, look = coalesce(?, look),
+      replaces = CASE WHEN ? THEN ? ELSE replaces END WHERE id = ?`,
+    type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.activeSinceMs, nowMs, look ?? null,
+    replaces === undefined ? 0 : 1, replaces ?? null, item.id);
   }
   return ok(undefined);
 }
@@ -754,8 +829,8 @@ function buryItem(tx: WriteTx, write: ItemBury, nowMs: number): ShellResult<void
   if (stored === undefined) return err('NOT_FOUND');
   if (stored.state === 'promoted') return curationErr('CURATION_TRANSITION');
   if (stored.pinned === 1) return curationErr('CURATION_PINNED');
-  const buried = tx.get(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms)
-    SELECT id, type, title, line, body, why, ?, ? FROM items WHERE id = ? RETURNING id`, write.reason, nowMs, write.itemId);
+  const buried = tx.get(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms, replaces)
+    SELECT id, type, title, line, body, why, ?, ?, replaces FROM items WHERE id = ? RETURNING id`, write.reason, nowMs, write.itemId);
   const graveId = buried === undefined ? undefined : int(buried, 'id');
   if (graveId === undefined) return damaged();
   tx.run(`INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone)
@@ -848,7 +923,7 @@ function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
     }
   }
   for (const move of sessions) {
-    const row = tx.get('SELECT scan_seq, deliver_seq, user_events FROM session_scan WHERE session_id = ?', move.sessionId);
+    const row = tx.get('SELECT scan_seq, deliver_seq, user_events, chars, oldest_ms FROM session_scan WHERE session_id = ?', move.sessionId);
     const scanSeq = row === undefined ? null : int(row, 'scan_seq');
     const deliverSeq = row === undefined ? null : int(row, 'deliver_seq');
     const userEvents = row === undefined ? null : int(row, 'user_events');
@@ -856,11 +931,18 @@ function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
     if ((scanSeq !== null && move.scanSeq < scanSeq) || (deliverSeq !== null && move.deliverSeq < deliverSeq)) {
       return curationErr('CURATION_CURSOR');
     }
-    if (scanSeq === move.scanSeq && deliverSeq === move.deliverSeq && userEvents === move.userEvents) continue;
-    tx.run(`INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (session_id) DO UPDATE SET scan_seq = excluded.scan_seq, deliver_seq = excluded.deliver_seq,
-      user_events = excluded.user_events, updated_ms = excluded.updated_ms`,
-    move.sessionId, move.scanSeq, move.deliverSeq, move.userEvents, plan.nowMs);
+    const storedChars = row === undefined ? 0 : int(row, 'chars');
+    const storedOldest = row === undefined ? null : optionalInt(row, 'oldest_ms');
+    if (storedChars === undefined || storedOldest === undefined) return damaged();
+    const chars = move.chars ?? storedChars;
+    const oldestMs = move.oldestMs === undefined ? storedOldest : move.oldestMs;
+    if (scanSeq === move.scanSeq && deliverSeq === move.deliverSeq && userEvents === move.userEvents &&
+      chars === storedChars && oldestMs === storedOldest) continue;
+    tx.run(`INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms, chars, oldest_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET scan_seq = excluded.scan_seq,
+      deliver_seq = excluded.deliver_seq, user_events = excluded.user_events, updated_ms = excluded.updated_ms,
+      chars = excluded.chars, oldest_ms = excluded.oldest_ms`,
+    move.sessionId, move.scanSeq, move.deliverSeq, move.userEvents, plan.nowMs, chars, oldestMs);
   }
   return ok(undefined);
 }
@@ -900,10 +982,15 @@ function applyBudget(tx: WriteTx, plan: CommitPlan): void {
       backoff_until_ms = CASE WHEN ? THEN ? ELSE backoff_until_ms END,
       maintenance_ms = CASE WHEN ? THEN ? ELSE maintenance_ms END,
       last_review_ms = CASE WHEN ? THEN ? ELSE last_review_ms END,
-      review_due = CASE WHEN ? THEN ? ELSE review_due END WHERE id = 1`,
+      review_due = CASE WHEN ? THEN ? ELSE review_due END,
+      side_runs = CASE WHEN ? THEN ? ELSE side_runs END,
+      review_clock_ms = CASE WHEN ? THEN ? ELSE review_clock_ms END,
+      review_new = CASE WHEN ? THEN ? ELSE review_new END WHERE id = 1`,
     has(patch.failureCount), patch.failureCount ?? null, has(patch.failureKey), patch.failureKey ?? null,
     has(patch.backoffUntilMs), patch.backoffUntilMs ?? null, has(patch.maintenanceMs), patch.maintenanceMs ?? null,
-    has(patch.lastReviewMs), patch.lastReviewMs ?? null, has(patch.reviewDue), patch.reviewDue === true ? 1 : 0);
+    has(patch.lastReviewMs), patch.lastReviewMs ?? null, has(patch.reviewDue), patch.reviewDue === true ? 1 : 0,
+    has(patch.sideRuns), patch.sideRuns ?? null, has(patch.reviewClockMs), patch.reviewClockMs ?? null,
+    has(patch.reviewNew), patch.reviewNew ?? null);
   }
   for (const { sessionId, fromSeq, toSeq, code } of plan.parked ?? []) {
     tx.run('INSERT INTO parked_batches (session_id, from_seq, to_seq, code, parked_ms) VALUES (?, ?, ?, ?, ?)',
@@ -1026,6 +1113,7 @@ function changeFor(tx: ReadTx, item: StoredItem, request: UserMutationRequest, c
 
 /** A buried item: the fields of its newest graveyard copy and the source links that the copy kept. */
 interface Buried {
+  readonly replaces: ItemId | null;
   readonly graveId: number;
   readonly fields: ItemFields;
   readonly sources: readonly ItemSource[];
@@ -1033,12 +1121,13 @@ interface Buried {
 }
 
 function newestGrave(tx: ReadTx, itemId: ItemId): ShellResult<Buried | undefined> {
-  const row = tx.get(`SELECT id, type, title, line, body, why FROM graveyard WHERE item_id = ?
+  const row = tx.get(`SELECT id, type, title, line, body, why, replaces FROM graveyard WHERE item_id = ?
     ORDER BY removed_ms DESC, id DESC LIMIT 1`, itemId);
   if (row === undefined) return ok(undefined);
   const graveId = int(row, 'id');
   const fields = fieldsOf(row);
-  if (graveId === undefined) return damaged();
+  const replaces = replacementOf(row);
+  if (graveId === undefined || replaces === undefined) return damaged();
   if (!fields.ok) return fields;
   const links = tx.all('SELECT session_id, seq, gone FROM graveyard_sources WHERE graveyard_id = ? ORDER BY session_id, seq LIMIT ?',
     graveId, MAX_DELTA_CITATIONS + 1);
@@ -1054,7 +1143,7 @@ function newestGrave(tx: ReadTx, itemId: ItemId): ShellResult<Buried | undefined
     evidence.push({ sessionId, seq });
   }
   const sources = [...gone].map(([sessionId, isGone]) => ({ sessionId, gone: isGone }));
-  return ok({ graveId, fields: fields.value, sources, evidence });
+  return ok({ graveId, fields: fields.value, sources, evidence, replaces });
 }
 
 /**
@@ -1068,14 +1157,14 @@ function restoreBuried(
   const grave = newestGrave(tx, request.itemId);
   if (!grave.ok) return grave;
   if (grave.value === undefined) return err('NOT_FOUND');
-  const { graveId, fields, sources, evidence } = grave.value;
+  const { graveId, fields, sources, evidence, replaces } = grave.value;
   const buried: RuleItem = {
     id: request.itemId, state: 'retired', fields, pinned: false, createdAtMs: request.nowMs, activeSinceMs: null, sources,
   };
   const restored = applyUserAction(buried, 'restore', counts, request.nowMs);
   if (!restored.ok) return restored;
   const planned = applyPlan(tx, identity, {
-    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: restored.value, evidence }],
+    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: restored.value, evidence, replaces }],
     ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.state }],
   });
   if (!planned.ok) return planned;
