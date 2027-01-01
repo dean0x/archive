@@ -1085,10 +1085,10 @@ export function commitBuiltPlan(
 function replacementCheck(
   tx: ReadTx, identity: StoreIdentity, item: StoredItem, age?: ReplacementAge,
 ): ShellResult<ReplacementCheck> {
+  if (age !== undefined && age.revision !== identity.revision) return stale();
   if (item.replaces === null) return ok({ original: null, older: undefined });
   const loaded = loadItems(tx, 'i.id = ?', [item.replaces]);
   if (!loaded.ok) return loaded;
-  if (age !== undefined && age.revision !== identity.revision) return stale();
   return ok({ original: loaded.value[0] ?? null, older: age?.older });
 }
 

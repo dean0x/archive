@@ -107,6 +107,21 @@ it('detaches a replacement when the original leaves the active list', () => {
   expect(notes(env).find(note => note.state === 'candidate')).toMatchObject({ replaces: null, look: 'wait' });
 });
 
+it.each(['accept', 'keep'] as const)('refuses a stale %s after the original retires', action => {
+  const env = fixture();
+  const next = propose(env, 'supersede', source);
+  const { identity } = good(store.readSnapshot(env.store, { deadline: LIMIT }));
+  const request = { itemId: next.id, nowMs: T0 + 40, replacementAge: { revision: identity.revision, older: false } };
+  good(mutate(env, 'retire', original));
+
+  const result = action === 'accept'
+    ? store.applyUserMutation(env.store, { ...request, generation: 1, mutation: 'accept' }, LIMIT)
+    : store.commitLook(env.store, { ...request, guard: { generation: 1 }, verdict: { kind: 'keep' } }, LIMIT);
+
+  expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+  expect(waiting(env)).toMatchObject({ id: next.id, replaces: null, look: 'wait' });
+});
+
 it('keeps a decision of the user on accept and pin', () => {
   const env = fixture();
   commitItems(env, [put('waiting', 'wish', 'Use a flat box.', { state: 'candidate', activeSinceMs: null })]);
