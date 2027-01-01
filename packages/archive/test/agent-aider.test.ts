@@ -495,6 +495,47 @@ describe('the answers and notices of an Aider session', () => {
     ]);
   });
 
+  const env = `TOKEN=${VALUE}`;
+  const show = '/git show HEAD:.env';
+  const next = aiderTurn('Invented request.', 'Invented answer.');
+  const kept = [`prompt no|${show}`, 'prompt claimed|Invented request.', 'answer|Invented answer.'];
+
+  it.each([
+    ['with an empty line before it', `A=1\n\n#### Database  \n${env}\n\n${env}`],
+    ['with no empty line before it, and a second one after it', `A=1\n#### a  \n\n#### Database  \n${env}\n\n${env}`],
+    ['with an empty line after it', `A=1\n\n#### Database  \n\n${env}\n\n${env}`],
+    ['with more such lines after it', `A=1\n\n#### a  \n#### b  \n${env}\n\n#### c  \n\n#### d  \n${env}\n\n${env}`],
+    ['as its last line', `A=1\n\n#### Database`],
+    ['as its last lines', `A=1\n\n#### a  \n#### b`],
+  ])('takes a line with the mark of a prompt in the output of a command as a part of it, %s', (_how, output) => {
+    expect(rowsOf([aiderPrompt(show), aiderNotice(output), next])).toEqual(kept);
+  });
+
+  it('stores the next prompt after an output whose last line has the mark of a prompt, with no answer to it', () => {
+    const output = aiderNotice('A=1\n\n#### Database');
+
+    expect(rowsOf([aiderPrompt(show), output, aiderPrompt('Invented request.'), aiderNotice('^C KeyboardInterrupt'), next]))
+      .toEqual([`prompt no|${show}`, 'prompt claimed|Invented request.', 'prompt claimed|Invented request.', 'answer|Invented answer.']);
+  });
+
+  // No write of Aider is known that leaves an output with no end line.
+  it('takes no prompt that an answer follows while an output has no end line', () => {
+    expect(rowsOf([aiderPrompt(show), '> A=1\n', next, aiderTurn('Invented next.', 'Invented next answer.')]))
+      .toEqual([`prompt no|${show}`, 'prompt claimed|Invented next.', 'answer|Invented next answer.']);
+  });
+
+  it('reads 1,000,000 characters of such lines in an output in under two seconds', () => {
+    const text = aiderSession([aiderPrompt(show), '> A=1\n', '\n#### a  \n'.repeat(100_000), `${env}  \n`, next]);
+    expect(text.length).toBeGreaterThan(1_000_000);
+    writeHistory(root, text);
+    const began = performance.now();
+
+    const { rows } = read(listed()[0] as ListedSession);
+
+    expect(told(rows)).toEqual(kept);
+    expect(performance.now() - began).toBeLessThan(2_000);
+  });
+
   it('makes one dropped row of the reasoning, with each form of its tags', () => {
     const tag = 'thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b';
     const reasoning = `<${tag}>\n\nInvented thought ${VALUE}.\n</not-the-tag>\n\n</${tag}>`;

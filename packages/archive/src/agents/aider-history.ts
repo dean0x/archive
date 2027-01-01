@@ -249,10 +249,31 @@ function takePrompt(state: State, at: number): number {
     state.pending = true;
     return end;
   }
-  state.open = false;
   state.last = 'prompt';
   takePromptBlock(state, trimmed(lines.slice(at, end).map(line => line.slice('#### '.length, -2))));
   return end;
+}
+
+/**
+ * A line with the mark of a prompt while the output of the program has no end line yet: it is a part of the output, and
+ * no prompt. It ends with two spaces too, so it can be the last line of the output. Plain text directly after such a
+ * line, or after the first such lines and empty ones, shows that the output goes on.
+ */
+function takeInOutput(state: State, at: number): number {
+  const { lines } = state;
+  let first = at;
+  while (first < lines.length && isPrompt(lines[first] as string)) first += 1;
+  let end = first;
+  let again = false;
+  while (end < lines.length && (lines[end] === '' || isPrompt(lines[end] as string))) {
+    again ||= lines[end] !== '';
+    end += 1;
+  }
+  const text = end < lines.length && !isMarked(lines[end] as string);
+  if (text && (!again || lines[end - 1] !== '')) return end;
+  state.open = false;
+  state.last = 'notice';
+  return first;
 }
 
 /** The lines after the first one of a commit message, up to the one that ends with two spaces. */
@@ -392,6 +413,7 @@ function takeLine(state: State, at: number): number {
 
 function takeAt(state: State, at: number): number {
   const line = state.lines[at] as string;
+  if (state.open && isPrompt(line)) return takeInOutput(state, at);
   if (isPrompt(line) && state.lines[at - 1] === '') return takePrompt(state, at);
   state.scripted ||= !state.prompted && SCRIPTED.test(line);
   if (!isMarked(line)) return takeLine(state, at);

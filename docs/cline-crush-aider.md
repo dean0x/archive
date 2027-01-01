@@ -76,6 +76,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - **Cline, copy first:** if the archive stores a copy before its original, the shared text is there two times.
 - **Crush:** if two databases hold the same session and one of them goes away, messages can get the mark "undone". Their text stays.
 - **Aider, reasoning:** if an end tag stands inside a line and a later answer has one too, the text between them can be lost.
+- **Aider, output of a command:** after an output line that ends with two spaces, a later line that starts with `####` can count as your prompt.
 - **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.
 - **Aider, times:** the history has only the start time of a session, with no time zone. Each message gets that time.
 - **Aider, after an update:** west of UTC, a session from the first hours after the update can wait until you run `archive init`.
