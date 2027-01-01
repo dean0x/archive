@@ -1,3 +1,4 @@
+import { ok } from '@internal/contract';
 import { packCheck } from '../../src/core/check-pack.js';
 import type { CheckNote } from '../../src/core/check-pack.js';
 import { clipEventText, packBatch } from '../../src/core/curator-io.js';
@@ -155,7 +156,7 @@ export function packSecondLook(): CurationResult<PackedBatch> {
     sources: entries([user(source)], index),
   }));
   const counts: ItemCounts = { active: { lesson: 1, decision: 0, pitfall: 0, wish: 0 }, candidates: notes.length };
-  const packed = packCheck(notes, [active], counts, T0);
+  const packed = packCheck(notes, [active], counts, T0, () => ok({ hits: [] }));
   if (!packed.ok) return packed;
   return packed.value.sentItemIds.size === notes.length && packed.value.citations.length === notes.length
     ? packed : curationErr('CURATION_LIMIT');

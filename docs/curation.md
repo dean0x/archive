@@ -60,7 +60,7 @@ Claude Code gets the notes at a new session start, after `/clear` and after a co
 
 A wish can qualify for the second look after one clear message that you typed in Claude Code. Other note kinds need support from two sessions. A message from an agent, a question, a guess or an order for one task does not establish a wish.
 
-The second look is a separate call. It asks if the evidence supports the note, if the rule still applies and if it changes what an agent does. The model can keep, repair, drop or defer a note. If it drops the note, the curator retires it with a reason. If it defers the note or gives no usable answer, the note waits. New evidence can qualify it for another check.
+The second look is a separate call. It asks if the evidence supports the note, if the rule still applies and if it changes what an agent does. Before the call, the curator checks that each candidate still has enough support. If it does not, the note waits. The model can keep, repair, drop or defer a note. If it drops the note, the curator retires it with a reason. If it defers the note or gives no usable answer, the note waits. New evidence can qualify it for another check.
 
 A replacement or proposed edit waits without changing the active note. A keep or repair result can activate the new note and remove the old one from the active list in one step. `accept` can also approve the change. `restore` can bring back the old note and remove its replacement from the active list.
 
@@ -136,7 +136,7 @@ The calls use your Claude Code account. There is no daily call or token limit pe
 | One agent answer | 1,500 |
 | One summary | 4,000 |
 
-An extract keeps eligible user messages, summaries and only the last available answer of each turn. The second look and review read the cited evidence without this selection rule.
+An extract keeps eligible user messages, summaries and only the last available answer of each turn. The second look and review read the cited evidence without this selection rule. Each check or review call takes evidence from one trust class. The curator leaves out notes whose text does not pass its current checks.
 
 If usage is unknown or a used slot has no log entry, the report counts the estimate for a full pack. A sign-out with no token count or zero tokens uses no call and no tokens of the day.
 

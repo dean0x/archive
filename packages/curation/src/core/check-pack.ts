@@ -7,6 +7,9 @@ import { applyLook, isEligible, isTyped } from './rules.js';
 import type { BatchEvidence, ItemCounts, RuleItem } from './rules.js';
 import type { ItemId } from './schema.js';
 import { MAX_CHECK_ITEMS } from './schedule.js';
+import type { TrustClass } from './session-entries.js';
+import { hasSecretText } from './text.js';
+import type { SecretScan } from './text.js';
 
 const SOURCES_PER_CHECK = 3;
 
@@ -35,8 +38,7 @@ export interface CheckNote {
 
 /** One typed source first, then the newest live sources. A source is not sent twice for one note. */
 function bestSources(sources: readonly PackEntry[]): readonly PackEntry[] {
-  const newest = sources.filter(({ event, excluded }) => excluded !== true && isEligible(event))
-    .map(entry => ({ entry, facts: factsOf(entry) }))
+  const newest = sources.map(entry => ({ entry, facts: factsOf(entry) }))
     .toSorted((a, b) => (b.facts.atMs ?? -1) - (a.facts.atMs ?? -1) || b.entry.event.seq - a.entry.event.seq);
   const typed = newest.find(({ facts }) => isTyped(facts));
   return (typed === undefined ? newest : [typed, ...newest.filter(row => row !== typed)])
@@ -80,26 +82,33 @@ function checkInput(notes: readonly CheckNote[], active: readonly RuleItem[]): P
 
 /** Pack a prefix of complete notes. The field and event limits leave room for the first note. */
 export function packCheck(
-  notes: readonly CheckNote[], active: readonly RuleItem[], counts: ItemCounts, nowMs: number,
+  notes: readonly CheckNote[], active: readonly RuleItem[], counts: ItemCounts, nowMs: number, scan: SecretScan,
 ): CurationResult<PackedBatch> {
   const accepted: CheckNote[] = [];
   const byId = activeById(active);
+  const context = notes.length === 0 ? [] : active.filter(({ fields }) => !hasSecretText(scan, fields.line));
   const reserved = new Set<ItemId>();
   let available = counts;
-  let packed = checkInput([], active);
+  let trust: TrustClass | undefined;
+  let packed = checkInput([], context);
   for (const { item, sources: evidence } of notes.slice(0, MAX_CHECK_ITEMS)) {
     const original = originalOf(item, byId);
     const affected = original?.id ?? item.id;
     if (reserved.has(affected) || !hasCheckPlace(item, original, available, nowMs)) continue;
-    const sources = bestSources(evidence);
-    if (sources.length === 0) return curationErr('CURATION_EVIDENCE');
+    const eligible = evidence.filter(({ event, excluded }) => excluded !== true && isEligible(event));
+    const strongest = eligible.reduce<TrustClass | undefined>((best, entry) =>
+      best === undefined || entry.trust < best ? entry.trust : best, undefined);
+    if (strongest === undefined) return curationErr('CURATION_EVIDENCE');
+    if (trust !== undefined && trust !== strongest) continue;
+    const sources = bestSources(eligible.filter(entry => entry.trust === strongest));
     const next = { item, sources };
-    const proposed = checkInput([...accepted, next], active);
+    const proposed = checkInput([...accepted, next], context);
     if (proposed.stdin.length > MAX_INPUT_CHARS) {
       if (accepted.length === 0) return curationErr('CURATION_LIMIT');
       break;
     }
     accepted.push(next);
+    trust = strongest;
     packed = proposed;
     reserved.add(affected);
     const { type } = item.fields;

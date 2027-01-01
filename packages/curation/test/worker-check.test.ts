@@ -1,16 +1,20 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { storePath } from '@internal/archive';
 import { NAMES, ok } from '@internal/contract';
+import type { SessionId } from '@internal/contract';
 import { expect, it } from 'vitest';
+import { AGENTS_PATH } from '../../archive/src/store/paths.js';
 import { MAX_INPUT_CHARS, parseCheckOutput, TRUNCATION_MARK } from '../src/core/curator-io.js';
+import type { PackedBatch } from '../src/core/curator-io.js';
 import { pinCommand } from '../src/shell/commands.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { commitPlan } from '../src/shell/store.js';
-import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import type { CommitPlan, ItemPut, ItemWrite } from '../src/shell/store.js';
 import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { itemId, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
-import { sessionId } from './fixtures/real-archive.js';
+import { agentId, sessionId } from './fixtures/real-archive.js';
 import { HOUR, LIMIT, MINUTE, answer, cite, createRig, fail, good, hang, startEnv } from './fixtures/worker-rig.js';
 import type { Behaviour, Rig } from './fixtures/worker-rig.js';
 
@@ -29,7 +33,7 @@ function write(rig: Rig, items: readonly ItemWrite[], budget?: CommitPlan['budge
   }
 }
 
-function note(name: string, over: Partial<ReturnType<typeof ruleItem>> = {}, seqs = [1]): ItemWrite {
+function note(name: string, over: Partial<ReturnType<typeof ruleItem>> = {}, seqs = [1]): ItemPut {
   return { kind: 'put', item: ruleItem(name, 'wish', 'Use a small box.', { ...pending, ...over }),
     evidence: seqs.map(seq => cite(source, seq)) };
 }
@@ -112,6 +116,85 @@ it('checks at most ten notes, oldest first', async () => {
   await rig.go();
 
   expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual(Array.from({ length: 10 }, (_, n) => itemId(`note-${11 - n}`)));
+});
+
+const liveSources = (...ids: readonly SessionId[]) =>
+  ids.map(sessionId => ({ sessionId, gone: false }));
+
+function typedSource(rig: Rig): void {
+  rig.writer.capture(source, [{ kind: 'user', text: 'Use a small box.', at: new Date(rig.time.now).toISOString() }]);
+}
+
+function prompt(rig: Rig, n: number, agent = 'codex') {
+  const id = agentId(n);
+  rig.writer.capture(id, [{ kind: 'system', text: `Use box ${n}.`, at: new Date(rig.time.now).toISOString() }]);
+  rig.writer.side(id, { agent, prompts: [[1, 1, 'later']] });
+  return cite(id, 1);
+}
+
+it('sets the class of a check from the oldest note and defers a note of another class', async () => {
+  const rig = createRig();
+  const weak = prompt(rig, 1);
+  typedSource(rig);
+  write(rig, [
+    { ...note('weak', { state: 'active', activeSinceMs: rig.time.now, createdAtMs: rig.time.now - 1,
+      sources: liveSources(weak.sessionId) }), evidence: [weak] },
+    { ...note('mixed', { sources: liveSources(weak.sessionId, source) }), evidence: [weak, cite(source, 1)] },
+  ]);
+  rig.script(checkReply(), checkReply());
+
+  await rig.go();
+  expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual([itemId('weak')]);
+  expect((rig.requests[0]?.batch as PackedBatch | undefined)?.class).toBeNull();
+  expect([...rig.requests[0]?.batch.batch.keys() ?? []]).toEqual([`${weak.sessionId}#1`]);
+  expect(notes(rig).find(({ id }) => id === itemId('mixed'))?.look).toBe('ready');
+  rig.advance(pace);
+  await rig.go();
+  expect([...rig.requests[1]?.batch.sentItemIds ?? []]).toEqual([itemId('mixed')]);
+  expect([...rig.requests[1]?.batch.batch.keys() ?? []]).toEqual([`${source}#1`]);
+});
+
+it('leaves a wish to wait if an agent is off and the remaining source is not enough', async () => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1), prompt(rig, 2, 'pi')];
+  const sources = liveSources(...evidence.map(({ sessionId }) => sessionId));
+  write(rig, [{ ...note('two-prompts', { sources }), evidence }]);
+  writeFileSync(storePath(rig.project.project, AGENTS_PATH), JSON.stringify({ v: 1, agents: {}, off: ['codex'] }), { mode: 0o600 });
+  rig.script(checkReply());
+
+  await rig.go();
+
+  expect(rig.requests).toHaveLength(0);
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+  expect(attempts(rig)).toEqual([]);
+});
+
+it.each(['title', 'line', 'body', 'why'] as const)('leaves a due note to wait if its stored %s fails the current scan', async field => {
+  const marked = 'A marked test phrase.';
+  const rig = createRig({ archive: { scanSecrets: (text: string) => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+  typedSource(rig);
+  const fields = { ...ruleItem('marked', 'wish', 'Use a small box.').fields, [field]: marked };
+  write(rig, [note('marked', { fields })]);
+  rig.script(checkReply());
+
+  await rig.go();
+
+  expect(rig.requests).toHaveLength(0);
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+});
+
+it('leaves a marked active note out of the check context', async () => {
+  const marked = 'A marked test phrase.';
+  const rig = createRig({ archive: { scanSecrets: (text: string) => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+  rig.seed(1, 1);
+  const fields = ruleItem('marked', 'wish', marked).fields;
+  write(rig, [note('marked', { state: 'active', look: 'kept', activeSinceMs: rig.time.now, fields }), note('clean')]);
+  rig.script(checkReply());
+
+  await rig.go();
+
+  expect(rig.requests[0]?.batch.stdin).not.toContain(marked);
+  expect(rig.requests[0]?.batch.stdin).not.toContain(itemId('marked'));
 });
 
 it('uses a typed event first, then the newest sources, and sends only whole notes that fit', async () => {

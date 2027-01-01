@@ -5,13 +5,16 @@ import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import { isEligible } from '../core/rules.js';
 import type { SourceGroup } from '../core/rules.js';
+import { hasSecretText } from '../core/text.js';
+import type { SecretScan } from '../core/text.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { Runner } from '../core/runners.js';
 import { parseItemId } from '../core/schema.js';
-import type { CuratorDelta } from '../core/schema.js';
+import type { CuratorDelta, ItemId } from '../core/schema.js';
 import {
   MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
   modelGate, PARK_AFTER_FAILURES, recordFailure, recordPaidFailure, reviewDue,
@@ -309,6 +312,8 @@ interface Job {
   /** The store revision that the batch was packed at. */
   readonly revision: number;
   readonly reviewPart?: number;
+  /** Review members settled by this part, including notes left out of the call. */
+  readonly reviewMembers?: ReadonlySet<string>;
 }
 
 function cursorsOf(job: Job): CursorMoves {
@@ -354,7 +359,7 @@ function recordRunFailure(
   };
   const written = park && part !== undefined && job !== undefined
     ? commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
-      const finished = finishReviewPart(tx, part, job.batch.sentItemIds, nowMs);
+      const finished = finishReviewPart(tx, part, job.reviewMembers ?? job.batch.sentItemIds, nowMs);
       return finished.ok ? ok({ ...plan, budget: { ...budget, ...finished.value } }) : finished;
     })
     : commitPlan(run.store, plan, run.deadline());
@@ -529,7 +534,7 @@ async function commitReply(
         }
       }
       const finished = job.reviewPart === undefined ? ok({})
-        : finishReviewPart(tx, job.reviewPart, job.batch.sentItemIds, nowMs);
+        : finishReviewPart(tx, job.reviewPart, job.reviewMembers ?? job.batch.sentItemIds, nowMs);
       if (!finished.ok) return finished;
       const { items, signals, ops } = planned.value;
       refusals = planned.value.refusals;
@@ -561,9 +566,10 @@ async function commitReply(
 // ---- extract mode ----
 
 /** The notes for the deduplication context: pinned first, then active, then candidates. */
-function contextItems(items: readonly StoredItem[]): readonly ContextItem[] {
+function contextItems(items: readonly StoredItem[], scan: SecretScan): readonly ContextItem[] {
   const rank = (item: StoredItem): number => (item.pinned ? 0 : item.state === 'active' ? 1 : 2);
-  return items.filter(item => item.state === 'active' || item.state === 'candidate')
+  return items.filter(({ state, fields }) =>
+    (state === 'active' || state === 'candidate') && !hasSecretText(scan, fields.title, fields.line))
     .toSorted((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
     .map(({ id, state, fields, pinned }) => ({ id, type: fields.type, state, title: fields.title, line: fields.line, pinned }));
 }
@@ -620,8 +626,8 @@ async function sendPack(
   if (scan.trust === null) return idle('waiting-text');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
-    nowMs, mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
-    delivery: scan.delivery,
+    nowMs, mode: 'extract', items: contextItems(snapshot.items, deps.archive.scanSecrets),
+    tracked: scan.tracked, trust: scan.trust, use: scan.use, delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
   const { batch, moves, delivery, fault, passed } = delivered.value;
@@ -698,10 +704,10 @@ function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readon
   const entries: PackEntry[] = [];
   for (const { sessionId, event } of sources) {
     const origin = origins.value.get(sessionId);
-    if (origin === undefined) continue;
+    if (origin?.notes !== 'yes') continue;
     const entry = storedEntry(run.p, run.deps.archive, origin, sessionId, event);
     if (!entry.ok) return entry;
-    if (entry.value !== undefined) entries.push(entry.value);
+    if (entry.value !== undefined && isEligible(entry.value.event)) entries.push(entry.value);
   }
   return ok(entries.toSorted((a, b) => a.trust - b.trust));
 }
@@ -736,11 +742,25 @@ function reviewEvidence(held: Held, reviewable: readonly StoredItem[]): ShellRes
 
 const MAX_REVIEW_ITEMS = Math.floor(MAX_REVIEW_RESOLVES / REVIEW_SOURCES_PER_ITEM);
 
+/** Keep the notes of the strongest class in this part, and notes with no usable event. */
+function reviewPartItems({ items, entries }: Evidence): readonly ContextItem[] {
+  const trust = entries[0]?.trust;
+  const byCitation = new Map(entries.map(({ sessionId, event, trust }) => [`${sessionId}#${event.seq}`, trust]));
+  return items.flatMap(item => {
+    const sources = item.sources ?? [];
+    const classOf = ({ sessionId, seq }: typeof sources[number]) => byCitation.get(`${sessionId}#${seq}`);
+    const own = sources.filter(source => !source.gone && classOf(source) !== undefined);
+    if (own.length > 0 && !own.some(source => classOf(source) === trust)) return [];
+    return [{ ...item, sources: sources.filter(source => source.gone || (trust !== undefined && classOf(source) === trust)) }];
+  });
+}
+
 /** Keep only the sources of notes in this part. Shorten the part if its evidence does not fit. */
 function packReview(evidence: Evidence): ShellResult<PackedBatch> {
-  let items = evidence.items;
+  let items = reviewPartItems(evidence);
   for (let pass = 0; pass <= MAX_REVIEW_ITEMS; pass += 1) {
-    const cited = new Set(items.flatMap(item => (item.sources ?? []).map(source => `${source.sessionId}#${source.seq}`)));
+    const cited = new Set(items.flatMap(item => (item.sources ?? []).filter(source => !source.gone)
+      .map(source => `${source.sessionId}#${source.seq}`)));
     const entries = evidence.entries.filter(({ sessionId, event }) => cited.has(`${sessionId}#${event.seq}`));
     const packed = packBatch({ mode: 'review', items, entries });
     if (!packed.ok) return packed;
@@ -768,19 +788,26 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot, revision: number):
     const ids = new Set(queued.value);
     items = items.filter(item => ids.has(item.id));
   }
-  const evidence = reviewEvidence(held, items.slice(0, MAX_REVIEW_ITEMS));
+  const skipped: ItemId[] = [];
+  const safe = items.slice(0, MAX_REVIEW_ITEMS).filter(({ id, fields: { title, line } }) => {
+    if (!hasSecretText(run.deps.archive.scanSecrets, title, line)) return true;
+    skipped.push(id);
+    return false;
+  });
+  const evidence = reviewEvidence(held, safe);
   if (!evidence.ok) return recordRunFailure(held, snapshot, evidence.error.code, undefined);
   const packed = packReview(evidence.value);
   if (!packed.ok) return recordRunFailure(held, snapshot, packed.error.code, undefined);
+  const reviewMembers = new Set([...packed.value.sentItemIds, ...skipped]);
   let reviewPart = part ?? 0;
-  if (reviewPart === 0 && packed.value.sentItemIds.size > 0) {
+  if (reviewPart === 0 && reviewMembers.size > 0) {
     const guard = guardOf(held, { storeRevision: revision, noPendingPurge: true });
-    const reserved = reserveReviewPart(run.store, { deadline: run.deadline(), guard }, part === undefined, packed.value.sentItemIds);
+    const reserved = reserveReviewPart(run.store, { deadline: run.deadline(), guard }, part === undefined, reviewMembers);
     if (!reserved.ok) return recordRunFailure(held, snapshot, reserved.error.code, undefined);
     reviewPart = reserved.value;
     revision = reviewPart;
   }
-  const job: Job = { mode: 'review', batch: packed.value, moves: [], revision, reviewPart };
+  const job: Job = { mode: 'review', batch: packed.value, moves: [], revision, reviewPart, reviewMembers };
   // With no live source, no delta can bind to evidence.
   if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
   return dispatch(held, snapshot, job);
@@ -872,7 +899,10 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
     revision = scanned.revision;
     if (scanned.scan.trust !== null) return sendPack(held, current, scanned);
   }
-  const check = prepareCheck(run.p, run.deps.archive, run.store, current, run.deadline(), nowMs);
+  const prepared = prepareCheck(run.p, run.deps.archive, run.store, current, run.deadline(), nowMs);
+  const check = prepared instanceof Promise ? await run.control.until(prepared) : prepared;
+  const ended = run.control.reason();
+  if (check === undefined || ended !== undefined) return endedOutcome(ended);
   if (!check.ok) return recordRunFailure(held, current, check.error.code, undefined);
   const { batch, wait } = check.value;
   if (wait.length > 0) {

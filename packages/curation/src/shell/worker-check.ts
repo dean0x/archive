@@ -1,20 +1,23 @@
-import { ok } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
+import { isOtherAgent, ok } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { packCheck, readyChecks } from '../core/check-pack.js';
 import type { CheckNote } from '../core/check-pack.js';
+import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, PackedBatch } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
-import { isEligible } from '../core/rules.js';
+import { hasSupport, isEligible } from '../core/rules.js';
+import type { BoundCitation, SessionFacts } from '../core/rules.js';
 import type { ItemId } from '../core/schema.js';
 import { MAX_CHECK_ITEMS, PARK_AFTER_FAILURES } from '../core/schedule.js';
+import { hasSecretText } from '../core/text.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
 import { readAttempt, readSourceLinks } from './store.js';
 import type { StoreSnapshot, StoredLink } from './store.js';
-import { UNREADABLE_ROW, storedEntry } from './worker-facts.js';
+import { UNREADABLE_ROW, readSessionGroups, storedEntry } from './worker-facts.js';
 
-type CheckArchive = Pick<ArchivePort, 'readEvents' | 'resolveCitation' | 'sessionOrigins'>;
+type CheckArchive = Pick<ArchivePort, 'copyGroups' | 'readEvents' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins'>;
 
 /** Resolve each selected source once. The store bounds the links of each note. */
 function checkEntries(
@@ -52,12 +55,31 @@ interface CheckWork {
   readonly wait: readonly ItemId[];
 }
 
+function supportSessions(
+  entries: readonly PackEntry[], groups: ReadonlyMap<SessionId, SessionId>,
+): ReadonlyMap<SessionId, SessionFacts> {
+  const sessions = new Map<SessionId, SessionFacts>();
+  for (const { sessionId, trust } of entries) {
+    const group = groups.get(sessionId);
+    if (group !== undefined) sessions.set(sessionId, { group, trust, claude: !isOtherAgent(sessionId) });
+  }
+  return sessions;
+}
+
+const supportCitations = (entries: readonly PackEntry[]): readonly BoundCitation[] =>
+  entries.map(entry => ({ sessionId: entry.sessionId, seq: entry.event.seq, kind: entry.event.kind,
+    agent: entry.event.agent, ...factsOf(entry) }));
+
 /** Read the eligibility, paid tries and live evidence of the oldest notes with room. */
 export function prepareCheck(
   p: ProjectRef, archive: CheckArchive, store: Store, snapshot: StoreSnapshot, deadline: StoreDeadline, nowMs: number,
-): ShellResult<CheckWork> {
-  const due = readyChecks(snapshot.items, snapshot.counts, nowMs);
+): ShellResult<CheckWork> | Promise<ShellResult<CheckWork>> {
   const wait: ItemId[] = [];
+  const due = readyChecks(snapshot.items, snapshot.counts, nowMs).filter(({ id, fields: { title, line, body, why } }) => {
+    if (!hasSecretText(archive.scanSecrets, title, line, body, why)) return true;
+    wait.push(id);
+    return false;
+  });
   const selected = withTx(store, { mode: 'read', deadline }, tx => {
     const items: typeof due[number][] = [];
     for (const item of due) {
@@ -71,7 +93,7 @@ export function prepareCheck(
   if (!selected.ok) return selected;
   const active = snapshot.items.filter(item => item.state === 'active');
   const pack = (notes: readonly CheckNote[]): ShellResult<CheckWork> => {
-    const packed = packCheck(notes, active, snapshot.counts, nowMs);
+    const packed = packCheck(notes, active, snapshot.counts, nowMs, archive.scanSecrets);
     return packed.ok ? ok({ batch: packed.value, wait }) : packed;
   };
   if (selected.value.length === 0) return pack([]);
@@ -79,11 +101,19 @@ export function prepareCheck(
   if (!links.ok) return links;
   const entries = checkEntries(p, archive, links.value);
   if (!entries.ok) return entries;
-  const notes: CheckNote[] = [];
-  for (const item of selected.value) {
-    const sources = entries.value.get(item.id) ?? [];
-    if (sources.length === 0) wait.push(item.id);
-    else notes.push({ item, sources });
-  }
-  return pack(notes);
+  const candidates = selected.value.filter(({ state }) => state === 'candidate').flatMap(({ id }) => entries.value.get(id) ?? []);
+  const groups = readSessionGroups(p, archive, [...new Set(candidates.map(({ sessionId }) => sessionId))]);
+  const packSupported = (resolved: ShellResult<ReadonlyMap<SessionId, SessionId>>): ShellResult<CheckWork> => {
+    if (!resolved.ok) return resolved;
+    const notes: CheckNote[] = [];
+    for (const item of selected.value) {
+      const sources = entries.value.get(item.id) ?? [];
+      if (sources.length === 0 || (item.state === 'candidate' && !hasSupport(
+        item.fields.type, item.sources, [], supportCitations(sources), supportSessions(sources, resolved.value),
+      ))) wait.push(item.id);
+      else notes.push({ item, sources });
+    }
+    return pack(notes);
+  };
+  return groups instanceof Promise ? groups.then(packSupported) : packSupported(groups);
 }

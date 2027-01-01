@@ -66,6 +66,13 @@ function rowFacts(
 /** True when a session of another agent is among the ids: only then can two sessions be copies. */
 const anyOtherAgent = (ids: readonly SessionId[]): boolean => ids.some(isOtherAgent);
 
+/** Claude Code sessions count separately. Other sessions can be copies. */
+export function readSessionGroups(
+  p: ProjectRef, archive: Pick<FactsArchive, 'copyGroups'>, ids: readonly SessionId[],
+): ShellResult<ReadonlyMap<SessionId, SessionId>> | Promise<ShellResult<ReadonlyMap<SessionId, SessionId>>> {
+  return anyOtherAgent(ids) ? archive.copyGroups(p, ids) : ok(new Map(ids.map(id => [id, id])));
+}
+
 export interface MaintenanceSources {
   /** The contradiction sessions of Claude Code, each as its own source. */
   readonly sessions: ReadonlyMap<SessionId, SourceGroup>;
@@ -123,7 +130,7 @@ async function liveSessions(p: ProjectRef, archive: FactsArchive, ids: readonly 
   if (ids.length === 0) return ok({ sessions: new Map(), origins: new Map() });
   const origins = archive.sessionOrigins(p, ids);
   if (!origins.ok) return origins;
-  const groups = anyOtherAgent(ids) ? await archive.copyGroups(p, ids) : ok(new Map(ids.map(id => [id, id])));
+  const groups = await readSessionGroups(p, archive, ids);
   if (!groups.ok) return groups;
   const sessions = new Map<SessionId, SessionFacts>();
   for (const [id, origin] of origins.value) {

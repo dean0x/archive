@@ -211,7 +211,7 @@ export function linksOf(evidence: readonly BoundCitation[]): readonly SourceLink
 }
 
 /** A wish can use one typed message. Other notes need support from two sources. */
-function hasSupport(
+export function hasSupport(
   type: ItemType, sources: readonly ItemSource[], links: readonly SourceLink[], evidence: readonly BoundCitation[],
   sessions: ReadonlyMap<SessionId, SessionFacts>,
 ): boolean {

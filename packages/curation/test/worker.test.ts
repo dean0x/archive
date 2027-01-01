@@ -23,7 +23,7 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
 import type { CuratorRequest } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
-import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import type { CommitPlan, ItemPut, ItemWrite } from '../src/shell/store.js';
 import { DEFAULT_SCAN_LIMITS, deliverArchive, scanArchive } from '../src/shell/worker-scan.js';
 import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
@@ -2532,7 +2532,7 @@ describe('the prompts of another agent', () => {
 });
 
 describe('a review of notes with sources of more than one class', () => {
-  const sourced = (slug: string, id: SessionId, seq: number): ItemWrite => ({
+  const sourced = (slug: string, id: SessionId, seq: number): ItemPut => ({
     kind: 'put', item: ruleItem(slug, 'lesson', `A line of ${slug}.`, { sources: [{ sessionId: id, gone: false }] }),
     evidence: [cite(id, seq)],
   });
@@ -2541,19 +2541,54 @@ describe('a review of notes with sources of more than one class', () => {
     return rig.go();
   };
 
-  it('sends only the sources of the strongest class that is there', async () => {
+  it('reviews notes of each class with their evidence in separate parts of one round', async () => {
     const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 1));
-    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
+    const weak = agentId(1);
+    const strong = sessionId(1);
+    otherSession(rig, weak, texts('Other', 1));
+    rig.writer.capture(strong, recentPrompts(rig, texts('Mine', 1)));
+    const sources = [strong, weak].map(sessionId => ({ sessionId, gone: false }));
+    const mixed = { kind: 'put', item: ruleItem('zulu', 'lesson', 'A line of zulu.', { sources }),
+      evidence: [cite(strong, 1), cite(weak, 1)] } as const;
 
-    // The note of the weak source is first by its name, so only the class can put the other source first.
-    await review(rig, [sourced('alpha', agentId(1), 1), sourced('zulu', sessionId(1), 1)]);
+    await review(rig, [sourced('alpha', weak, 1), mixed]);
+    await runLater(rig);
 
-    expect(rig.requests[0]!.batch.mode).toBe('review');
-    expect(classes(rig)).toEqual([1]);
-    expect(citesOf(rig, 0)).toEqual([`${sessionId(1)}#1`]);
-    expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 1.');
-    expect([...rig.requests[0]!.batch.sentItemIds]).toHaveLength(2);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['review', 'review']);
+    expect(classes(rig)).toEqual([1, 2]);
+    expect(rig.requests.map(({ batch }) => [...batch.sentItemIds])).toEqual([[itemId('zulu')], [itemId('alpha')]]);
+    expect([citesOf(rig, 0), citesOf(rig, 1)]).toEqual([[`${strong}#1`], [`${weak}#1`]]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(weak);
+    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, lastReviewMs: rig.time.now });
+  });
+
+  it('omits a marked note from extract context', async () => {
+    const marked = 'A marked test phrase.';
+    const rig = createRig({ archive: { scanSecrets: text => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+    rig.seed(1, 1);
+    storeWrites(rig, { items: [put('flagged', 'lesson', marked), put('clean', 'lesson', 'Use a small box.')] });
+
+    expect(await rig.go()).toMatchObject({ mode: 'extract' });
+
+    expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual([itemId('clean')]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(marked);
+  });
+
+  it('omits a marked note from review context and ends the round', async () => {
+    const marked = 'A marked test phrase.';
+    const rig = createRig({ archive: { scanSecrets: text => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 2)));
+    const clean = sourced('clean', sessionId(1), 1);
+    const flagged = sourced('flagged', sessionId(1), 2);
+    const item = ruleItem('flagged', 'lesson', marked);
+
+    await review(rig, [clean, { ...flagged, item }]);
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(1);
+    expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual([itemId('clean')]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(marked);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
   it('sends a prompt source of class 2 whole, and nothing of a source that may not be sent', async () => {
@@ -2965,7 +3000,7 @@ describe('a project with only Claude Code', () => {
       { ...every, guardPath: 9, listRecentSessions: 0, listSessions: 1, readEvents: 0, readAnchorSibling: 2 },
       {
         ...every, guardPath: 13, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
-        scanSecrets: 2, readAnchorSibling: 4,
+        scanSecrets: 4, readAnchorSibling: 4,
       },
     ]);
   });

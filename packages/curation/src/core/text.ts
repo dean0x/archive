@@ -80,3 +80,8 @@ export function containsSecret(scan: SecretScan, text: string): boolean {
     return true;
   }
 }
+
+/** Check each note text under the current rules before it can leave the store. */
+export function hasSecretText(scan: SecretScan, ...texts: readonly string[]): boolean {
+  return texts.some(text => containsSecret(scan, text));
+}
