@@ -8,6 +8,7 @@ import {
   crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush,
 } from '../../../tests/helpers/agent-databases.js';
 import type { InventedCrush } from '../../../tests/helpers/agent-databases.js';
+import { DEEP, DEEP_TEXT, TOO_DEEP, deepJson, withDeep } from '../../../tests/helpers/deep-value.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -331,6 +332,31 @@ describe('the scan of the Crush databases', () => {
     expect(before).toEqual(['Invented request.', '{"command":"ls"}', 'parser.ts\n']);
     expect([first.agents['crush']?.stored, first.refused]).toEqual([1, undefined]);
     expect(everything()).not.toContain('Text of another project.');
+  });
+
+  it('drops a call with a deep input and its result, and stores each other text', async () => {
+    const db = database(own());
+    // The input of a call is a text with its own JSON, so the database takes it at any depth.
+    db.message(SESSION, 'assistant', [crushCall('c1', 'invented', deepJson(TOO_DEEP)), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('c1', 'Invented result.')]);
+    db.message(SESSION, 'user', [crushText('Invented prompt after.'), crushFinish('stop')]);
+
+    await run();
+
+    expect(texts()).toEqual(['Invented request.', LISTED_FILE_DROP, LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect([everything().includes(DEEP_TEXT), everything().includes('Invented result.')]).toEqual([false, false]);
+  });
+
+  it('stores each other message of a session with a deep part of an unknown kind', async () => {
+    const db = database(own());
+    db.message(SESSION, 'assistant', withDeep(JSON.stringify([{ type: 'invented', data: DEEP }, crushFinish()])));
+    db.message(SESSION, 'user', [crushText('Invented prompt after.'), crushFinish('stop')]);
+
+    await run();
+
+    expect(texts()).toEqual(['Invented request.', 'Invented prompt after.']);
+    expect(side().unknown).toMatchObject([{ type: 'crush.damaged', count: 1 }]);
+    expect(everything()).not.toContain(DEEP_TEXT);
   });
 
   it('asks Git one time for a database, not for each session', async () => {

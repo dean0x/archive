@@ -9,6 +9,7 @@ import {
   GOOSE_MESSAGES, GOOSE_SCHEMA, changeDatabase, gooseSessionsTable, insertRow,
 } from '../../../tests/helpers/agent-databases.js';
 import type { Value } from '../../../tests/helpers/agent-databases.js';
+import { DEEP, DEEP_TEXT, withDeep } from '../../../tests/helpers/deep-value.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -27,7 +28,7 @@ import type { ScanReport } from '../src/agents/scan.js';
 import { AGENT_TABLE, sessionPlaces } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { checkActiveProject } from '../src/project.js';
-import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
+import { LISTED_FILE_DROP, NO_CALL_DROP } from '../src/redact/secret-files.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { forgetSessions } from '../src/forget.js';
 import { findHeader } from '../src/store/headers.js';
@@ -1084,6 +1085,24 @@ describe('the scan of a Goose database', () => {
     await run();
 
     expect([everything().includes(CONTROL), everything().includes(VALUE)]).toEqual([true, false]);
+  });
+
+  it.each<readonly [string, object, readonly string[]]>([
+    // The result of a call that was not read has no judged call.
+    ['a deep input of a call', request('c1', 'shell', { command: 'ls', extra: DEEP }), [NO_CALL_DROP]],
+    ['a deep part of an unknown kind', { type: 'invented', value: DEEP }, [NO_CALL_DROP]],
+  ])('stores each other message of a session with %s', async (_name, part, kept) => {
+    addSession();
+    message('user', [text('Invented prompt before.')]);
+    message('assistant', withDeep(JSON.stringify([part])));
+    message('user', [response('c1', 'Invented result.')]);
+    message('user', [text('Invented prompt after.')]);
+
+    await run();
+
+    expect([kinds(), texts()]).toEqual([['done'], ['Invented prompt before.', ...kept, 'Invented prompt after.']]);
+    expect(side().unknown).toMatchObject([{ type: 'goose.damaged', count: 1 }]);
+    expect([everything().includes(DEEP_TEXT), everything().includes('Invented result.')]).toEqual([false, false]);
   });
 
   it('gives a stored text to a search', async () => {

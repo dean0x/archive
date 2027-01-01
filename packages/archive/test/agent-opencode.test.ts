@@ -10,6 +10,7 @@ import {
   bumpSession as bump, changeDatabase, insertRow as insert,
 } from '../../../tests/helpers/agent-databases.js';
 import type { Value } from '../../../tests/helpers/agent-databases.js';
+import { DEEP, DEEP_TEXT, withDeep } from '../../../tests/helpers/deep-value.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -1467,6 +1468,22 @@ describe('the scan of an OpenCode database', () => {
     expect(undone()).toEqual([]);
   });
 
+  it.each<readonly [string, object]>([
+    ['a deep input of a call', ran('c1', 'bash', { command: 'ls', extra: DEEP }, 'Invented result.')],
+    ['a deep part of an unknown kind', { type: 'invented', value: DEEP }],
+  ])('stores each other text of a session with %s', async (_name, part) => {
+    addSession();
+    talk('Invented prompt before.', 'Invented answer.');
+    message('assistant', [withDeep(JSON.stringify(part))]);
+    message('user', [text('Invented prompt after.')]);
+
+    await run();
+
+    expect(texts()).toEqual(['Invented prompt before.', 'Invented answer.', 'Invented prompt after.']);
+    expect(side().unknown).toMatchObject([{ type: 'opencode.damaged', count: 1 }]);
+    expect([everything().includes(DEEP_TEXT), everything().includes('Invented result.')]).toEqual([false, false]);
+  });
+
   it('does not read a session with a folder that is not absolute', async () => {
     addSession(SESSION, { directory: '.' });
     talk('Text of no folder.', 'Its answer.');
@@ -1674,6 +1691,22 @@ describe('the scan of an OpenCode database', () => {
 
   describe('with the 2.x tables', () => {
     beforeEach(() => change(db => db.exec(`DROP TABLE session_v2; ${TABLES_2}`)));
+
+    it.each<readonly [string, object]>([
+      ['a deep input of a call', ran2('c1', 'shell', { command: 'ls', extra: DEEP }, 'Invented result.')],
+      ['a deep part of an unknown kind', { type: 'invented', value: DEEP }],
+    ])('stores each other text of a session with %s', async (_name, item) => {
+      addSession2();
+      user2('Invented prompt before.');
+      row2('assistant', withDeep(JSON.stringify({ time: { created: START, completed: START }, content: [item] })));
+      user2('Invented prompt after.');
+
+      await run();
+
+      expect(texts()).toEqual(['Invented prompt before.', 'Invented prompt after.']);
+      expect(side().unknown).toMatchObject([{ count: 1 }]);
+      expect([everything().includes(DEEP_TEXT), everything().includes('Invented result.')]).toEqual([false, false]);
+    });
 
     it('stores a session, a second full read adds no event, and a search finds its words', async () => {
       addSession2();
