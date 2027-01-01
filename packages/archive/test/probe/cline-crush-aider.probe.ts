@@ -257,9 +257,10 @@ describe.runIf(ACTIVE)(CRUSH_SUITE, () => {
 
   // The names of the tools and of their fields are read from the sources.
   it(FORM_TEST, () => {
-    // The control: the program itself wrote the values into its database, so the check of the store below can fail.
+    // The control: the program itself wrote the value of the view into its database, so the check of the store below can
+    // fail. Crush hides the value in the result of the shell, so its mark shows that the command ran.
     const raw = written(sessionsIn(place).database);
-    expect(silentWays({ 'cat .env': [raw, ENV_VALUE], 'view of .env.local': [raw, LOCAL_ENV_VALUE] })).toEqual([]);
+    expect(silentWays({ 'cat .env': [raw, 'SHOP_TOKEN=[REDACTED:secret'], 'view of .env.local': [raw, LOCAL_ENV_VALUE] })).toEqual([]);
     const { reads, holds } = whole();
     noUnknownRows(reads);
     const texts = [FIRST, NOTE, ANSWER_ONE, SECOND, ANSWER_TWO];

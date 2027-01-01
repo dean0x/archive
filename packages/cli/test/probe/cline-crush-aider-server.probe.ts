@@ -247,8 +247,8 @@ describe.runIf(ACTIVE)(NO_ENTRY_SUITE, () => {
     const ours = markerServer(scratch, 'ours');
     const control = markerServer(scratch, 'control');
     writeFileSync(join(scratch.folder('home', '.config', 'goose'), 'config.yaml'), 'GOOSE_MODE: auto\n');
-    // Our entry needs a Goose that ran on this machine: the folder of its sessions shows that.
-    scratch.folder('home', '.local', 'share', 'goose', 'sessions');
+    // Our entry needs a Goose that ran on this machine: the file of its sessions shows that. Only its place is looked at.
+    writeFileSync(join(scratch.folder('home', '.local', 'share', 'goose', 'sessions'), 'sessions.db'), '');
     added = unwrap(setUpEntries(project, {
       env: scratch.env({}), source: { node: process.execPath, entry: ours.entry },
       table: activeTable(null, ['goose']), noWait: true, putBack: true,
