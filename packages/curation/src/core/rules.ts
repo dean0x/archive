@@ -72,7 +72,7 @@ const TRANSITIONS: Readonly<Record<ItemState, readonly ItemState[]>> = {
   retired: ['active'],
   promoted: [],
 };
-export const MAX_ACTIVE = 30;
+export const MAX_ACTIVE = 40;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
@@ -125,7 +125,7 @@ function validCounts(counts: ItemCounts): boolean {
   return nonnegativeInteger(counts.candidates) && ITEM_TYPES.every(type => nonnegativeInteger(counts.active[type]));
 }
 
-/** True when the counts stay inside every cap: 30 active, 10 active per type and 50 candidates. */
+/** True when the counts stay inside the active and candidate caps. */
 export function withinCaps(counts: ItemCounts): boolean {
   return validCounts(counts) && counts.candidates <= MAX_CANDIDATES &&
     ITEM_TYPES.every(type => counts.active[type] <= MAX_ACTIVE_PER_TYPE) &&

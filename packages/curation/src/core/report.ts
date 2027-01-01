@@ -5,7 +5,7 @@ import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
 import type { ItemState, RuleItem } from './rules.js';
-import { ITEM_TYPES } from './schema.js';
+import { ITEM_LABELS, ITEM_TYPES, itemCountsByType } from './schema.js';
 import type { ItemType } from './schema.js';
 
 /** A bounded list: the newest entries and the size of the whole set. */
@@ -139,7 +139,7 @@ function tally(counts: readonly StateCount[]): InstalledStatus['items'] {
   const countOf = (state: ItemState, type: ItemType): number =>
     counts.filter(row => row.state === state && row.type === type).reduce((sum, row) => sum + row.count, 0);
   const perType = (state: ItemState): Record<ItemType, number> =>
-    ({ decision: countOf(state, 'decision'), pitfall: countOf(state, 'pitfall'), lesson: countOf(state, 'lesson') });
+    itemCountsByType(type => countOf(state, type));
   const byState: Record<ItemState, Record<ItemType, number>> = {
     candidate: perType('candidate'), active: perType('active'), deprecated: perType('deprecated'),
     retired: perType('retired'), promoted: perType('promoted'),
@@ -180,7 +180,7 @@ export function buildStatus(input: StatusInput): InstalledStatus {
 }
 
 function typeLine(counts: Readonly<Record<ItemType, number>>): string {
-  return ITEM_TYPES.map(type => `${type} ${counts[type]}`).join(', ');
+  return ITEM_TYPES.map(type => `${ITEM_LABELS[type]} ${counts[type]}`).join(', ');
 }
 
 /** A program that writes lessons, as a user reads it. */
@@ -416,7 +416,7 @@ function sourceText(source: SourceView): string {
 export function formatShow(report: ShowReport): string {
   const { item } = report;
   const lines = [
-    `${item.id} (${item.type}, ${item.state}${item.pinned ? ', pinned' : ''})`,
+    `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${item.pinned ? ', pinned' : ''})`,
     `title: ${item.title}`,
     `line: ${item.line}`,
     `why: ${item.why}`,

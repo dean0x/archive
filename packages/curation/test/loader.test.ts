@@ -76,6 +76,15 @@ describe('the loader through the curation handler', () => {
   });
 
   describe('session-start notes', () => {
+    it('shows what the user wants first and uses the four note labels', () => {
+      const rig = makeRig();
+      const lines = ['wish: Smaller examples', 'decision: Local stores', 'pitfall: Missing keys', 'lesson: Short notes'];
+      const items = lines.map((_, n) => ({ id: itemId(`note-${n}`), title: 'Title', body: 'Body', why: 'Reason' }));
+      writeIndex(rig.project, `${CONTEXT_FRAME}${lines.join('\n')}`, { items });
+
+      const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
+      expect(text).toContain('What you want: Smaller examples\nDecision: Local stores\nTrap: Missing keys\nWay to work: Short notes');
+    });
     function ledgerOnly(name = "archive's notes' entry.js"): { rig: Rig; entry: string; ledger: string } {
       const entry = join(emptyRoot(false), name);
       writeFileSync(entry, '');
@@ -106,7 +115,7 @@ describe('the loader through the curation handler', () => {
       const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
 
       expect(text).toContain(`\nTo search notes, run: '${process.execPath}' '${entry}' notes\n`);
-      expect(text.endsWith(INDEX_TEXT.slice(CONTEXT_FRAME.length))).toBe(true);
+      expect(text.endsWith('Way to work: Line one')).toBe(true);
     });
 
     it('leaves out the command when the entry path has a line break', () => {
@@ -115,19 +124,22 @@ describe('the loader through the curation handler', () => {
       expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: `${CONTEXT_FRAME}${DELEGATION}` }));
     });
 
-    it('keeps 30 full lessons and both lines of guidance within the context limit', () => {
+    it('keeps 40 full notes and both lines of guidance within the context limit', () => {
       const { rig } = ledgerOnly();
       const items = Array.from({ length: MAX_INDEX_LINES }, (_, n) => ({
         id: itemId(`note-${n}`), title: 'Lesson title', body: 'A'.repeat(1_000), why: 'B'.repeat(300),
       }));
-      const lines = items.map((_, n) => `lesson: Note ${String(n).padStart(2, '0')} ${'x'.repeat(102)}`);
+      const kinds = ['wish', 'decision', 'pitfall', 'lesson'];
+      const labels = ['What you want', 'Decision', 'Trap', 'Way to work'];
+      const bodies = items.map((_, n) => `Note ${String(n).padStart(2, '0')} ${'x'.repeat(102)}`);
+      const lines = bodies.map((body, n) => `${kinds[Math.floor(n / 10)]}: ${body}`);
       writeIndex(rig.project, `${CONTEXT_FRAME}${lines.join('\n')}`, { items });
 
       const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
 
       expect([...text].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
       expect(text.includes(DELEGATION) && text.includes("' notes\n")).toBe(true);
-      expect(text.endsWith(lines.join('\n'))).toBe(true);
+      expect(text.endsWith(bodies.map((body, n) => `${labels[Math.floor(n / 10)]}: ${body}`).join('\n'))).toBe(true);
     });
 
     it('reads the short text at hook start but rejects bad details on the full read', () => {
@@ -141,7 +153,7 @@ describe('the loader through the curation handler', () => {
       expect(needsIndexRefresh(rig.project.project, archive)).toBe(false);
     });
 
-    it('refuses a version 2 short line that fails its text rules', () => {
+    it('refuses a short line that fails its text rules', () => {
       const rig = loadOnly();
       const snapshot = JSON.parse(readFileSync(indexPath(rig), 'utf8'));
       snapshot.text = `${CONTEXT_FRAME}lesson: \`shell\``;
@@ -152,17 +164,17 @@ describe('the loader through the curation handler', () => {
 
     it('keeps the command and every lesson when an older index fills the context limit', () => {
       const { rig } = ledgerOnly();
-      const otherLines = Array.from({ length: MAX_INDEX_LINES - 1 }, (_, n) => `lesson: Note ${n}`);
+      const otherLines = Array.from({ length: 29 }, (_, n) => `lesson: Note ${n}`);
       const tail = `\n${otherLines.join('\n')}`;
       const head = `${CONTEXT_FRAME}lesson: `;
-      const text = `${head}${'x'.repeat(MAX_CONTEXT_CHARS - head.length - tail.length)}${tail}`;
+      const text = `${head}${'x'.repeat(4_400 - head.length - tail.length)}${tail}`;
       writeFileSync(indexPath(rig), JSON.stringify({ v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text }), { mode: 0o600 });
 
       const context = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
 
       expect([...context].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
-      expect(context.includes(DELEGATION) && context.includes("' notes\nlesson: x")).toBe(true);
-      expect(context.endsWith(tail)).toBe(true);
+      expect(context.includes(DELEGATION) && context.includes("' notes\nWay to work: x")).toBe(true);
+      expect(context.endsWith(tail.replaceAll('lesson:', 'Way to work:'))).toBe(true);
     });
   });
 
@@ -423,14 +435,14 @@ describe('the loader through the curation handler', () => {
     };
     const lines = (): readonly string[] => {
       const result = rig.call('SessionStart', { source: 'startup' });
-      return result.ok ? (result.value.additionalContext ?? '').split('\n').filter(line => line.startsWith('lesson: ')) : [];
+      return result.ok ? (result.value.additionalContext ?? '').split('\n').filter(line => line.startsWith('Way to work: ')) : [];
     };
-    expect(lines()).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
+    expect(lines()).toEqual(['Way to work: Line alpha', 'Way to work: Line beta']);
 
     run('pin', 'beta');
-    expect(lines()).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
+    expect(lines()).toEqual(['Way to work: Line beta', 'Way to work: Line alpha']);
     run('retire', 'beta');
-    expect(lines()).toEqual(['lesson: Line alpha']);
+    expect(lines()).toEqual(['Way to work: Line alpha']);
     run('purge', 'alpha');
     expect(lines()).toEqual([]);
   });
@@ -489,7 +501,7 @@ describe('the strict read of the index file', () => {
     ['an extra key', { extra: 1 }],
     ['a generation that is not a safe integer', { generation: 1.5 }],
     ['a negative revision', { revision: -1 }],
-    ['a format version of another number', { v: 2 }],
+    ['a format version of another number', { v: 4 }],
     ['an identity that is not a project id', { project: 'not-an-id' }],
   ])('refuses a file with %s', (_name, over) => {
     const rig = loadOnly();
@@ -528,10 +540,10 @@ describe('the strict read of the index file', () => {
 describe('the lessons for the server of another agent', () => {
   const env = { PATH: '/usr/bin' };
 
-  it('gives the checked index text as it is, and starts no worker', () => {
+  it('labels the checked index text and starts no worker', () => {
     const rig = loadOnly();
 
-    expect(sessionLessons(rig.project.project, env)).toBe(INDEX_TEXT);
+    expect(sessionLessons(rig.project.project, env)).toBe(`${CONTEXT_FRAME}Way to work: Line one`);
     expect(rig.launches).toEqual([]);
   });
 

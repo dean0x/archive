@@ -162,9 +162,9 @@ describe('the status command', () => {
       items: {
         total: 4,
         byState: {
-          candidate: { decision: 0, pitfall: 1, lesson: 0 }, active: { decision: 1, pitfall: 0, lesson: 2 },
-          deprecated: { decision: 0, pitfall: 0, lesson: 0 }, retired: { decision: 0, pitfall: 0, lesson: 0 },
-          promoted: { decision: 0, pitfall: 0, lesson: 0 },
+          candidate: { wish: 0, decision: 0, pitfall: 1, lesson: 0 }, active: { wish: 0, decision: 1, pitfall: 0, lesson: 2 },
+          deprecated: { wish: 0, decision: 0, pitfall: 0, lesson: 0 }, retired: { wish: 0, decision: 0, pitfall: 0, lesson: 0 },
+          promoted: { wish: 0, decision: 0, pitfall: 0, lesson: 0 },
         },
       },
       pendingForgets: { total: 2, unconfirmed: 1, sessions: 2 },

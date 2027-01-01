@@ -80,19 +80,61 @@ function indexJson(over: Record<string, unknown> = {}): Uint8Array {
   return encode(JSON.stringify({ v: 1, project: PROJECT_ID, generation: 1, revision: 4, text: TEXT, ...over }));
 }
 
+// The version, line-count and type checks of the 0.3.1 reader.
+function oldReaderTakes(v: number, lines: readonly string[]): boolean {
+  return v === 2 && lines.length <= 30 && lines.every(line => /^(?:decision|pitfall|lesson): /u.test(line));
+}
+
+const details = (n: number) => Array.from({ length: n }, (_, i) => ({
+  id: itemId(`note-${i}`), title: '𐐀'.repeat(80), body: '𐐀'.repeat(1_000), why: '𐐀'.repeat(300),
+}));
+
+const withLines = (lines: readonly string[]): string => `${CONTEXT_FRAME}${lines.join('\n')}`;
+
 describe('the file formats of the hook path', () => {
+  it('reads a version 2 file, but does not take a wish or line 31 in that version', () => {
+    const lines = Array.from({ length: 30 }, () => 'lesson: Line one');
+    expect(parseIndexFile(indexJson({ v: 2, items: details(30), text: withLines(lines) }))).toMatchObject({ ok: true, value: { v: 2 } });
+    for (const bad of [['wish: A lasting choice'], [...lines, 'lesson: Line 31']]) {
+      expect(parseIndexFile(indexJson({ v: 2, items: details(bad.length), text: withLines(bad) })).ok).toBe(false);
+    }
+  });
+
+  it.each([
+    ['a wish', ['wish: A lasting choice']],
+    ['line 31', Array.from({ length: 31 }, () => 'lesson: Line one')],
+  ] as const)('writes a version 3 index with %s that version 0.3.1 refuses', (_name, lines) => {
+    const bytes = good(encodeIndexFile({ project: PROJECT_ID as never, generation: 1, revision: 1,
+      text: withLines(lines), items: details(lines.length) }));
+    const file = good(parseIndexFile(bytes));
+
+    expect(file.v).toBe(3);
+    expect(oldReaderTakes(file.v, lines)).toBe(false);
+    expect(oldReaderTakes(2, lines)).toBe(false);
+  });
+
+  it('fits forty widest notes inside 256 KiB but not 192 KiB', () => {
+    const lines = ['wish', 'decision', 'pitfall', 'lesson'].flatMap(type =>
+      Array.from({ length: 10 }, () => `${type}: ${'𐐀'.repeat(110)}`));
+    const bytes = good(encodeIndexFile({ project: PROJECT_ID as never, generation: 1, revision: 1,
+      text: withLines(lines), items: details(40) }));
+
+    expect(bytes.length).toBeGreaterThan(192 * 1024);
+    expect(bytes.length).toBeLessThanOrEqual(256 * 1024);
+    expect(good(parseIndexFile(bytes))).toMatchObject({ v: 3 });
+  });
   // TP-33
   it('encodes an index file that parses back to the same project, generation, revision and text', () => {
     const items = [{ id: itemId('line'), title: 'Line title', body: 'Line body', why: 'Line reason' }];
     const base = { project: PROJECT_ID as never, generation: 2, revision: 9, text: TEXT };
     const bytes = good(encodeIndexFile({ ...base, items }));
-    expect(good(parseIndexFile(bytes))).toEqual({ ...base, v: 2, items: [{ ...items[0], type: 'lesson', line: 'Line one' }] });
-    expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual({ ...base, v: 2, items });
+    expect(good(parseIndexFile(bytes))).toEqual({ ...base, v: 3, items: [{ ...items[0], type: 'lesson', line: 'Line one' }] });
+    expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual({ ...base, v: 3, items });
   });
 
   // TP-37
   it.each([
-    ['another format version', indexJson({ v: 2 })],
+    ['another format version', indexJson({ v: 4 })],
     ['a missing key', encode(JSON.stringify({ v: 1, project: PROJECT_ID, generation: 1, text: TEXT }))],
     ['an extra key', indexJson({ extra: 1 })],
     ['a project that is not an id', indexJson({ project: 'not-an-id' })],
@@ -252,7 +294,7 @@ describe('the index file writer', () => {
 
     const file = good(parseIndexFile(readFileSync(pathIn(env, INDEX_FILE))));
     expect(file).toMatchObject({
-      v: 2, project: PROJECT_ID, generation: 1, revision,
+      v: 3, project: PROJECT_ID, generation: 1, revision,
       text: `${CONTEXT_FRAME}decision: Keep the loader free of the store\nlesson: Run the check before a commit`,
       items: [{ id: itemId('beta'), body: 'Body beta' }, { id: itemId('alpha'), body: 'Body alpha' }],
     });

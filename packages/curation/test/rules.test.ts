@@ -9,13 +9,13 @@ import type {
   BatchEvidence, CuratorContext, EventFacts, ItemCounts, ItemState, RuleItem, SessionFacts, SourceLink,
 } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
-import type { CuratorDelta, ItemFields } from '../src/core/schema.js';
+import type { CuratorDelta, ItemFields, ItemType } from '../src/core/schema.js';
 
 const day = 86_400_000;
 const fields: ItemFields = {
   type: 'decision', title: 'Local data', line: 'Use local data.', body: 'Keep a copy.', why: 'It saves time.',
 };
-const counts: ItemCounts = { active: { decision: 1, pitfall: 0, lesson: 0 }, candidates: 1 };
+const counts: ItemCounts = { active: { wish: 0, decision:1, pitfall: 0, lesson: 0 }, candidates: 1 };
 const states: readonly ItemState[] = ['candidate', 'active', 'deprecated', 'retired', 'promoted'];
 const allowed = new Set([
   'candidate:active', 'candidate:retired', 'active:deprecated', 'active:retired', 'active:promoted',
@@ -144,9 +144,15 @@ describe('item transitions and evidence', () => {
 });
 
 describe('item caps', () => {
+  test('allows 40 active items with ten of each kind, but not an eleventh wish', () => {
+    const active = { wish: 10, decision: 10, pitfall: 10, lesson: 10 };
+
+    expect(withinCaps({ active, candidates: 0 })).toBe(true);
+    expect(withinCaps({ active: { ...active, wish: 11 }, candidates: 0 })).toBe(false);
+  });
   test.each([
-    { active: { decision: 10, pitfall: 10, lesson: 10 }, candidates: 0 },
-    { active: { decision: 10, pitfall: 0, lesson: 0 }, candidates: 0 },
+    { active: { wish: 0, decision:10, pitfall: 10, lesson: 10 }, candidates: 0 },
+    { active: { wish: 0, decision:10, pitfall: 0, lesson: 0 }, candidates: 0 },
   ])('keeps an automatic addition a candidate at active counts $active', inventory => {
     expect(apply(add, null, undefined, inventory)).toMatchObject({
       ok: true, value: { item: { state: 'candidate', activeSinceMs: null } },
@@ -155,7 +161,7 @@ describe('item caps', () => {
 
   test('keeps new evidence on a candidate when automatic activation has no place', () => {
     const pending = value(apply({ ...add, citations: [second] }, null)).item;
-    const inventory = { ...counts, active: { decision: 10, pitfall: 0, lesson: 0 }, candidates: 50 };
+    const inventory = { ...counts, active: { wish: 0, decision:10, pitfall: 0, lesson: 0 }, candidates: 50 };
     expect(apply({ kind: 'reinforce', itemId: pending.id, citations: [first] }, pending, undefined, inventory)).toMatchObject({
       ok: true, value: { item: { state: 'candidate', sources: [expect.objectContaining({ sessionId: second.sessionId }),
         expect.objectContaining({ sessionId: first.sessionId })] } },
@@ -163,7 +169,7 @@ describe('item caps', () => {
   });
 
   test('refuses user accept and restore when the active places are full', () => {
-    const inventory = { ...counts, active: { decision: 10, pitfall: 0, lesson: 0 } };
+    const inventory = { ...counts, active: { wish: 0, decision:10, pitfall: 0, lesson: 0 } };
     expect(applyUserAction(item('candidate'), 'accept', inventory, day)).toMatchObject(error('CURATION_LIMIT'));
     expect(applyUserAction(item('retired'), 'restore', inventory, day)).toMatchObject(error('CURATION_LIMIT'));
   });
@@ -240,15 +246,15 @@ test('counts distinct contradiction sessions even when a source repeats', () => 
 });
 
 describe('withinCaps', () => {
-  const at = (active: Partial<Record<'decision' | 'pitfall' | 'lesson', number>>, candidates = 0): ItemCounts => ({
-    active: { decision: 0, pitfall: 0, lesson: 0, ...active }, candidates,
+  const at = (active: Partial<Record<ItemType, number>>, candidates = 0): ItemCounts => ({
+    active: { wish: 0, decision:0, pitfall: 0, lesson: 0, ...active }, candidates,
   });
 
   test('accepts the caps and refuses one more of each kind', () => {
-    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 10 }, 50))).toBe(true);
-    expect(withinCaps(at({ decision: 11 }))).toBe(false);
-    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 10 }, 51))).toBe(false);
-    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 9 }, 0))).toBe(true);
+    expect(withinCaps(at({ wish: 0, decision:10, pitfall: 10, lesson: 10 }, 50))).toBe(true);
+    expect(withinCaps(at({ wish: 0, decision:11 }))).toBe(false);
+    expect(withinCaps(at({ wish: 0, decision:10, pitfall: 10, lesson: 10 }, 51))).toBe(false);
+    expect(withinCaps(at({ wish: 0, decision:10, pitfall: 10, lesson: 9 }, 0))).toBe(true);
   });
 
   test('refuses a count that is negative or not a whole number', () => {
@@ -274,7 +280,7 @@ const addOf = (...sessions: readonly number[]) => ({ kind: 'add', fields, citati
 const world = (...sessions: readonly (readonly [SessionId, SessionFacts])[]) => new Map(sessions);
 const linkTo = (index: number, facts: Said | null, seq = 9): SourceLink => ({ ...citation(index, seq), facts });
 const sourcesOf = (...sessions: readonly number[]) => sessions.map(index => ({ sessionId: session(index), gone: false }));
-const none: ItemCounts = { active: { decision: 1, pitfall: 0, lesson: 0 }, candidates: 0 };
+const none: ItemCounts = { active: { wish: 0, decision:1, pitfall: 0, lesson: 0 }, candidates: 0 };
 
 const patch = (...sessions: readonly number[]) =>
   ({ kind: 'patch', itemId: id, fields: { title: 'New title' }, citations: citing(...sessions) }) as const;
@@ -497,7 +503,7 @@ describe('the places that a weak pack may take', () => {
   const typed = pack([1, mainUser], [21, mainUser]);
   const weak = pack([1, said('later', 2)], [21, said('later', 2)]);
   const sessions = world(claudeSession(1), otherSession(21));
-  const candidates = (n: number): ItemCounts => ({ active: { decision: 0, pitfall: 0, lesson: 0 }, candidates: n });
+  const candidates = (n: number): ItemCounts => ({ active: { wish: 0, decision:0, pitfall: 0, lesson: 0 }, candidates: n });
   // The cited session 21 is not among these.
   const full = (n: number) => item('candidate', { sources: sourcesOf(...Array.from({ length: n }, (_, at) => at + 100)) });
 

@@ -122,7 +122,7 @@ describe('readSnapshot', () => {
       project: store.project.projectId, enabled: true, generation: 1, revision: 0, purgeDebt: false,
     });
     expect(snapshot.pendingPurge).toBe(false);
-    expect(snapshot.counts).toEqual({ active: { decision: 0, pitfall: 0, lesson: 0 }, candidates: 0 });
+    expect(snapshot.counts).toEqual({ active: { wish: 0, decision: 0, pitfall: 0, lesson: 0 }, candidates: 0 });
     expect(snapshot.items).toEqual([]);
     expect(snapshot.header).toEqual({ position: 0, upper: null });
     expect(snapshot.budgets).toEqual({
@@ -144,7 +144,7 @@ describe('readSnapshot', () => {
     ]);
     const snapshot = good(readSnapshot(env.store, { deadline: limit }));
 
-    expect(snapshot.counts).toEqual({ active: { decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
+    expect(snapshot.counts).toEqual({ active: { wish: 0, decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
     expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123def456', 'les-a-abc123def456', 'les-b-abc123def456', 'pit-a-abc123def456']);
     const decision = snapshot.items.find(item => item.id === itemId('dec-a'));
     expect(decision).toEqual({
@@ -295,6 +295,7 @@ describe('readActiveIndex', () => {
     { slug: 'les-old', type: 'lesson', createdMs: T0 - 900 },
     { slug: 'les-new', type: 'lesson', createdMs: T0 - 900, lastUsedMs: T0 + 5 },
     { slug: 'pit-a', type: 'pitfall', createdMs: T0 - 500 },
+    { slug: 'a-wish', type: 'wish' },
     { slug: 'dec-old', type: 'decision', createdMs: T0 - 800, lastUsedMs: T0 - 100 },
     { slug: 'dec-new', type: 'decision', createdMs: T0 - 800, activeSinceMs: T0 - 50 },
     { slug: 'pin-les', type: 'lesson', pinned: true, createdMs: T0 - 999 },
@@ -303,13 +304,13 @@ describe('readActiveIndex', () => {
     { slug: 'ret-a', type: 'decision', state: 'retired' },
   ];
 
-  it('returns only active items: pinned first, then decisions, pitfalls and lessons, newest use first', () => {
+  it('returns only active items, in order of kind, pin and newest use', () => {
     const env = setup();
     seed(env, ranked);
     const index = good(readActiveIndex(env.store, limit));
 
     expect(index.map(item => item.id)).toEqual([
-      itemId('pin-les'), itemId('dec-new'), itemId('dec-old'), itemId('pit-a'), itemId('les-new'), itemId('les-old'),
+      itemId('a-wish'), itemId('dec-new'), itemId('dec-old'), itemId('pit-a'), itemId('pin-les'), itemId('les-new'), itemId('les-old'),
     ]);
   });
 

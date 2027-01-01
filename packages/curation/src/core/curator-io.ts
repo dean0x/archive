@@ -14,7 +14,7 @@ import type { TrustClass } from './session-entries.js';
 import { containsSecret } from './text.js';
 import type { SecretScan } from './text.js';
 
-export const MAX_SYSTEM_PROMPT_CHARS = 6_000;
+export const MAX_SYSTEM_PROMPT_CHARS = 7_000;
 /** The whole serialized input, including the deduplication context. */
 export const MAX_INPUT_CHARS = 40_000;
 /** The serialized notes that the input holds. */

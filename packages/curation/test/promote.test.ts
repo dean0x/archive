@@ -108,6 +108,9 @@ describe('core', () => {
   });
 
   describe('the skill file', () => {
+    test('refuses to make a skill from an active wish', () => {
+      expect(codeOf(planPromotion(item({ type: 'wish' }), cleanScan, sha256))).toBe('CURATION_TRANSITION');
+    });
     test('the bytes are the UTF-8 form of the text and the digest is their SHA-256', () => {
       const plan = value(planPromotion(item(), cleanScan, sha256));
       expect(new TextDecoder().decode(plan.bytes)).toBe(plan.text);

@@ -383,11 +383,12 @@ describe('curator output', () => {
     expect(parseCuratorOutput(reply([object]), options(batch))).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
   });
 
-  test('TP-22 keeps the first three good notes, and a bad note takes no place', () => {
-    const titled = (title: string) => ({ ...add, fields: { ...fields, title } });
+  test('TP-22 keeps the first six good notes, and a bad note takes no place', () => {
+    const titles = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'];
+    const notes = titles.map(title => ({ ...add, fields: { ...fields, title } }));
     const bad = { ...add, citations: [`${session(2)}#1`] };
-    const parsed = value(parseCuratorOutput(reply([bad, titled('One'), titled('Two'), titled('Three'), titled('Four')]), options(batch)));
-    expect(parsed.deltas.map(delta => delta.kind === 'add' && delta.fields.title)).toEqual(['One', 'Two', 'Three']);
+    const parsed = value(parseCuratorOutput(reply([bad, ...notes]), options(batch)));
+    expect(parsed.deltas.map(delta => delta.kind === 'add' && delta.fields.title)).toEqual(titles.slice(0, 6));
     expect(parsed.refusals).toEqual({ leftOut: 2, reasons: [{ check: 'citation-unknown', field: 'citations' }, { check: 'note-count' }] });
   });
 
@@ -534,7 +535,7 @@ describe('curator output', () => {
     test.each([
       ['a refused add', [merge, drop, badAdd], ['supersede', 'retire']],
       ['a refused add in the first place', [badAdd, drop, merge], ['retire', 'supersede']],
-      ['a fourth good note', [merge, drop, add, add], ['supersede', 'retire', 'add']],
+      ['a seventh good note', [merge, drop, ...Array(5).fill(add)], ['supersede', 'retire', 'add', 'add', 'add', 'add']],
     ])('stays whole with %s', (_title, deltas, kinds) => {
       const parsed = value(parseCuratorOutput(reply(deltas), options(two)));
       expect(parsed.deltas.map(delta => delta.kind)).toEqual(kinds);
@@ -611,8 +612,8 @@ describe('curator output', () => {
 
 describe('prompt and bounds', () => {
   // TP-150
-  test('TP-150 the fixed system prompt stays within 6,000 characters', () => {
-    expect(MAX_SYSTEM_PROMPT_CHARS).toBe(6_000);
+  test('TP-150 the fixed system prompt stays within 7,000 characters', () => {
+    expect(MAX_SYSTEM_PROMPT_CHARS).toBe(7_000);
     expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
     expect(SYSTEM_PROMPT.length).toBeGreaterThan(1_000);
   });

@@ -2,7 +2,7 @@ import { CLI_COMMAND_NAME, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import type { ActiveNote } from './hook-files.js';
 import { CONTEXT_FRAME } from './render.js';
-import { parseItemId } from './schema.js';
+import { ITEM_LABELS, parseItemId } from './schema.js';
 
 const LIST_CAP = 8_000;
 const FULL_CAP = 24_000;
@@ -56,7 +56,7 @@ export function parseLedger(text: string): readonly Note[] {
 export function activeNote(item: ActiveNote): Note {
   return {
     id: item.id, title: item.title, scope: 'project',
-    text: `## ${item.id}: ${item.title}\n\n${item.type}: ${item.line}\n\n${item.body}\n\nWhy: ${item.why}`,
+    text: `## ${item.id}: ${item.title}\n\n${ITEM_LABELS[item.type]}: ${item.line}\n\n${item.body}\n\nWhy: ${item.why}`,
   };
 }
 

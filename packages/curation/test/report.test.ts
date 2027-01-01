@@ -26,13 +26,19 @@ function input(over: Partial<StatusInput> = {}): StatusInput {
 }
 
 describe('status report', () => {
+  it('counts wishes and puts the four labels in type order', () => {
+    const report = buildStatus(input({ counts: [{ state: 'active', type: 'wish', count: 1 }] }));
+
+    expect(report.items.byState.active.wish).toBe(1);
+    expect(formatStatus(report)).toContain('active: What you want 1, Decision 0, Trap 0, Way to work 0');
+  });
   it('counts items by state and type, with zero for each combination that holds none', () => {
     const report = buildStatus(input());
 
     expect(report.items.total).toBe(3);
-    expect(report.items.byState.active).toEqual({ decision: 0, pitfall: 0, lesson: 2 });
-    expect(report.items.byState.candidate).toEqual({ decision: 0, pitfall: 1, lesson: 0 });
-    expect(report.items.byState.retired).toEqual({ decision: 0, pitfall: 0, lesson: 0 });
+    expect(report.items.byState.active).toEqual({ wish: 0, decision:0, pitfall: 0, lesson: 2 });
+    expect(report.items.byState.candidate).toEqual({ wish: 0, decision:0, pitfall: 1, lesson: 0 });
+    expect(report.items.byState.retired).toEqual({ wish: 0, decision:0, pitfall: 0, lesson: 0 });
   });
 
   it('groups pending rows by token and counts the forgets that have no confirmed outcome', () => {
@@ -79,7 +85,7 @@ describe('status report', () => {
     })));
 
     expect(text).toContain('curation: enabled, generation 2, revision 9');
-    expect(text).toContain('active: decision 0, pitfall 0, lesson 2');
+    expect(text).toContain('active: What you want 0, Decision 0, Trap 0, Way to work 2');
     expect(text).toContain('purge incomplete');
     expect(text).toContain('unconfirmed forgets: 1 (run the archive forget again)');
     expect(text).toContain('recorded forgets waiting: 1 (run purge again later)');
@@ -211,7 +217,7 @@ describe('show report', () => {
       ],
     }));
 
-    expect(text).toContain('alpha-abc123def456 (lesson, active, pinned)');
+    expect(text).toContain('alpha-abc123def456 (Way to work, active, pinned)');
     expect(text).toContain('title: A title');
     expect(text).toContain('why: A reason');
     expect(text).toContain('body:\n  First line\n  Second line');
@@ -225,7 +231,7 @@ describe('show report', () => {
 
   it('names the citations that the listing leaves out', () => {
     expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('and 1 more citation');
-    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(lesson, active)');
+    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(Way to work, active)');
   });
 });
 

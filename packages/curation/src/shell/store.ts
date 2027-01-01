@@ -11,7 +11,7 @@ import {
   MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyUserAction, checkTransition, withinCaps,
 } from '../core/rules.js';
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
-import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
+import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
@@ -144,7 +144,7 @@ export function hasPendingPurge(tx: ReadTx): boolean {
 }
 
 function readCounts(tx: ReadTx): ShellResult<ItemCounts> {
-  const active: Record<ItemType, number> = { decision: 0, pitfall: 0, lesson: 0 };
+  const active = itemCountsByType();
   let candidates = 0;
   for (const row of tx.all(`SELECT type, state, count(*) AS n FROM items
     WHERE state IN ('active', 'candidate') GROUP BY type, state`)) {
@@ -421,8 +421,8 @@ export function readActiveItems(tx: ReadTx): ShellResult<readonly IndexItem[]> {
   const items: IndexItem[] = [];
   for (const row of tx.all(`SELECT id, type, title, line, body, why, pinned, last_used_ms, active_since_ms FROM items
     WHERE state = 'active'
-    ORDER BY pinned DESC, CASE type WHEN 'decision' THEN 0 WHEN 'pitfall' THEN 1 ELSE 2 END,
-      coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, MAX_ACTIVE)) {
+    ORDER BY CASE type WHEN ? THEN 0 WHEN ? THEN 1 WHEN ? THEN 2 WHEN ? THEN 3 END,
+      pinned DESC, coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, ...ITEM_TYPES, MAX_ACTIVE)) {
     const item = parseIndexItem(row);
     if (item === undefined) return damaged();
     items.push(item);

@@ -265,14 +265,14 @@ describe('maintenance and review rules', () => {
   });
 
   const counts = (decision: number, pitfall: number, lesson: number): ItemCounts =>
-    ({ active: { decision, pitfall, lesson }, candidates: 0 });
+    ({ active: { wish: 0, decision, pitfall, lesson }, candidates: 0 });
 
-  test('AC-19 the threshold is 25 of 30 active items or 8 of 10 of one type', () => {
+  test('AC-19 the threshold is 25 active items or 8 of 10 of one type', () => {
     expect(reviewThresholdReached(counts(7, 7, 7))).toBe(false);
     expect(reviewThresholdReached(counts(8, 0, 0))).toBe(true);
     expect(reviewThresholdReached(counts(0, 0, 8))).toBe(true);
     expect(reviewThresholdReached(counts(10, 10, 5))).toBe(true);
-    expect(reviewThresholdReached({ active: { decision: 7, pitfall: 7, lesson: 7 }, candidates: 50 })).toBe(false);
+    expect(reviewThresholdReached({ active: { wish: 0, decision:7, pitfall: 7, lesson: 7 }, candidates: 50 })).toBe(false);
   });
 
   test('AC-19 the review flag rises only when the counts cross the threshold, not while they stay above it', () => {
@@ -428,39 +428,39 @@ describe('rendered index', () => {
     return (text ?? '').split('\n').slice(1);
   }
 
-  test('the caps are 30 lines, 120 characters per line, 4,000 index characters, a 400-character frame and 4,400 in all', () => {
-    expect([MAX_INDEX_LINES, MAX_LINE_CHARS, MAX_INDEX_CHARS, MAX_FRAME_CHARS, MAX_CONTEXT_CHARS]).toEqual([30, 120, 4_000, 400, 4_400]);
+  test('the caps are 40 lines, 120 characters per stored line, 5,000 index characters and a 400-character frame', () => {
+    expect([MAX_INDEX_LINES, MAX_LINE_CHARS, MAX_INDEX_CHARS, MAX_FRAME_CHARS, MAX_CONTEXT_CHARS]).toEqual([40, 120, 5_000, 400, 5_400]);
   });
 
   // TP-35
-  test('TP-35 ranks pinned items, then decisions, pitfalls and lessons, then recent use, then the id', () => {
+  test('TP-35 orders notes by kind, then pin, then recent use, then id', () => {
     const items = [
       note('l-b', { lastUsedAtMs: NOW }), note('l-a', { lastUsedAtMs: NOW }), note('l-old', { lastUsedAtMs: NOW - DAY }),
       note('l-unused', { activeSinceMs: NOW - 2 * DAY }), note('p-one', { type: 'pitfall' }), note('d-one', { type: 'decision' }),
       note('pin-l', { pinned: true, activeSinceMs: NOW - 9 * DAY }), note('pin-p', { type: 'pitfall', pinned: true }),
-      note('pin-d', { type: 'decision', pinned: true }),
+      note('pin-d', { type: 'decision', pinned: true }), note('w-one', { type: 'wish' }),
     ];
     const frozen = Object.freeze([...items]);
     const rendered = renderContext(frozen, clean);
-    expect(rendered.shown.map(slug)).toEqual(['pin-d', 'pin-p', 'pin-l', 'd-one', 'p-one', 'l-a', 'l-b', 'l-old', 'l-unused']);
-    expect(indexLines(rendered.text)[0]).toBe('decision: Line of pin-d.');
+    expect(rendered.shown.map(slug)).toEqual(['w-one', 'pin-d', 'd-one', 'pin-p', 'p-one', 'pin-l', 'l-a', 'l-b', 'l-old', 'l-unused']);
+    expect(indexLines(rendered.text)[0]).toBe('wish: Line of w-one.');
     expect(frozen.map(({ id }) => slug(id))).toEqual(items.map(({ id }) => slug(id)));
   });
 
   // TP-35
-  test('TP-35 shows at most 30 lines of at most 120 characters and at most 4,000 index characters', () => {
+  test('TP-35 shows at most 40 lines of at most 120 characters and at most 5,000 index characters', () => {
     const types: readonly ItemType[] = ['decision', 'pitfall', 'lesson'];
     const items = Array.from({ length: 45 }, (_, index) => note(`item-${index}`, { type: types[index % 3] ?? 'lesson', line: 'x'.repeat(110) }));
     const rendered = renderContext(items, clean);
     const lines = indexLines(rendered.text);
-    expect(lines).toHaveLength(30);
-    expect(rendered.shown).toHaveLength(30);
+    expect(lines).toHaveLength(40);
+    expect(rendered.shown).toHaveLength(40);
     for (const line of lines) expect(Array.from(line).length).toBeLessThanOrEqual(120);
-    expect(Array.from(lines.join('\n')).length).toBeLessThanOrEqual(4_000);
+    expect(Array.from(lines.join('\n')).length).toBeLessThanOrEqual(5_000);
   });
 
   // TP-149
-  test('TP-149 the full loader context is at most 4,400 characters, also for the widest lines', () => {
+  test('TP-149 the full loader context fits its character limit, also for the widest lines', () => {
     const wide = '𐐀'.repeat(110);
     const items = Array.from({ length: 40 }, (_, index) => note(`wide-${index}`, { type: 'decision', line: wide }));
     const text = renderContext(items, clean).text ?? '';
@@ -500,12 +500,12 @@ describe('rendered index', () => {
     const items = [
       note('pin-a', { type: 'decision', pinned: true, line: 'See www.example.test' }),
       note('pin-b', { type: 'decision', pinned: true, line: 'See https://example.test' }),
-      ...Array.from({ length: 31 }, (_, index) => note(`item-${String(index).padStart(2, '0')}`)),
+      ...Array.from({ length: 41 }, (_, index) => note(`item-${String(index).padStart(2, '0')}`)),
     ];
     const rendered = renderContext(items, clean);
-    expect(rendered.shown).toHaveLength(30);
+    expect(rendered.shown).toHaveLength(40);
     expect(rendered.dropped).toHaveLength(2);
-    expect(rendered.shown.map(slug).at(-1)).toBe('item-29');
+    expect(rendered.shown.map(slug).at(-1)).toBe('item-39');
   });
 
   // TP-30

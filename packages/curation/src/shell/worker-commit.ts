@@ -11,8 +11,8 @@ import type { Check, Refusal, Refusals } from '../core/refusal.js';
 import { REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
 import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
 import { crossedReviewThreshold } from '../core/schedule.js';
-import { generateItemId, linkFactsOf } from '../core/schema.js';
-import type { CuratorDelta, ItemFields, ItemId, ItemType } from '../core/schema.js';
+import { generateItemId, itemCountsByType, linkFactsOf } from '../core/schema.js';
+import type { CuratorDelta, ItemFields, ItemId } from '../core/schema.js';
 import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite, StoredItem } from './store.js';
@@ -69,7 +69,7 @@ export interface DeltaPlan {
 }
 
 function countsOf(items: Iterable<RuleItem>): ItemCounts {
-  const active: Record<ItemType, number> = { decision: 0, pitfall: 0, lesson: 0 };
+  const active = itemCountsByType();
   let candidates = 0;
   for (const item of items) {
     if (item.state === 'active') active[item.fields.type] += 1;

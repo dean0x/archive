@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
-import { DELTA_KINDS, ITEM_TYPES, parseDelta } from '../src/core/schema.js';
+import { DELTA_KINDS, parseDelta } from '../src/core/schema.js';
 import type { CuratorDelta } from '../src/core/schema.js';
 
 type Node = Readonly<Record<string, unknown>>;
@@ -78,7 +78,7 @@ describe('the form of the answer and the strict check agree', () => {
     expect(parseDelta(note)).toMatchObject({ ok: true });
   });
 
-  it.each(ITEM_TYPES)('an item of the type %s passes both', type => {
+  it.each(['wish', 'decision', 'pitfall', 'lesson'])('an item of the type %s passes both', type => {
     const note = { ...NOTES.add, fields: { ...fields, type } };
 
     expect(formOf(note)).toBe(true);

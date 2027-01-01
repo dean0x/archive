@@ -19,8 +19,11 @@ export const MARKER_FILE = 'forget-pending.json';
 export const HOOK_FILES: readonly string[] = Object.freeze([INDEX_FILE, HINT_FILE, MARKER_FILE]);
 
 const FORMAT_VERSION = 1;
-export const INDEX_VERSION = 2;
-export const INDEX_MAX_BYTES = 192 * 1024;
+export const INDEX_VERSION = 3;
+export const INDEX_MAX_BYTES = 256 * 1024;
+const LEGACY_CONTEXT_CHARS = 4_400;
+const LEGACY_INDEX_LINES = 30;
+const INDEX_V2_MAX_BYTES = 192 * 1024;
 export const HINT_MAX_BYTES = 256;
 export const MARKER_MAX_BYTES = 256;
 /** A hook starts the worker at most once in this window. The worker applies the long window of AC-8 itself. */
@@ -58,8 +61,10 @@ export interface ActiveNote extends ItemFields {
   readonly id: ItemId;
 }
 
+type DetailedIndexVersion = 2 | typeof INDEX_VERSION;
+
 export type IndexFile = (IndexBase & { readonly v: 1 }) | (IndexBase & {
-  readonly v: typeof INDEX_VERSION;
+  readonly v: DetailedIndexVersion;
   readonly items: readonly ActiveNote[];
 });
 
@@ -79,11 +84,12 @@ function isCount(value: unknown): value is number {
 }
 
 /** The context text of an index file: framed, within the caps, with no control character but the line break. */
-function isContext(text: unknown): text is string {
+function isContext(text: unknown, current: boolean): text is string {
   if (typeof text !== 'string' || !text.startsWith(CONTEXT_FRAME) || text.length === CONTEXT_FRAME.length) return false;
   if (CONTROL_EXCEPT_NEWLINE.test(text) || LONE_SURROGATE.test(text)) return false;
-  // The frame ends with a line break, and each index line follows it.
-  return Array.from(text).length <= MAX_CONTEXT_CHARS && text.slice(CONTEXT_FRAME.length).split('\n').length <= MAX_INDEX_LINES;
+  const maxChars = current ? MAX_CONTEXT_CHARS : LEGACY_CONTEXT_CHARS;
+  const maxLines = current ? MAX_INDEX_LINES : LEGACY_INDEX_LINES;
+  return Array.from(text).length <= maxChars && text.slice(CONTEXT_FRAME.length).split('\n').length <= maxLines;
 }
 
 function fields(value: unknown): Record<string, unknown> | undefined {
@@ -123,13 +129,13 @@ export function encodeIndexFile(file: IndexBase & { readonly items: readonly Ind
 
 type IndexLine = Pick<ActiveNote, 'type' | 'line'>;
 type IndexEnvelope = (IndexBase & { readonly v: 1 }) | (IndexBase & {
-  readonly v: typeof INDEX_VERSION;
+  readonly v: DetailedIndexVersion;
   readonly lines: readonly IndexLine[];
   readonly details: readonly unknown[];
 });
 
-function parseIndexLine(text: string): IndexLine | undefined {
-  const type = ITEM_TYPES.find(name => text.startsWith(`${name}: `));
+function parseIndexLine(text: string, v: DetailedIndexVersion): IndexLine | undefined {
+  const type = ITEM_TYPES.find(name => (v === INDEX_VERSION || name !== 'wish') && text.startsWith(`${name}: `));
   if (type === undefined) return undefined;
   const line = parseLine(text.slice(type.length + 2));
   return line.ok ? { type, line: line.value } : undefined;
@@ -137,22 +143,24 @@ function parseIndexLine(text: string): IndexLine | undefined {
 
 function parseIndexEnvelope(bytes: Uint8Array): Result<IndexEnvelope> {
   const data = parseObject(bytes, INDEX_MAX_BYTES);
-  if (data === undefined || (data.v !== 1 && data.v !== INDEX_VERSION) ||
+  if (data === undefined || (data.v !== 1 && data.v !== 2 && data.v !== INDEX_VERSION) ||
       !exactKeys(data, data.v === 1 ? INDEX_KEYS : INDEX_ITEMS_KEYS)) return untrusted;
   if (data.v === 1 && bytes.length > 32 * 1024) return untrusted;
+  if (data.v === 2 && bytes.length > INDEX_V2_MAX_BYTES) return untrusted;
   const project = parseProjectId(data.project);
-  if (!project.ok || !isCount(data.generation) || !isCount(data.revision) || !isContext(data.text)) return untrusted;
+  if (!project.ok || !isCount(data.generation) || !isCount(data.revision) ||
+      !isContext(data.text, data.v === INDEX_VERSION)) return untrusted;
   const base = { project: project.value, generation: data.generation, revision: data.revision, text: data.text };
   if (data.v === 1) return ok({ ...base, v: 1 });
   const textLines = data.text.slice(CONTEXT_FRAME.length).split('\n');
   if (!Array.isArray(data.items) || data.items.length !== textLines.length) return untrusted;
   const lines: IndexLine[] = [];
   for (const text of textLines) {
-    const line = parseIndexLine(text);
+    const line = parseIndexLine(text, data.v);
     if (line === undefined) return untrusted;
     lines.push(line);
   }
-  return ok({ ...base, v: INDEX_VERSION, lines, details: data.items });
+  return ok({ ...base, v: data.v, lines, details: data.items });
 }
 
 /** Check the index envelope and short text. The hook does not use the full notes. */

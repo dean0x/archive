@@ -795,7 +795,7 @@ it.each(['absent', 'version 1'])('rebuilds the %s notes index at init', state =>
   }
   good(install(env.project, deps));
   expect(existsSync(indexPathOf(env)) && JSON.parse(readFileSync(indexPathOf(env), 'utf8'))).toMatchObject({
-    v: 2, items: [expect.objectContaining({ body: expect.any(String) })],
+    v: 3, items: [expect.objectContaining({ body: expect.any(String) })],
   });
 });
 

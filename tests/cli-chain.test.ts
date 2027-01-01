@@ -239,7 +239,7 @@ it('gives the index file to a session start with the source startup and gives no
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(started.stdout).toMatch(/^\{"hookSpecificOutput":\{"hookEventName":"SessionStart",/u);
   const text = contextOf(started.stdout);
-  expect(text).toContain(`To search notes, run: '${process.execPath}' '${realpathSync(bin)}' notes\nlesson: Line one`);
+  expect(text).toContain(`To search notes, run: '${process.execPath}' '${realpathSync(bin)}' notes\nWay to work: Line one`);
   expect(text.split(CONTEXT_FRAME)).toHaveLength(2);
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.

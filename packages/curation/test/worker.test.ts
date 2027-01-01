@@ -42,18 +42,19 @@ useHomeTrap();
 
 const STAMP_WINDOW = 31 * MINUTE;
 
-it.each(['absent', 'version 1'])('rebuilds the %s notes index without a model call', async state => {
+it.each([undefined, 1, 2])('rebuilds a notes index with version %s without a model call', async v => {
   const rig = createRig();
   storeWrites(rig, { items: [put('window', 'lesson', 'Open the window.')] });
   const path = join(rig.project.curationDir, INDEX_FILE);
-  if (state === 'version 1') {
+  if (v !== undefined) {
     writeFileSync(path, JSON.stringify({
-      v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+      v, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+      ...(v === 2 ? { items: [{ id: itemId('old'), title: 'Old title', body: 'Old body', why: 'Old reason' }] } : {}),
     }), { mode: 0o600 });
   }
   await rig.go();
   expect(rig.requests).toHaveLength(0);
-  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 2, items: [{ title: 'Title window' }] });
+  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 3, items: [{ title: 'Title window' }] });
 });
 
 function rows(rig: Rig, text: string, ...params: Array<string | number>): Array<Record<string, unknown>> {
