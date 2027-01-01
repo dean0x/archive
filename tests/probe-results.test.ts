@@ -119,6 +119,19 @@ describe('a check that can not apply to an agent', () => {
     expect(tableMismatches([row(ways, true)], [entry], {})).toEqual(['cline is active with no proof at its version', WRONG]);
   });
 
+  it.each([
+    ['wake', { wake: 'pass' }],
+    ['wayOut', { wayOut: 'pass' }],
+    ['wake and wayOut', { wake: 'pass', wayOut: 'pass' }],
+  ] as const)('rejects a pass for %s when there is no entry or hook', (_name, passes) => {
+    const recorded = { ...entry, checks: { ...MARKED, ...passes } };
+
+    expect.soft(tableMismatches([row(none, true)], [recorded], {})).toContain(
+      'cline has a pass for wake or wayOut, but its row has no entry or hook',
+    );
+    expect(isProven(recorded, none)).toBe(false);
+  });
+
   it('does not count for an agent with no row', () => {
     expect(isProven(entry, undefined)).toBe(false);
   });

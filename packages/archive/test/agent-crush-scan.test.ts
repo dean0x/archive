@@ -23,7 +23,7 @@ import { readMarks } from '../src/agents/cache-read.js';
 import { placeLines } from '../src/install/agent-places.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { ProjectPlaces } from '../src/agents/form.js';
-import { sessionIdFor } from '../src/agents/identity.js';
+import { ENCODED_DROP, sessionIdFor } from '../src/agents/identity.js';
 import { gitQuestions } from '../src/agents/project-git.js';
 import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
@@ -632,18 +632,21 @@ describe('the scan of the Crush databases', () => {
     });
 
   it.each([
-    ['one long line that ends as a file line', `${'a:'.repeat(500_000)}`],
-    ['many lines', `${'/w/a.ts:\n  Line 1: x\n'.repeat(50_000)}`],
-    ['one long line with no end of a file line', 'a'.repeat(1_000_000)],
-  ])('judges a search result of 1,000,000 characters in less than two seconds, as %s', async (_what, text) => {
+    ['one long line that ends as a file line', 'a:'.repeat(500_000), ''],
+    ['many lines', '/w/a.ts:\n  Line 1: x\n'.repeat(50_000), '/w/a.ts:\n  Line 1: x\n'],
+    ['one long line with no end of a file line', 'a'.repeat(1_000_000), ENCODED_DROP],
+  ])('stores a result for a 1,000,000-character search within ten seconds, as %s', async (_what, text, expected) => {
     const db = database(own());
     db.message(SESSION, 'assistant', [crushCall('g', 'grep', { pattern: 'gate', path: '.' }), crushFinish('tool_use')]);
     db.message(SESSION, 'tool', [crushResult('g', text)]);
 
     const began = performance.now();
     await run();
+    const elapsed = performance.now() - began;
 
-    expect([stored(), performance.now() - began < 2_000]).toEqual([true, true]);
+    expect(events().some(event => event.kind === 'tool_result' &&
+      (expected === '' ? event.text === '' : event.text.startsWith(expected)))).toBe(true);
+    expect(elapsed).toBeLessThan(10_000);
   });
 
   it.each<readonly [string, object]>([

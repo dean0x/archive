@@ -125,10 +125,10 @@ function typedSource(rig: Rig): void {
   rig.writer.capture(source, [{ kind: 'user', text: 'Use a small box.', at: new Date(rig.time.now).toISOString() }]);
 }
 
-function prompt(rig: Rig, n: number, agent = 'codex') {
+function prompt(rig: Rig, n: number, agent = 'codex', when: 'first' | 'later' = 'later') {
   const id = agentId(n);
   rig.writer.capture(id, [{ kind: 'system', text: `Use box ${n}.`, at: new Date(rig.time.now).toISOString() }]);
-  rig.writer.side(id, { agent, prompts: [[1, 1, 'later']] });
+  rig.writer.side(id, { agent, prompts: [[1, 1, when]] });
   return cite(id, 1);
 }
 
@@ -165,6 +165,18 @@ it.each(['opencode', 'goose', 'cline'])('activates a wish of two sessions of %s 
   expect(notes(rig)).toMatchObject([{ state: 'active', look: 'kept' }]);
 });
 
+it.each(['opencode', 'goose'])('leaves a wish to wait if two sessions of %s have only a first message', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent, 'first'), prompt(rig, 2, agent, 'first')];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+
+  await rig.go();
+
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+  expect(rig.requests).toHaveLength(0);
+  expect(attempts(rig)).toEqual([]);
+});
+
 // A run of `opencode run` of 2.x leaves no mark, so an order of a script looks like one of the person.
 it('keeps an order that a script sent in two sessions of OpenCode out of the notes until the second look, which can drop it', async () => {
   const rig = createRig();
@@ -192,7 +204,10 @@ it.each(['crush', 'aider'])('does not activate a wish whose sources are sessions
   rig.script(checkReply());
 
   await rig.go();
-  expect(notes(rig)).toMatchObject([{ state: 'candidate' }]);
+
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+  expect(rig.requests).toHaveLength(0);
+  expect(attempts(rig)).toEqual([]);
 });
 
 it('leaves a wish to wait if an agent is off and the remaining source is not enough', async () => {

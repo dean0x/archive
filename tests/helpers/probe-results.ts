@@ -75,8 +75,8 @@ const canGetNeither = (row: Ways | undefined): boolean => row?.mcp === 'none' &&
 /**
  * What does not fit between the table and the results, in both directions. An active row needs a proven entry at the
  * version in its `proof`. A row with a proven entry is active, unless `heldBack` gives the reason. A check that is marked
- * not applicable needs a row with no entry and no hook. Claude Code has no probe: its tests are the ones of this
- * repository.
+ * not applicable needs a row with no entry and no hook. Such a row cannot pass an entry check. Claude Code has no
+ * probe: its tests are the ones of this repository.
  */
 export function tableMismatches(
   table: readonly Pick<AgentRow, 'key' | 'active' | 'proof' | 'mcp' | 'hook'>[], results: readonly ProofEntry[],
@@ -88,12 +88,15 @@ export function tableMismatches(
     const proven = isProven(entry, row);
     const held = heldBack[key] !== undefined;
     const marked = ENTRY_CHECKS.some(name => entry?.checks[name] === NOT_APPLICABLE);
+    const passed = ENTRY_CHECKS.some(name => entry?.checks[name] === 'pass');
     return [
       ...(active && !(proven && entry?.version === proof) ? [`${key} is active with no proof at its version`] : []),
       ...(!active && proven && !held ? [`${key} is proven and is not active`] : []),
       ...(held && (active || !proven) ? [`${key} has a reason to stay inactive, and needs none`] : []),
       ...(marked && !canGetNeither(row)
         ? [`${key} has a check marked not applicable, but its row can have an entry or a hook`] : []),
+      ...(passed && canGetNeither(row)
+        ? [`${key} has a pass for wake or wayOut, but its row has no entry or hook`] : []),
     ];
   });
 }
@@ -102,10 +105,10 @@ export function tableMismatches(
 export const inSuite = (suite: string, ...tests: readonly string[]): readonly string[] =>
   tests.map(test => `${suite} > ${test}`);
 
-/** Each check is a pass, or is marked not applicable and the row of the agent says that it is. */
+/** Each check passes, except the entry checks for a row with no entry and no hook. */
 export const isProven = (entry: ProofEntry | undefined, row: Ways | undefined): boolean =>
   entry !== undefined && CHECK_NAMES.every(name =>
-    entry.checks[name] === 'pass' || (entry.checks[name] === NOT_APPLICABLE && canGetNeither(row)));
+    entry.checks[name] === (canGetNeither(row) && ENTRY_CHECKS.some(check => check === name) ? NOT_APPLICABLE : 'pass'));
 
 const VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,32})?$/u;
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
