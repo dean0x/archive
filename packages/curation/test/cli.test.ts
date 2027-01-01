@@ -39,9 +39,9 @@ const text = (lines: readonly string[]): string => lines.join('\n');
 const codeLine = (code: (typeof ERROR_CODES)[number]): string => `${code}: ${ERROR_MESSAGES[code]}`;
 
 describe('the curation subcommands: parser and routes', () => {
-  it('names the ten commands of the plan', () => {
+  it('names the curation commands', () => {
     expect([...CURATION_SUBCOMMANDS].sort()).toEqual([
-      'accept', 'doctor', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+      'accept', 'doctor', 'list', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
     ]);
   });
 

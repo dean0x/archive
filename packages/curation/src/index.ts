@@ -12,6 +12,8 @@ import { outsideFolders, startServedNoteJob } from './shell/served-note-job.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
+export type { ListReport, ShowReport } from './core/report.js';
+export type { ListArgs, NoteCommandArgs, ShowArgs } from './shell/commands.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.

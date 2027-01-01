@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { runCommand } from '../src/shell/cli.js';
 import { closeStore, openStore } from '../src/shell/db.js';
@@ -6,7 +7,7 @@ import type { ItemWrite } from '../src/shell/store.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import type { RuleItem } from '../src/core/rules.js';
 import type { ItemType } from '../src/core/schema.js';
-import { useHomeTrap } from './fixtures/env.js';
+import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
 import { LIMIT, createRig, good } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
@@ -97,4 +98,32 @@ it('selects one part and preserves note fields and full ids in JSON', async () =
     expect.objectContaining({ item: expect.objectContaining({ id: itemId('buried'), line: 'Use a top shelf.' }),
       reason: 'A free place was necessary.', removedAtMs: rig.time.now }),
   ]) });
+});
+
+it('upgrades a format 1 store and lists its note', async () => {
+  const rig = createRig({ format1: true });
+  rig.raw(db => db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+    VALUES (?, 'lesson', 'active', 'A box', 'Use a small box.', 'On a shelf.', 'Save space.', ?, ?)`)
+    .run(itemId('box'), rig.time.now, rig.time.now));
+
+  expect(await list(rig)).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining('Use a small box.')] });
+  expect(rig.raw(db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
+});
+
+it('lists notes while curation is off without changing the store', async () => {
+  const rig = createRig();
+  write(rig, [noSource('box', 'lesson', 'Use a small box.')]);
+  rig.raw(db => db.exec('UPDATE identity SET enabled = 0'));
+  const identity = rig.snapshot().identity;
+
+  expect(await list(rig)).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining('Use a small box.')] });
+  expect(rig.snapshot().identity).toEqual(identity);
+});
+
+it('reports an absent store without creating one', async () => {
+  const project = createTestProject();
+  expect(await runCommand(['list'], { cwd: project.root })).toEqual({
+    exitCode: 0, stderr: [], stdout: ['There are no curation notes.'],
+  });
+  expect(existsSync(project.curationDir)).toBe(false);
 });

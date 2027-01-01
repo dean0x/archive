@@ -325,13 +325,18 @@ function removedReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandAr
   return { removed };
 }
 
+function emptyList(part: ListArgs['part']): ListReport {
+  if (part === 'removed') return { removed: [] };
+  return part === 'waiting' ? { waiting: [] } : { active: [], waiting: [] };
+}
+
 export const listCommand: CommandDescriptor<ListArgs, ListReport> = Object.freeze({
   name: 'list',
   parse: parseListArgs,
   run: (p: ProjectRef, args: ListArgs, options?: CommandOptions): ShellResult<ListReport> => {
     const deps = depsOf(options);
-    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'read');
-    if (!snapshot.ok) return snapshot;
+    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'command');
+    if (!snapshot.ok) return snapshot.error.code === 'NOT_FOUND' ? ok(emptyList(args.part)) : snapshot;
     return ok(args.part === 'removed' ? removedReport(p, snapshot.value, deps.archive)
       : listReport(p, snapshot.value, deps.archive, args.part === 'waiting'));
   },

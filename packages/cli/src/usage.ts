@@ -30,6 +30,7 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   '  reindex                   Build a new search index.',
   '  curation <sub>            Run a curation command. <sub> is one of:',
   `        ${CURATION_SUBS.join(', ')}`,
+  '        curation list shows the notes and their 4-character codes.',
   '  mcp [--agent <name>]      Start the MCP server. Your agent runs this command.',
   '',
   'Options:',
@@ -120,10 +121,16 @@ const COMMAND_HELP = Object.freeze({
   ]),
   redact: commandHelp(['redact --rerun'], ['Apply the current redaction rules again to every stored string.']),
   reindex: commandHelp(['reindex'], ['Build a new search index from the record. The cursor and every session stay.']),
-  curation: commandHelp(['curation <sub> [<item>]'], [
+  curation: commandHelp([
+    'curation list [--waiting | --removed] [--json]', 'curation show <item> [--json]', 'curation <sub> [<item>]',
+  ], [
     'Run one curation command. <sub> is one of:',
     `  ${CURATION_SUBS.join(', ')}`,
-    'status and doctor take no item. Each other subcommand takes one item id.',
+    'List the active notes and the notes that wait. In DevFlow, run devflow archive curation list.',
+    'Use --waiting or --removed to list one part. Use --json for the full data.',
+    'Use a full item id or its 4-character code for show, pin, unpin, retire, accept, restore and promote.',
+    'The code is the last four characters of the id. Purge requires the full id.',
+    'Status and doctor take no item.',
   ]),
   mcp: commandHelp(['mcp', 'mcp --agent <name>'], [
     'Start the MCP server on stdin and stdout. Your agent runs this command. init registers it.',
