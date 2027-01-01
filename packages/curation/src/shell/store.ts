@@ -834,9 +834,10 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<boolea
   if (itemChanged || linked.value) {
     tx.run(`UPDATE items SET type = ?, state = ?, title = ?, line = ?, body = ?, why = ?, pinned = ?,
       active_since_ms = ?, revision = revision + 1, updated_ms = ?, look = coalesce(?, look),
-      replaces = CASE WHEN ? THEN ? ELSE replaces END WHERE id = ?`,
+      replaces = CASE WHEN ? THEN ? ELSE replaces END,
+      review_member = CASE WHEN ? THEN 0 ELSE review_member END WHERE id = ?`,
     type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.activeSinceMs, nowMs, look ?? null,
-    replaces === undefined ? 0 : 1, replaces ?? null, item.id);
+    replaces === undefined ? 0 : 1, replaces ?? null, item.state !== 'active' || item.pinned ? 1 : 0, item.id);
   }
   return ok(from !== 'active' && item.state === 'active');
 }

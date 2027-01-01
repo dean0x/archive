@@ -204,7 +204,8 @@ export const SCHEMA_2: readonly string[] = [
     if (sql.startsWith('CREATE TABLE identity (')) return sql.replaceAll('revision', 'store_revision');
     if (sql.startsWith('CREATE TABLE items (')) return add(types,
       `  look TEXT NOT NULL DEFAULT 'none' CHECK (look IN ('none', 'ready', 'wait', 'kept')),
-  ${REPLACES}`);
+  ${REPLACES},
+  review_member INTEGER NOT NULL DEFAULT 0 CHECK (review_member IN (0, 1, 2))`);
     if (sql.startsWith('CREATE TABLE graveyard (')) return add(types, `  ${REPLACES}`);
     if (sql.startsWith('CREATE TABLE session_scan (')) return add(sql,
       `  chars INTEGER NOT NULL DEFAULT 0 CHECK (chars >= 0),

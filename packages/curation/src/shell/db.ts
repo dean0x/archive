@@ -268,7 +268,7 @@ function verifyStore(db: DatabaseSync, p: ProjectRef, deadline: StoreDeadline): 
 // to a backup. The child tables refer to the final names and are never changed.
 const REBUILDS = [
   ['identity', '*'],
-  ['items', `*, CASE WHEN state != 'active' THEN 'none' WHEN pinned = 1 THEN 'kept' ELSE 'ready' END, NULL`],
+  ['items', `*, CASE WHEN state != 'active' THEN 'none' WHEN pinned = 1 THEN 'kept' ELSE 'ready' END, NULL, 0`],
   ['history', '*'],
   ['graveyard', '*, NULL'],
   ['session_scan', '*, 0, CASE WHEN user_events > 0 THEN updated_ms END'],
