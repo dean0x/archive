@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { activeBin } from './helpers/active-bin.js';
 import { emptyRoot } from './helpers/archive-project.js';
-import { recordWorkersUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
+import { loggedErrors, recordErrorsUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
 import { installFakeAgents } from './helpers/fake-agent.js';
 import { installFakeClaude } from './helpers/fake-claude.js';
@@ -150,7 +150,7 @@ function createWorld() {
   const start = (args: readonly string[], input = '', more: NodeJS.ProcessEnv = {}, cwd = root): Started => {
     let child!: ChildProcess;
     const done = new Promise<Run>(resolve => {
-      child = execFile(process.execPath, ['--import', recordWorkersUrl(), ...args],
+      child = execFile(process.execPath, ['--import', recordErrorsUrl(), ...args],
         { cwd, env: { ...env, ...more }, timeout: CHILD_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 1 << 22 },
         (failure, stdout, stderr) => resolve({
           status: failure === null ? 0 : typeof failure.code === 'number' ? failure.code : null, stdout,
@@ -593,7 +593,9 @@ describe('old and new versions on one store', () => {
     // A worker that finds the writes of the other one gives way and keeps its item. No other error happens.
     const errorLog = join(w.archive, NAMES.errorLog);
     const codes = existsSync(errorLog) ? readLines(errorLog).map(line => (JSON.parse(line) as { code: string }).code) : [];
-    expect(codes.filter(code => code !== 'CONCURRENT_CHANGE' && code !== 'LOCK_BUSY')).toEqual([]);
+    // The old version alone also refuses a file that another process replaces at that moment, and keeps its item.
+    const refusedByOld = loggedErrors().filter(one => one.log === errorLog && one.bin === bins[0] && one.code === 'UNTRUSTED_FILE');
+    expect(codes.filter(code => code !== 'CONCURRENT_CHANGE' && code !== 'LOCK_BUSY')).toEqual(refusedByOld.map(one => one.code));
     expect(report(await w.ok(install.bin, 'doctor'), NAMES.archiveDir)['queue']).toEqual({ backlog: 0, overflow: false });
   }, 300_000);
 
