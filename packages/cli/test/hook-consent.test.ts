@@ -114,12 +114,12 @@ it('captures after the first SIGTERM and stops on the second', async () => {
   });
   const ended = once(child, 'exit');
   try {
-    expect(await Promise.race([ended, waitFor(() => touched() !== 0, 3_000)])).toBe(true);
+    expect(await Promise.race([ended, waitFor(() => touched() !== 0, SPAWN_KILL_MS)])).toBe(true);
     const first = touched();
-    expect(await Promise.race([ended, waitFor(() => touched() > first, 3_000)])).toBe(true);
+    expect(await Promise.race([ended, waitFor(() => touched() > first, SPAWN_KILL_MS)])).toBe(true);
     expect(child.kill('SIGTERM')).toBe(true);
     queue(p, 'Stop', PROJECT_ID);
-    expect(await Promise.race([ended, waitFor(() => findHeader(p, PROJECT_ID).ok, 3_000)])).toBe(true);
+    expect(await Promise.race([ended, waitFor(() => findHeader(p, PROJECT_ID).ok, SPAWN_KILL_MS)])).toBe(true);
     expect(child.kill('SIGTERM')).toBe(true);
     expect(await ended).toEqual([null, 'SIGTERM']);
   } finally {
