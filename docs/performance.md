@@ -50,7 +50,7 @@ The memory of a process is the peak resident set size of the whole process. It i
 
 ## Curator use
 
-Each project can make ten calls in a rolling 24 hours. The worker checks an estimate of the next call against 150,000 tokens per UTC day. A full pack currently gives an estimate of 60,146 tokens with a fixed JSON form. A smaller pack can fit when a full pack cannot. See [Curator costs](curation.md#what-the-calls-cost).
+Each project can make one call in 30 minutes. The worker groups extracts by text size and age. See [Curator costs](curation.md#what-the-calls-cost).
 
 ## Run the tests
 

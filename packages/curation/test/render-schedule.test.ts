@@ -1,7 +1,6 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
-import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE, estimateCallTokens, weakPackFits } from '../src/core/daily-budget.js';
 import type { CurationResult } from '../src/core/errors.js';
 import {
   MAX_CONTEXT_CHARS, MAX_FRAME_CHARS, MAX_INDEX_CHARS, MAX_INDEX_LINES, MAX_LINE_CHARS, renderContext,
@@ -11,8 +10,8 @@ import type { ItemCounts } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemType } from '../src/core/schema.js';
 import {
-  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MAX_SLOTS_PER_DAY, MIN_USER_EVENTS,
-  NO_FAILURE, RESERVED_SLOTS_PER_DAY, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
+  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, EXTRACT_AGE_MS, EXTRACT_CHARS,
+  NO_FAILURE, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
   classOfRun, countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate,
   passedSessions, projectCursor, recordFailure, reviewDue, reviewThresholdReached, slotCheck,
 } from '../src/core/schedule.js';
@@ -96,14 +95,13 @@ describe('trigger rules', () => {
 describe('model slots and the model gate', () => {
   const used = (ms: number): SlotUse => ({ reservedMs: ms, state: 'used' });
 
-  test('allows one model run per 30 minutes and ten per day', () => {
+  test('allows one model run per 30 minutes with no other cap', () => {
     expect(slotCheck([], NOW)).toMatchObject({ ok: true });
     expect(slotCheck([used(NOW - SPAWN_WINDOW_MS + 1)], NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
     expect(slotCheck([used(NOW - SPAWN_WINDOW_MS)], NOW)).toMatchObject({ ok: true });
     const nine = Array.from({ length: 9 }, (_, index) => used(NOW - SPAWN_WINDOW_MS * (index + 2)));
     expect(slotCheck(nine, NOW)).toMatchObject({ ok: true });
-    expect(slotCheck([...nine, used(NOW - SPAWN_WINDOW_MS * 11)], NOW)).toMatchObject({ ok: false });
-    expect(slotCheck([...nine, used(NOW - SLOT_DAY_MS)], NOW)).toMatchObject({ ok: true });
+    expect(slotCheck([...nine, used(NOW - SPAWN_WINDOW_MS * 11)], NOW)).toMatchObject({ ok: true });
   });
 
   test('a freed slot counts for nothing and a reserved slot counts', () => {
@@ -117,18 +115,13 @@ describe('model slots and the model gate', () => {
   });
 
   const gate: GateInput = {
-    nowMs: NOW, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: MIN_USER_EVENTS, slots: [],
+    nowMs: NOW, pendingPurge: false, backoffUntilMs: 0, slots: [],
   };
 
   // TP-77 (pure rule), TP-78 (pure rule)
-  test('TP-77 a pending purge drains deletions before every budget and minimum-event check', () => {
-    expect(value(modelGate({ ...gate, pendingPurge: true, backoffUntilMs: NOW + HOUR, eligibleUserEvents: 0 })))
+  test('TP-77 a pending purge drains deletions before the pace and back-off checks', () => {
+    expect(value(modelGate({ ...gate, pendingPurge: true, backoffUntilMs: NOW + HOUR })))
       .toBe('drain-only');
-  });
-
-  test('TP-78 fewer than five counted user events make no model call', () => {
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS - 1 }))).toBe('few-events');
-    expect(value(modelGate(gate))).toBe('run');
   });
 
   test('a back-off that has not ended and a slot limit stop the model call', () => {
@@ -196,14 +189,6 @@ describe('failures and back-off', () => {
     expect(value(recordFailure(state, 'batch', key, NOW, true))).toEqual({ park: true, state });
     expect(value(recordFailure(state, 'environment', null, NOW, true))).toEqual(value(recordFailure(state, 'environment', null, NOW)));
     expect(value(recordFailure(state, 'busy', null, NOW, true))).toEqual({ park: false, state });
-  });
-
-  test('a pack of class 2 or 3 fits with four other slots and room for one full pack after it', () => {
-    const room = DAILY_TOKEN_LIMIT - FULL_PACK_TOKEN_ESTIMATE - estimateCallTokens(1_000, 'structured');
-    expect(MAX_SLOTS_PER_DAY - RESERVED_SLOTS_PER_DAY - 1).toBe(4);
-    expect(weakPackFits({ otherSlots: 4, tokens: room, packChars: 1_000 })).toBe(true);
-    expect(weakPackFits({ otherSlots: 5, tokens: 0, packChars: 1_000 })).toBe(false);
-    expect(weakPackFits({ otherSlots: 0, tokens: room + 1, packChars: 1_000 })).toBe(false);
   });
 
   test('a batch failure needs a bounded batch key', () => {
@@ -399,14 +384,17 @@ describe('trust classes', () => {
     expect(passed(sessions, 3)).toEqual([2, 3]);
   });
 
-  test('the run takes the strongest class with five counted messages of its own', () => {
-    const of = (trust: TrustClass, count: number) => ({ trust, count });
+  test('the run takes the strongest class due for its own waiting text', () => {
+    const of = (trust: TrustClass, chars: number, oldestMs: number | null = NOW) => ({ trust, chars, oldestMs });
+    const old = NOW - EXTRACT_AGE_MS;
 
-    expect(value(classOfRun([of(2, 9), of(1, 3), of(1, 2)]))).toEqual({ trust: 1, count: 5 });
-    expect(value(classOfRun([of(1, 1), of(3, 9), of(2, 5)]))).toEqual({ trust: 2, count: 5 });
-    expect(value(classOfRun([of(1, 4), of(2, 4), of(3, 4)]))).toBeNull();
-    expect(value(classOfRun([]))).toBeNull();
-    expect(classOfRun([of(1, -1)])).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(value(classOfRun([of(2, EXTRACT_CHARS), of(1, 1, old)], NOW))).toBe(1);
+    expect(value(classOfRun([of(1, 1), of(3, 1, old), of(2, EXTRACT_CHARS)], NOW))).toBe(2);
+    expect(value(classOfRun([of(1, 0, NOW + EXTRACT_AGE_MS)], NOW))).toBe(1);
+    expect(value(classOfRun([of(1, EXTRACT_CHARS, null)], NOW))).toBeNull();
+    expect(value(classOfRun([of(1, EXTRACT_CHARS - 1, old + 1), of(2, 2)], NOW))).toBeNull();
+    expect(value(classOfRun([], NOW))).toBeNull();
+    expect(classOfRun([of(1, -1)], NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
   });
 });
 

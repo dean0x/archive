@@ -11,7 +11,6 @@ import {
 import type { ContextItem, PackEntry, PackRequest, PackedBatch, ParseOptions, RunMode } from '../src/core/curator-io.js';
 import { ITEM_TYPES, parseDelta, parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
-import { MIN_USER_EVENTS, modelGate } from '../src/core/schedule.js';
 import type { SecretScan } from '../src/core/text.js';
 import { archive } from '../src/shell/ports.js';
 
@@ -204,15 +203,12 @@ describe('curator input', () => {
   });
 
   // TP-62
-  test('TP-62 five counted user events permit a full pack that holds fewer than five user events', () => {
+  test('TP-62 a full extract can hold only two user events', () => {
     const entries = entry(1, event(1, 'user', 'One.'), event(2, 'user', 'Two.'),
       ...Array.from({ length: 10 }, (_, index) => event(index + 3, 'summary', 'z'.repeat(4_000))));
     const batch = pack(request(entries));
     expect(batch.userEvents).toBe(2);
     expect(batch.consumed).toBeLessThan(entries.length);
-    const gate = { nowMs: 1, pendingPurge: false, backoffUntilMs: 0, slots: [] };
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS }))).toBe('run');
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS - 1 }))).toBe('few-events');
   });
 
   // TP-68

@@ -6,19 +6,18 @@ import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import type { SourceGroup } from '../core/rules.js';
-import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { Runner } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
-  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
   modelGate, recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
-import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
+import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
@@ -51,8 +50,8 @@ import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
 import type { BoundRunner } from './worker-runner.js';
-import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
-import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
+import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, scanArchive } from './worker-scan.js';
+import type { ScanLimits, ScanOutcome } from './worker-scan.js';
 
 // The detached curation worker (plan step 14). One run: check the project, switch devflow off for the checkout, drain
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
@@ -68,7 +67,7 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
-  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
+  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'currentCursor' | 'guardPath' | 'listDeletions'
   | 'listRecentSessions' | 'listSessions' | 'projectFolders' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
   | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
@@ -392,24 +391,6 @@ function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
 }
 
 /**
- * Why a weak pack does not start: `reserve` when the pack would take the part of the day that class 1 keeps and a
- * session of class 1 is there, or a usage that can not be read. Absent: the pack starts. The archive is read for
- * class 1 only when the pack does not fit.
- */
-function weakPackStop(
-  held: Held, { batch }: Job, tracked: readonly TrackedSession[],
-): ShellResult<'reserve' | 'daily-usage-unavailable' | undefined> {
-  const { run } = held;
-  if (!isWeak(batch.class)) return ok(undefined);
-  const use = readDayUse(run.store, held.handle, run.deps.now(), run.deadline());
-  if (!use.ok) return use.error.code === 'CURATION_DAILY_UNAVAILABLE' ? ok('daily-usage-unavailable') : use;
-  if (weakPackFits({ ...use.value, packChars: batch.stdin.length })) return ok(undefined);
-  const classOne = hasClassOne(run.p, run.deps.archive, tracked);
-  if (!classOne.ok) return classOne;
-  return ok(classOne.value ? 'reserve' : undefined);
-}
-
-/**
  * May each session of another agent whose text is in the pack still give notes? A person can take the agent back, or
  * delete a session, while the run goes on. A pack of Claude Code alone takes no read.
  */
@@ -429,7 +410,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   let withdrawn = false;
   const child = deps.curator({
     p: run.p, batch: job.batch,
-    checkLaunch: form => {
+    checkLaunch: () => {
       // Before the slot, so that a call that must not start costs none.
       const stand = sourcesStand(run, job.batch);
       if (!stand.ok) return stand;
@@ -437,11 +418,10 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       if (withdrawn) return curationErr('CURATION_STALE');
       const nowMs = deps.now();
       const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), {
-        nowMs, estimate: estimateCallTokens(job.batch.stdin.length, form), storeRevision: job.revision,
+        nowMs, storeRevision: job.revision,
         ...(run.consentId === undefined ? {} : { consentId: run.consentId }),
       });
       if (!marked.ok) return marked;
-      if (marked.value.waiting === true) return curationErr('CURATION_DAILY_LIMIT');
       if (!marked.value.used) return curationErr('CURATION_STALE');
       held.used = true;
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
@@ -471,11 +451,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   }
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
-    const { code } = reply.error;
-    if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
-      return recordRunFailure(held, snapshot, code, job, true);
-    }
-    return notStarted(held, job, code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
+    return recordRunFailure(held, snapshot, reply.error.code, job, true);
   }
   return commitReply(held, snapshot, job, reply.value, true);
 }
@@ -585,16 +561,14 @@ function passUnreadable(
   return written.ok ? ok(written.value.revision) : written;
 }
 
-/** Send the normal pack of a scan, when one class has enough messages. */
+/** Send the pack of the strongest class that is due. */
 async function sendPack(
   held: Held, snapshot: StoreSnapshot, { scan, revision }: Extract<Scanned, { readonly scan: ScanOutcome }>,
 ): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, store, p } = run;
   const nowMs = deps.now();
-  const gate = modelGate({ nowMs, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: scan.eligible, slots: [] });
-  if (!gate.ok) return recordRunFailure(held, snapshot, gate.error.code, undefined);
-  if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
+  if (scan.trust === null) return idle('waiting-text');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
     nowMs, mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
@@ -608,9 +582,7 @@ async function sendPack(
   if (batch.userEvents > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
-    const stop = weakPackStop(held, job, scan.tracked);
-    if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
-    return stop.value === undefined ? dispatch(held, snapshot, job) : notStarted(held, job, stop.value);
+    return dispatch(held, snapshot, job);
   }
   // The consumed prefix has no user event. Pass it without a call and leave any later user event in place.
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
@@ -682,23 +654,6 @@ function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Eviden
   return entries.ok ? ok({ items, entries: entries.value }) : entries;
 }
 
-/**
- * A weak review gives way to class 1. It stays due, and then the scan runs. A pack of class 1 goes out in its place,
- * and so does the normal pack while the review has to leave the reserve. Each write is guarded with the revision of
- * the one before, so a change of a person after the evidence was read ends the run as stale.
- */
-async function weakReview(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
-  const kept = keepReviewDue(held, job.revision);
-  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
-  const scanned = scanStep(held, snapshot, kept.value.revision);
-  if ('failed' in scanned) return recordRunFailure(held, snapshot, scanned.failed, undefined);
-  if (scanned.scan.trust === 1) return sendPack(held, snapshot, scanned);
-  const stop = weakPackStop(held, job, scanned.scan.tracked);
-  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
-  if (stop.value === 'reserve') return sendPack(held, snapshot, scanned);
-  return stop.value === undefined ? dispatch(held, snapshot, { ...job, revision: scanned.revision }) : idle(stop.value);
-}
-
 async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
   const evidence = reviewEvidence(held, snapshot);
   if (!evidence.ok) return recordRunFailure(held, snapshot, evidence.error.code, undefined);
@@ -707,7 +662,7 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOut
   const job: Job = { mode: 'review', batch: packed.value, moves: [], revision: snapshot.identity.revision };
   // No live source is left: no delta can bind to evidence. The review ends with no model call.
   if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
-  return isWeak(packed.value.class) ? weakReview(held, snapshot, job) : dispatch(held, snapshot, job);
+  return dispatch(held, snapshot, job);
 }
 
 // ---- the claimed part of a run ----
@@ -828,7 +783,7 @@ async function heldRun(held: Held, snapshot: StoreSnapshot, nowMs: number, model
 function refusal(snapshot: StoreSnapshot, nowMs: number): ShellResult<string | undefined> {
   const gate = modelGate({
     nowMs, pendingPurge: snapshot.pendingPurge, backoffUntilMs: snapshot.budgets.backoffUntilMs,
-    eligibleUserEvents: MIN_USER_EVENTS, slots: [],
+    slots: [],
   });
   if (!gate.ok) return gate;
   if (gate.value === 'drain-only') return ok('purge-pending');
@@ -846,6 +801,10 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   const refused = refusal(snapshot, nowMs);
   if (!refused.ok) return refused;
   let reason = refused.value;
+  if (reason === undefined) {
+    const published = deps.archive.currentCursor(run.p);
+    if (!published.ok && published.error.code === 'NOT_FOUND') return ok(idle('no-archive-state'));
+  }
   const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken, isCurrent: run.isCurrent });
   let grant = claimStore(store, request(reason === undefined), run.deadline());
   if (!grant.ok && grant.error.code === 'CURATION_SLOT_LIMIT') {

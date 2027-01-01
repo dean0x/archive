@@ -1461,26 +1461,27 @@ describe('model slots (TP-76)', () => {
     expect(good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B)).slotId).toBe(2);
   });
 
-  it('allows ten model runs per rolling day and drops slot rows older than a day', () => {
+  it('drops expired slot rows without a daily limit', () => {
     const env = setup();
     for (let n = 0; n < 10; n++) {
       good(releaseClaim(env.store, good(withSlot(env, T0 + n * 31 * MIN)), limit));
     }
 
-    expect(withSlot(env, T0 + 10 * 31 * MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
-    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    const eleventh = good(withSlot(env, T0 + 10 * 31 * MIN, OWNER_B));
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 11 }]);
+    good(releaseClaim(env.store, eleventh, limit));
     good(withSlot(env, T0 + SLOT_DAY_MS, OWNER_B));
-    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 11 }]);
     expect(rows(env, 'SELECT min(reserved_ms) AS first FROM slots')).toEqual([{ first: T0 + 31 * MIN }]);
   });
 
   it('does not use a reservation if the dispatch time falls inside a closed window', () => {
     const env = setup();
     const first = good(withSlot(env, T0));
-    good(markSlotUsed(env.store, first, limit, { nowMs: T0, estimate: 1 }));
+    good(markSlotUsed(env.store, first, limit, { nowMs: T0 }));
     good(releaseClaim(env.store, first, limit));
     const next = good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B));
-    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN, estimate: 1 }))
+    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN }))
       .toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
   });
 
@@ -1498,7 +1499,7 @@ describe('model slots (TP-76)', () => {
     const env = setup();
     const grant = good(withSlot(env, T0));
 
-    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }))).toEqual({ used: true });
+    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }))).toEqual({ used: true });
     expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
     good(releaseClaim(env.store, grant, limit));
     expect(withSlot(env, T0 + MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
@@ -1509,7 +1510,7 @@ describe('model slots (TP-76)', () => {
     good(withSlot(env, T0));
 
     expect(freeSlot(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
-    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0, estimate: 1 })).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0 })).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(rows(env, 'SELECT state FROM slots')).toEqual([{ state: 'reserved' }]);
   });
 
@@ -1584,7 +1585,7 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     const grant = good(claim(env, { reserveSlot: true }));
     const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
     for (const step of [1, 2, 3]) good(beat(env, grant.token, T0 + step * 30_000));
-    good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }));
+    good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }));
     good(advanceSpawnStamp(second(env), { nowMs: T0 + 5, generation: 1, expectedStampMs: 0, bypassWindow: false }, limit));
     const guard: WriteGuard = { generation: 1, claimToken: grant.token, storeRevision: packedAt, noPendingPurge: true };
 

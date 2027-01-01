@@ -27,7 +27,7 @@ import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readRunnerWait, readStateCounts,
+  readReviewChanges, readRunnerWait, readStateCounts, readWaitingText,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -116,12 +116,14 @@ function readStatus(
     if (!budgets.ok) return budgets;
     const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
     if (!changedItems.ok) return changedItems;
+    const waiting = readWaitingText(tx, store.version);
+    if (!waiting.ok) return waiting;
     const daily = readDailyUsage(store, tx, nowMs);
     return ok(Object.freeze({ ...buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }), curator: curator(readRunnerWait(tx)),
+    }), waitingText: waiting.value, curator: curator(readRunnerWait(tx)),
     ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }

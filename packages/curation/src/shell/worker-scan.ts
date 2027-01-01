@@ -4,7 +4,7 @@ import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  MAX_EVENT_READS, MAX_HEADER_PAGES, advanceDelivery, advanceScan, canDeliver, canScan, classOfRun, passedSessions, projectCursor,
+  MAX_HEADER_PAGES, advanceDelivery, advanceScan, canDeliver, canScan, classOfRun, passedSessions, projectCursor,
 } from '../core/schedule.js';
 import type { ReadUse, SessionCursor } from '../core/schedule.js';
 import { pendingText, promptSpans, sessionEntries, textEntries } from '../core/session-entries.js';
@@ -30,13 +30,6 @@ export const DEFAULT_SCAN_LIMITS: ScanLimits = Object.freeze({ headerPage: 100, 
 export const DELIVERY_CURSOR = 'delivery';
 
 const BOOTSTRAP_SESSIONS = 10;
-/**
- * The sessions of each list that show that a session of class 1 is there, the most that a list gives. An accepted
- * limit: once 50 newer sessions are there, a session of class 1 with nothing to deliver keeps no reserve.
- */
-const RESERVE_SESSIONS = 50;
-/** The newest captures, then the newest starts that may give notes. */
-const RESERVE_LISTS = [{ limit: RESERVE_SESSIONS }, { limit: RESERVE_SESSIONS, forNotes: true }] as const;
 /** The archive maximum of one list call. It holds the sessions that wait for delivery and the pages of new ones. */
 const MAX_LISTED = 1_000;
 const SCAN_KINDS = ['user'] as const;
@@ -81,10 +74,8 @@ export interface ScanOutcome {
   /** The positions that changed. */
   readonly moves: readonly SessionMove[];
   readonly use: ReadUse;
-  /** The trust class of the run. `null`: no class has enough counted messages. */
+  /** The strongest class due for extraction, or null. */
   readonly trust: TrustClass | null;
-  /** The counted user messages of that class that no pack delivered, over the tracked sessions. */
-  readonly eligible: number;
   /** The code of a read that failed after progress. The progress is valid and the run stops there. */
   readonly fault: string | null;
 }
@@ -165,14 +156,14 @@ function countedOf({ origin, position, eventCount }: TrackedSession): number {
 }
 
 function textWindowOf(
-  p: ProjectRef, archive: ScanArchive, limits: ScanLimits, session: TrackedSession, use: ReadUse, scanReadLimit: number,
+  p: ProjectRef, archive: ScanArchive, limits: ScanLimits, session: TrackedSession, use: ReadUse,
 ): { readonly text: TextWindow; readonly use: ReadUse } {
   const { eventCount, origin, position, sessionId } = session;
   const kinds = origin.prompts === null ? DELIVERY_KINDS : OTHER_AGENT_KINDS;
   const events: ArchiveEvent[] = [];
   let afterSeq = position.deliverSeq;
   let complete = afterSeq >= eventCount;
-  while (!complete && use.scanReads < scanReadLimit && canScan(use)) {
+  while (!complete && canScan(use)) {
     const page = archive.readEvents(p, sessionId, { afterSeq, limit: limits.eventPage, kinds: [...kinds] });
     use = { ...use, scanReads: use.scanReads + 1 };
     if (!page.ok) break;
@@ -233,13 +224,18 @@ export function scanArchive(
     .map(({ header: session, stored: before }) => [session.session_id, passedTo(before, session.event_count)]));
 
   const named = new Set([...waiting, ...fresh].map(session => session.session_id));
+  const ready = classOfRun(known.flatMap(({ header: session, origin, stored: before }) =>
+    named.has(session.session_id) && !passed.has(session.session_id) && before.deliverSeq < session.event_count
+      ? [{ ...before, trust: origin.class }] : []), input.nowMs);
+  if (!ready.ok) return ready;
+  const readForScan = (trust: TrustClass): boolean => ready.value === null || trust < ready.value;
   const tracked: TrackedSession[] = [];
   let fault: string | null = null;
   for (const { header: session, origin, stored: before } of known) {
     if (!named.has(session.session_id)) continue;
     let position = after.get(session.session_id) ?? before;
     const events: ArchiveEvent[] = [];
-    while (fault === null && origin.prompts === null && position.scanSeq < session.event_count && canScan(use)) {
+    while (readForScan(origin.class) && fault === null && origin.prompts === null && position.scanSeq < session.event_count && canScan(use)) {
       const page = archive.readEvents(p, session.session_id, {
         afterSeq: position.scanSeq, limit: limits.eventPage, kinds: [...SCAN_KINDS],
       });
@@ -271,32 +267,25 @@ export function scanArchive(
     if (session.origin.prompts === null && session.position.scanSeq < session.eventCount) break;
     reached = session.captureSeq;
   }
-  const run = classOfRun(tracked.map(session => ({ trust: session.origin.class, count: countedOf(session) })));
-  if (!run.ok) return run;
-  // Text measurements use only reads that the selected class can spare for delivery.
-  const deliveryPages = tracked.reduce((sum, { origin, position, eventCount }) =>
-    origin.class === run.value?.trust && position.deliverSeq < eventCount
-      ? sum + Math.floor((eventCount - position.deliverSeq) / limits.eventPage) + 1 : sum, 0);
-  const scanReadLimit = MAX_EVENT_READS - deliveryPages;
   // A session can end with a long run of answers. If no earlier user text waits, pass its tail without a call.
   const waitingClasses = new Set<TrustClass>();
   const measured = tracked.map(session => {
     const { sessionId, position, eventCount, origin } = session;
     const userWaits = countedOf(session) > 0 || (origin.prompts === null && position.scanSeq < eventCount);
     if (userWaits) waitingClasses.add(origin.class);
-    if (fault === null && run.value === null && position.deliverSeq < eventCount && !waitingClasses.has(origin.class)) {
+    if (fault === null && position.deliverSeq < eventCount && !waitingClasses.has(origin.class)) {
       const next = passedTo(position, eventCount);
       passed.add(sessionId);
       after.set(sessionId, next);
       return { ...session, position: next };
     }
     if (position.deliverSeq >= eventCount || fault !== null) return session;
-    const window = session.text === undefined
-      ? textWindowOf(p, archive, limits, session, use, scanReadLimit) : { text: session.text, use };
+    const window = session.text === undefined && readForScan(origin.class)
+      ? textWindowOf(p, archive, limits, session, use) : { text: session.text, use };
     use = window.use;
     const next = { ...position, ...measuredAt(session, window.text, input.nowMs) };
     after.set(sessionId, next);
-    return { ...session, text: window.text, position: next };
+    return { ...session, ...(window.text === undefined ? {} : { text: window.text }), position: next };
   });
   const moves = known.flatMap(({ header: session, stored: before }) => {
     const position = after.get(session.session_id) ?? before;
@@ -309,28 +298,12 @@ export function scanArchive(
     deliverSeq: (after.get(session.session_id) ?? before).deliverSeq,
   })));
   if (!cursor.ok) return cursor;
+  const due = classOfRun(measured.map(({ origin, position }) => ({ ...position, trust: origin.class })), input.nowMs);
+  if (!due.ok) return due;
   return ok({
     tracked: measured, header: { position: reached, upper: header.upper }, delivery: cursor.value, moves, use,
-    trust: run.value?.trust ?? null, eligible: run.value?.count ?? 0, fault,
+    trust: due.value, fault,
   });
-}
-
-/**
- * True when a session of class 1 is there: a tracked one that waits for delivery, one of the newest captures, or one
- * of the newest starts that may give notes. An old session that a person goes on with is only in the captures, and
- * after an import of old sessions a new one is only in the starts. The lists are read only when the tracked sessions
- * do not decide it.
- */
-export function hasClassOne(p: ProjectRef, archive: ScanArchive, tracked: readonly TrackedSession[]): ShellResult<boolean> {
-  if (tracked.some(({ origin, position, eventCount }) => origin.class === 1 && position.deliverSeq < eventCount)) return ok(true);
-  for (const list of RESERVE_LISTS) {
-    const recent = archive.listRecentSessions(p, list);
-    if (!recent.ok) return recent;
-    const origins = archive.sessionOrigins(p, recent.value.sessions.map(session => session.session_id));
-    if (!origins.ok) return origins;
-    if ([...origins.value.values()].some(origin => origin.class === 1)) return ok(true);
-  }
-  return ok(false);
 }
 
 export interface DeliveryInput {

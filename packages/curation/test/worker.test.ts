@@ -5,7 +5,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
-import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE as FULL, estimateCallTokens } from '../src/core/daily-budget.js';
+import { FULL_PACK_TOKEN_ESTIMATE as FULL, estimateCallTokens } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
@@ -392,17 +392,16 @@ describe('TP-60 the batch holds only the eligible main-agent kinds', () => {
     for (const kept of ['zz-user-1', 'zz-assistant', 'zz-summary', 'zz-user-5']) expect(request?.batch.stdin).toContain(kept);
   });
 
-  it('does not count the user events of a subagent towards the five', async () => {
+  it('does not count the size or age of subagent prompts', async () => {
     const rig = createRig();
     rig.writer.capture(sessionId(1), [
-      'First rule from the user.', 'Second rule from the user.', 'Third rule from the user.', 'Fourth rule from the user.',
-      { text: 'Prompt one of a subagent.', kind: 'user', agent: SUBAGENT },
-      { text: 'Prompt two of a subagent.', kind: 'user', agent: SUBAGENT },
+      ...recentPrompts(rig, ['First rule from the user.']),
+      { text: 'Old prompt of a subagent.', kind: 'user', agent: SUBAGENT },
     ]);
 
     const outcome = await rig.go();
 
-    expect(outcome).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
   });
 });
@@ -492,29 +491,26 @@ const assistantOnly = (rig: Rig, from: number, to: number): void => {
   }
 };
 
-describe('TP-78 fewer than five eligible user events make no model call but keep safe scan progress', () => {
-  it('counts the events, keeps the scan position and frees the slot, then resumes after the fifth event', async () => {
+describe('TP-78 a short session keeps its progress until the age gate opens', () => {
+  it('keeps the scan position and frees the slot while it waits', async () => {
     const rig = createRig();
-    const [id] = rig.seed(1, 4);
+    const id = sessionId(1);
+    rig.writer.capture(id, recentPrompts(rig, texts('Rule', 4)));
 
     const first = await rig.go();
 
-    expect(first).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(first).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
-    expect(positions(rig, [id!])).toEqual([[4, 0, 4]]);
+    expect(positions(rig, [id])).toEqual([[4, 0, 4]]);
     expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
     expect(countOf(rig, 'claims')).toBe(0);
 
-    rig.writer.capture(id!, ['The fifth rule from the user.']);
-    rig.advance(STAMP_WINDOW);
-    const scansBefore = rig.tap.reads.length;
+    rig.advance(12 * HOUR);
     const second = await rig.go();
 
     expect(second.status).toBe('committed');
     expect(rig.requests).toHaveLength(1);
-    const scans = rig.tap.reads.slice(scansBefore).filter(read => read.kinds.length === 1);
-    expect(scans.map(read => read.afterSeq)).toEqual([4]);
-    expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(5);
+    expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(4);
   });
 });
 
@@ -530,7 +526,7 @@ describe('TP-63 a scan that is cut off by the read limit resumes without skippin
     const before = readsOf(rig);
     const cut = await rig.go();
 
-    expect(cut).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(cut).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(readsOf(rig) - before).toBe(10);
     const scanned = Array.from({ length: 10 }, (_, index) => sessionId(index + 2));
     expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 1, 0]));
@@ -562,7 +558,7 @@ describe('TP-64 the header cursor advances across runs on pages that hold no use
     for (const _run of [1, 2]) {
       rig.advance(STAMP_WINDOW);
       const calls = headerCallsOf(rig);
-      expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
+      expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
       expect(headerCallsOf(rig) - calls).toBeLessThanOrEqual(5);
       marks.push(rig.snapshot().header.position);
     }
@@ -634,6 +630,7 @@ describe('extract text and scan totals', () => {
     const rig = createRig();
     const [mine, other] = [sessionId(1), agentId(1)];
     const at = '2026-12-14T01:00:00Z';
+    rig.time.now = Date.parse(at) + MINUTE;
     rig.writer.capture(mine, [{ kind: 'user', text: 'u'.repeat(4_100), at }, { kind: 'assistant', text: 'Draft.' },
       { kind: 'assistant', text: 'a'.repeat(1_600) }, { kind: 'summary', text: 'Summary.' }]);
     rig.writer.capture(other, [{ kind: 'system', text: 'Joined ', at }, { kind: 'system', text: 'prompt.' },
@@ -724,6 +721,7 @@ describe('TP-66 a resumed session keeps its positions and the project cursor pas
 describe('TP-67 each run respects the header page and event read limits and keeps unfinished positions', () => {
   it('reads at most 20 event pages and five header pages, then resumes from the stored positions', async () => {
     const rig = createRig({ limits: { eventPage: 2 } });
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
     const ids = rig.seed(3, 12);
 
     await rig.go();
@@ -756,10 +754,10 @@ const failureOf = (rig: Rig): { readonly count: number; readonly key: string | n
   return { count: failureCount, key: failureKey, backoffUntilMs };
 };
 
-describe('daily curator allowance', () => {
+describe('daily curator usage', () => {
   const midnight = Math.ceil(T0 / DAY) * DAY;
-  function atEndOfDay(): Rig {
-    const rig = createRig();
+  function atEndOfDay(options?: Parameters<typeof createRig>[0]): Rig {
+    const rig = createRig(options);
     rig.time.now = midnight - HOUR;
     rig.seed(2, 3);
     return rig;
@@ -769,80 +767,6 @@ describe('daily curator allowance', () => {
       at: new Date(rig.time.now + offset).toISOString(), code: 'ok', inputTokens, outputTokens,
     }, archive));
   }
-  it('waits when the next pack exceeds the allowance and sends the same events next UTC day', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 131_000, 9_000);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-    expect(failureOf(rig).count).toBe(0);
-    expect(countOf(rig, 'parked_batches')).toBe(0);
-    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
-    rig.advance(HOUR);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(sentSessions(rig.requests[0]!)).toEqual([sessionId(1), sessionId(2)]);
-  });
-  it('keeps charges after a clock rollback across midnight but ignores a date far ahead', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, 2 * HOUR, 140_000);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    rig.advance(-2 * DAY);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-  });
-  it('keeps a missing charge if the clock jumps far ahead and back', async () => {
-    const rig = createRig();
-    rig.time.now = midnight - HOUR;
-    priorCall(rig, -3 * HOUR, 95_000);
-    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
-      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
-    rig.advance(2 * DAY);
-    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
-    rig.advance(-2 * DAY);
-    rig.seed(2, 3);
-    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
-  });
-  it.each(['unknown usage', 'missing log line'])('charges a full pack for %s', async kind => {
-    const rig = atEndOfDay();
-    priorCall(rig, -3 * HOUR, 95_000);
-    if (kind === 'unknown usage') priorCall(rig, -HOUR, null, null);
-    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
-      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-  });
-  it('holds the dispatch charge if a competing worker runs after a crash', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 118_000);
-    const model = hang();
-    rig.script(model.behaviour);
-    const stop = stopper();
-    const first = rig.go({ onStop: stop.onStop });
-    expect(await rig.go()).toMatchObject({ reason: 'claim-held' });
-    stop.trigger();
-    await first;
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(1);
-  });
-  it('does not clear a due review when its pack exceeds the remaining allowance', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 140_000);
-    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')], budget: { reviewDue: true } });
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-  });
-  it('prints today’s counts, limits, and wait in status and doctor', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 135_000, 5_000);
-    await rig.go();
-    const status = await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } });
-    expect(status.stdout.join('\n')).toContain('UTC today: 1/10 calls, 140000/150000 tokens');
-    expect(status.stdout.join('\n')).toContain('The daily limit is reached. The curator goes on tomorrow (UTC).');
-    const report = doctor(rig.project.project, {
-      archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
-    });
-    expect(report).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 140_000, waiting: true } } });
-  });
-
   const logPath = (rig: Rig, suffix = ''): string => join(rig.project.curationDir, `${NAMES.curatorCallLog}${suffix}`);
   /** Set the time of the last change of a log on the clock of the rig. */
   const changedAt = (rig: Rig, atMs: number, suffix = ''): void => utimesSync(logPath(rig, suffix), atMs / 1_000, atMs / 1_000);
@@ -886,13 +810,6 @@ describe('daily curator allowance', () => {
     await runsNextDay(rig);
   });
 
-  it('waits one day when the damaged lines of today can fill the allowance', async () => {
-    const rig = atEndOfDay();
-    writeLog(rig, '{one\n{two\n{three\n');
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    await runsNextDay(rig);
-  });
-
   it.each<[string, (rig: Rig) => void]>([
     ['a later line of an earlier day in the same file', rig => writeLog(rig, `{broken\n${logLine(rig.time.now - DAY)}`)],
     ['a line of an earlier day in the newer file', rig => {
@@ -916,29 +833,28 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 2, tokens: 2 * FULL } } });
   });
 
-  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+  it('prints the daily counts in status and doctor', async () => {
     const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 160_000);
+    expect(await statusOf(rig)).toContain('UTC today: 1 calls, 160000 tokens');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 160_000 } } });
+  });
+
+  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+    const rig = atEndOfDay({ recordUsage: false });
     writeLog(rig, logLine(rig.time.now - HOUR), rig.time.now, suffix);
     chmodSync(logPath(rig, suffix), 0o644);
-    const fault = `The curator makes no call, because it cannot read curation/calls.log${suffix} in the archive store. ` +
+    const fault = `The curator cannot read curation/calls.log${suffix} in the archive store. ` +
       'Delete that file. The curator then starts a new one.';
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
-    expect(rig.requests).toHaveLength(0);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests).toHaveLength(1);
     expect(failureOf(rig).count).toBe(0);
     expect(await statusOf(rig)).toContain(fault);
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: {
       callLogCheck: 'UNTRUSTED_FILE', dailyUsage: null, dailyUsageFault: fault,
     } });
     rmSync(logPath(rig, suffix));
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-  });
-
-  it('goes on after a damaged wait value, because the value is only a notice', async () => {
-    const rig = atEndOfDay();
-    rig.raw(db => db.exec(`INSERT INTO config (key, value) VALUES ('curator_daily_wait_ms', 'x')`));
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false }, dailyUsageFault: null } });
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    await runsNextDay(rig);
   });
 
   it('shows the fault of the database in doctor when the log is not the cause', async () => {
@@ -946,77 +862,10 @@ describe('daily curator allowance', () => {
     // More used slots than a reader accepts.
     rig.raw(db => db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
       INSERT INTO slots (reserved_ms, token, state) SELECT ?, printf('many-used-slots-%04d', i), 'used' FROM n`).run(rig.time.now - HOUR));
-    const fault = 'The curator makes no call, because it cannot read today’s usage from curation/curation.db ' +
+    const fault = 'The curator cannot read today’s usage from curation/curation.db ' +
       'in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
     expect(await statusOf(rig)).toContain(fault);
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: null, dailyUsageFault: fault } });
-  });
-
-  it.each(['the wait', 'an unreadable count'])('keeps the weekly review due after %s', async kind => {
-    const rig = atEndOfDay();
-    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')] });
-    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, maintenanceMs: null });
-    if (kind === 'the wait') priorCall(rig, -HOUR, 140_000);
-    else {
-      writeLog(rig, logLine(rig.time.now - HOUR));
-      chmodSync(logPath(rig), 0o644);
-    }
-    expect(await rig.go()).toMatchObject({ status: 'idle' });
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-    if (kind !== 'the wait') rmSync(logPath(rig));
-    rig.advance(DAY);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review']);
-    expect(rig.snapshot().budgets.reviewDue).toBe(false);
-  });
-
-  it('says that the 10 calls of the last 24 hours block, when the day itself has room', async () => {
-    const rig = createRig();
-    rig.time.now = midnight + HOUR;
-    for (let n = 0; n < 10; n += 1) usedSlot(rig, rig.time.now - 2 * HOUR - n * MINUTE, `slot${n}`);
-    const notice = 'The curator made 10 calls in the last 24 hours. It waits until the oldest of these calls is 24 hours old.';
-    expect(await statusOf(rig)).toContain(notice);
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, waiting: true, notice } } });
-    rig.advance(22 * HOUR);
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
-  });
-
-  it('names the 24 hours, not the next day, when 10 calls of today block longer', async () => {
-    const rig = atEndOfDay();
-    for (let n = 0; n < 10; n += 1) {
-      usedSlot(rig, rig.time.now - HOUR - n * MINUTE, `today${n}`);
-      priorCall(rig, -HOUR - n * MINUTE, 100);
-    }
-    expect(await rig.go()).toMatchObject({ status: 'idle' });
-    const status = await statusOf(rig);
-    expect(status).toContain('It waits until the oldest of these calls is 24 hours old.');
-    expect(status).not.toContain('tomorrow');
-  });
-
-  it('makes no 11th call of the day when the log holds 10', async () => {
-    const rig = atEndOfDay();
-    for (let n = 0; n < 10; n += 1) priorCall(rig, -HOUR - n * MINUTE, 100);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-  });
-
-  it('checks the 10 calls of 24 hours again at dispatch', async () => {
-    let armed = true;
-    const holder: { rig?: Rig } = {};
-    const rig = createRig({ archive: { readEvents: (p, id, options) => {
-      if (armed) {
-        armed = false;
-        // Ten calls of the day before arrive after the claim. Only the check of 24 hours can see them.
-        for (let n = 0; n < 10; n += 1) usedSlot(holder.rig!, holder.rig!.time.now - 2 * HOUR - n * MINUTE, `late${n}`);
-      }
-      return archive.readEvents(p, id, options);
-    } } });
-    holder.rig = rig;
-    rig.time.now = midnight + HOUR;
-    rig.seed(2, 3);
-    expect(await rig.go()).toMatchObject({ reason: 'CURATION_SLOT_LIMIT' });
-    expect(rig.requests).toHaveLength(0);
   });
 
   it.each([[3, 1], [6, 2]])('matches a line %s minutes after its slot as %s call(s)', (minutes, calls) => {
@@ -1026,16 +875,7 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls } } });
   });
 
-  it('clears the wait when a later pack of the same day is sent', async () => {
-    const rig = atEndOfDay();
-    rig.time.now = midnight - 3 * HOUR;
-    priorCall(rig, -HOUR, 140_000);
-    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
-    rmSync(logPath(rig));
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
-  });
+
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
@@ -2422,6 +2262,8 @@ describe('AC-19 the review run', () => {
 // ---- the sessions of all agents ----
 
 const texts = (label: string, count: number): string[] => Array.from({ length: count }, (_, at) => `${label} rule ${at + 1}.`);
+const recentPrompts = (rig: Rig, prompts: readonly string[]) =>
+  prompts.map(text => ({ kind: 'user' as const, text, at: new Date(rig.time.now).toISOString() }));
 const onePiece = (seqs: readonly number[]) => seqs.map(seq => [seq, 1, 'later'] as const);
 
 /** A captured session of another agent. Each text is a prompt of one piece, stored as a system row. */
@@ -2474,7 +2316,7 @@ describe('the first run takes the ten sessions that started last', () => {
 
     await rig.go();
     await runLater(rig);
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
 
     expect(classes(rig)).toEqual([1, 2]);
     expect(sentBy(rig, 0)).toEqual(new Set(many(1, 6, sessionId)));
@@ -2502,13 +2344,13 @@ describe('one trust class in each run', () => {
     expect(deliveryCursor(rig)).toBe(2);
     expect(readOf(rig, sessionId(1)).some(read => read.kinds.includes('system'))).toBe(false);
     expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual(
-      Array.from({ length: 3 }, () => ['user', 'assistant', 'summary', 'system']),
+      Array.from({ length: 2 }, () => ['user', 'assistant', 'summary', 'system']),
     );
   });
 
-  it('sends class 2 while class 1 has one message, and that message waits', async () => {
+  it('sends class 2 while the recent text of class 1 waits', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Other', 5));
 
     await rig.go();
@@ -2516,24 +2358,22 @@ describe('one trust class in each run', () => {
     expect(classes(rig)).toEqual([2]);
     expect(sentBy(rig, 0)).toEqual(new Set([agentId(1)]));
     expect(rig.snapshot([sessionId(1)]).sessions).toMatchObject([{ scanSeq: 1, deliverSeq: 0, userEvents: 1, chars: 12 }]);
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
   });
 
-  it('makes no call when no class has five messages of its own', async () => {
+  it('does not add the waiting text of different trust classes', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 4));
-    otherSession(rig, agentId(1), texts('Other', 4));
-    otherSession(rig, agentId(2), texts('Weak', 4), { agent: 'crush' });
-
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
-
+    const half = Array.from({ length: 3 }, () => 'x'.repeat(4_000));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, half));
+    rig.writer.capture(agentId(1), recentPrompts(rig, half));
+    rig.writer.side(agentId(1), { prompts: onePiece([1, 2, 3]) });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
-    expect(positions(rig, [agentId(1), agentId(2)])).toEqual([[0, 0, 0], [0, 0, 0]]);
   });
 
   it('refuses the note of a class 3 pack that cites a session of class 1', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Weak', 5), { agent: 'crush' });
     rig.script(answer(() => [addLesson([cite(sessionId(1), 1), cite(agentId(1), 1)])]));
 
@@ -2555,7 +2395,8 @@ describe('one trust class in each run', () => {
     expect(classes(rig)).toEqual([1]);
     expect(positions(rig, many(1, 5, agentId))).toEqual(many(1, 5, () => [1, 1, 0]));
     expect(positions(rig, many(6, 25, agentId))).toEqual(many(6, 25, () => [0, 0, 0]));
-    await runLater(rig);
+    rig.advance(12 * HOUR);
+    await rig.go();
     expect(sentBy(rig, 1)).toEqual(new Set(many(6, 25, agentId)));
   });
 });
@@ -2563,12 +2404,12 @@ describe('one trust class in each run', () => {
 describe('old and weak sessions never hide a new one', () => {
   it('leaves 1,100 sessions with skip out of the list', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Old', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
     await rig.go();
     rig.writer.bare(many(1, 1_100, agentId), { notes: 'skip' });
     rig.writer.capture(sessionId(2), texts('New', 4));
-
-    await runLater(rig);
+    rig.advance(12 * HOUR);
+    await rig.go();
 
     expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1), sessionId(2)]));
   }, 120_000);
@@ -2580,7 +2421,7 @@ describe('old and weak sessions never hide a new one', () => {
     rig.writer.bare(many(2, 1_001, agentId));
     rig.writer.capture(sessionId(1), texts('New', 5));
 
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(positions(rig, [agentId(1)])).toEqual([[1, 1, 0]]);
     expect(deliveryCursor(rig)).toBe(1_000);
     await runLater(rig);
@@ -2592,17 +2433,19 @@ describe('old and weak sessions never hide a new one', () => {
 describe('the prompts of another agent', () => {
   it('does not count or send a prompt that was undone after a run', async () => {
     const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 4));
-    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
+    rig.writer.capture(agentId(1), recentPrompts(rig, texts('Other', 4)));
+    rig.writer.side(agentId(1), { prompts: onePiece([1, 2, 3, 4]) });
+    expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
     const add = (seq: number): void => {
-      rig.writer.capture(agentId(1), [{ text: `Other rule ${seq}.`, kind: 'system' }]);
+      rig.writer.capture(agentId(1), recentPrompts(rig, [`Other rule ${seq}.`]));
       rig.writer.side(agentId(1), { prompts: onePiece(many(1, seq, at => at)), undone: [[2, 2]] });
     };
 
     add(5);
-    expect(await runLater(rig)).toMatchObject({ reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ reason: 'waiting-text' });
     add(6);
-    await runLater(rig);
+    rig.advance(12 * HOUR);
+    await rig.go();
 
     expect(citesOf(rig, 0)).toEqual([1, 3, 4, 5, 6].map(seq => `${agentId(1)}#${seq}`));
     expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 2.');
@@ -2622,7 +2465,7 @@ describe('the prompts of another agent', () => {
     });
 
     await rig.go();
-    expect(positions(rig, [agentId(1)])).toEqual([[38, 38, 0]]);
+    expect(positions(rig, [agentId(1)])).toEqual([[20, 20, 0]]);
     await runLater(rig);
 
     const [first, second] = rig.requests.map(request => request.batch.stdin);
@@ -2630,7 +2473,7 @@ describe('the prompts of another agent', () => {
     expect(first).not.toContain('Bravo');
     expect(second).toContain('Bravo in four parts.');
     const cites = [...citesOf(rig, 0), ...citesOf(rig, 1)];
-    expect(cites).toEqual([1, 5, 6, 7, 8, 38, 39, 43, 44, 45, 46, 47].map(seq => `${agentId(1)}#${seq}`));
+    expect(cites).toEqual([1, 5, 6, 7, 8, 20, 38, 39, 43, 44, 45, 46, 47].map(seq => `${agentId(1)}#${seq}`));
   });
 
   it('leaves a session out of the run that the origins do not name, with no fault', async () => {
@@ -2676,7 +2519,7 @@ describe('a review of notes with sources of more than one class', () => {
   it('sends only the sources of the strongest class that is there', async () => {
     const rig = createRig();
     otherSession(rig, agentId(1), texts('Other', 1));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
 
     // The note of the weak source is first by its name, so only the class can put the other source first.
     await review(rig, [sourced('alpha', agentId(1), 1), sourced('zulu', sessionId(1), 1)]);
@@ -2701,14 +2544,13 @@ describe('a review of notes with sources of more than one class', () => {
     expect(citesOf(rig, 0)).toEqual([`${agentId(1)}#1`]);
     expect(rig.requests[0]!.batch.stdin).toContain('"kind":"user"');
     expect(rig.requests[0]!.batch.stdin).toContain('Keep every test small.');
-    // One call for the sources of the review, one of the scan that looks for class 1 first, and one before the start of
-    // the model, because the pack holds a session of another agent.
-    expect(rig.tap.calls.sessionOrigins).toBe(3);
-    expect(rig.tap.calls.readEvents).toBe(2);
+    // Check the origin at the evidence read and again at launch.
+    expect(rig.tap.calls.sessionOrigins).toBe(2);
+    expect(rig.tap.calls.readEvents).toBe(1);
   });
 });
 
-// ---- the reserve of class 1 ----
+// ---- weak packs ----
 
 /** A call in the log of this day that no slot holds. */
 function priorTokens(rig: Rig, inputTokens: number, atMs = rig.time.now - HOUR): void {
@@ -2724,169 +2566,6 @@ function otherCalls(rig: Rig, count: number): void {
     priorTokens(rig, 0, at);
   }
 }
-
-/** One message of class 1, which is too few for a pack of its own, beside five of class 2. */
-function weakBesideMine(rig: Rig): void {
-  rig.writer.capture(sessionId(1), texts('Mine', 1));
-  otherSession(rig, agentId(1), texts('Other', 5));
-}
-
-const heldBack = { status: 'idle', reason: 'reserve' } as const;
-
-/** A pack that did not start leaves no call, no failure, no wait and a free slot. */
-function expectNoTrace(rig: Rig): void {
-  expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
-  expect(countOf(rig, 'parked_batches')).toBe(0);
-  expect(rows(rig, `SELECT key FROM config WHERE key = 'curator_daily_wait_ms'`)).toEqual([]);
-  expect(rows(rig, `SELECT state FROM slots WHERE token LIKE 'token%'`)).toEqual([{ state: 'freed' }]);
-}
-
-/** `count` sessions of class 2 with a later start and a later capture than the sessions before. One has messages. */
-function newerOfClassTwo(rig: Rig, count: number): void {
-  const others = many(2, count, agentId);
-  others.forEach((id, at) => rig.writer.startAt(id, startedAt(2, at)));
-  rig.writer.bare(others);
-  rig.writer.startAt(agentId(1), startedAt(3, 0));
-  otherSession(rig, agentId(1), texts('Other', 5));
-}
-
-describe('a pack of class 2 leaves a reserve for class 1', () => {
-  it.each([
-    ['starts with four other calls in 24 hours', 4, 1],
-    ['does not start with five other calls in 24 hours', 5, 0],
-  ])('%s', async (_, others, calls) => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    otherCalls(rig, others);
-
-    const outcome = await rig.go();
-
-    expect(rig.requests).toHaveLength(calls);
-    expect(outcome).toMatchObject(calls === 1 ? { status: 'committed' } : heldBack);
-  });
-
-  it.each([
-    ['starts at the last count of tokens that leaves a full pack', 0, 1],
-    ['does not start with one token more', 1, 0],
-  ])('%s', async (_, over, calls) => {
-    const probe = createRig();
-    weakBesideMine(probe);
-    await probe.go();
-    const estimate = estimateCallTokens(probe.requests[0]!.batch.stdin.length, 'structured');
-    const rig = createRig();
-    weakBesideMine(rig);
-    priorTokens(rig, DAILY_TOKEN_LIMIT - FULL - estimate + over);
-
-    const outcome = await rig.go();
-
-    expect(rig.requests).toHaveLength(calls);
-    expect(outcome).toMatchObject(calls === 1 ? { status: 'committed' } : heldBack);
-  });
-
-  it('leaves no trace of a pack that did not start, and sends class 1 in the next run', async () => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    otherCalls(rig, 5);
-    expect(await rig.go()).toMatchObject(heldBack);
-    expectNoTrace(rig);
-    expect(positions(rig, [agentId(1)])).toEqual([[0, 0, 0]]);
-
-    rig.writer.capture(sessionId(2), texts('More', 5));
-
-    expect(await runLater(rig)).toMatchObject({ status: 'committed' });
-    expect(classes(rig)).toEqual([1]);
-    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1), sessionId(2)]));
-  });
-
-  it('gives the whole day to class 2 when no session of class 1 is there', async () => {
-    const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 5));
-    otherCalls(rig, 9);
-
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-
-    expect(classes(rig)).toEqual([2]);
-    expect(countOf(rig, `slots WHERE state = 'used'`)).toBe(10);
-    expect(rig.tap.calls.listRecentSessions).toBe(3);
-  });
-
-  it('holds for a session of class 1 that only waits for delivery, with no list read', async () => {
-    const rig = createRig();
-    await rig.go();
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
-    newerOfClassTwo(rig, 50);
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(rig.tap.calls.listRecentSessions).toBe(1);
-  });
-
-  it('holds for a session of class 1 that only the newest captures show', async () => {
-    const rig = createRig();
-    newerOfClassTwo(rig, 50);
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(positions(rig, [sessionId(1)])).toEqual([[5, 5, 0]]);
-  });
-
-  it('holds for a session of class 1 that only the newest starts show', async () => {
-    const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    rig.writer.bare(many(1, 50, agentId), { notes: 'skip' });
-    otherSession(rig, agentId(60), texts('Other', 5));
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 4);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(rig.requests).toHaveLength(1);
-  });
-
-  it.each([
-    ['holds with 49 newer sessions of class 2', 49, heldBack],
-    ['ends with 50 newer sessions of class 2', 50, { status: 'committed' }],
-  ])('%s', async (_, newer, expected) => {
-    const rig = createRig();
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    await rig.go();
-    newerOfClassTwo(rig, newer);
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 4);
-
-    expect(await rig.go()).toMatchObject(expected);
-  });
-
-  it('ends the run when a list of the reserve can not be read', async () => {
-    const rig = createRig({
-      archive: { listRecentSessions: (p, opts) => (opts.forNotes === true ? archive.listRecentSessions(p, opts) : err('IO_ERROR')) },
-    });
-    otherSession(rig, agentId(1), texts('Other', 5));
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(failureOf(rig)).toMatchObject({ count: 1, key: null });
-  });
-
-  it('does not start when the usage can not be read', async () => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    priorTokens(rig, 0);
-    chmodSync(join(rig.project.curationDir, NAMES.curatorCallLog), 0o644);
-
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
-
-    expect(rig.requests).toHaveLength(0);
-    expectNoTrace(rig);
-  });
-});
 
 describe('a refused answer for a pack of class 2', () => {
   it('parks the range at once with no back-off, and the next run sends class 1', async () => {
@@ -2963,6 +2642,7 @@ describe('a weak session that cannot be read', () => {
     const rig = createRig();
     otherSession(rig, BROKEN, texts('Broken', 5), facts);
     otherSession(rig, GOOD, texts('Good', 5), facts);
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
     rig.writer.rewriteEvents(BROKEN, damage);
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
@@ -2981,6 +2661,8 @@ describe('a weak session that cannot be read', () => {
   it('is passed also when no other session is left for the pack', async () => {
     const rig = createRig({ archive: failing(BROKEN, 'NOT_FOUND') });
     otherSession(rig, BROKEN, texts('Broken', 5));
+    expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
+    rig.advance(12 * HOUR);
 
     expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'no-events' });
 
@@ -2996,6 +2678,7 @@ describe('a weak session that cannot be read', () => {
     otherSession(rig, BROKEN, texts('Broken', 5));
     otherSession(rig, GOOD, texts('Good', 5));
     rig.script(fail('CURATION_SIGNED_OUT'));
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
 
     expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_SIGNED_OUT' });
     rig.advance(2 * HOUR);
@@ -3028,8 +2711,11 @@ describe('a weak session that cannot be read', () => {
           (session === id && read.kinds?.includes('assistant') === true ? err(code) : archive.readEvents(p, session, read)),
       },
     });
-    if (id === BROKEN) otherSession(rig, BROKEN, texts('Broken', 5));
-    else rig.writer.capture(sessionId(1), texts('Mine', 5));
+    if (id === BROKEN) {
+      otherSession(rig, BROKEN, texts('Broken', 5));
+      expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
+      rig.advance(12 * HOUR);
+    } else rig.writer.capture(sessionId(1), texts('Mine', 5));
 
     expect(await rig.go()).toMatchObject({ status: 'failed', reason: code });
 
@@ -3051,39 +2737,23 @@ describe('a review of class 2', () => {
     });
   }
 
-  it('gives way to a class 1 pack, also when it fits, and starts in a later run', async () => {
+  it('reviews first even when a class 1 extract is due', async () => {
     const rig = createRig();
     otherSession(rig, agentId(9), texts('Note', 1));
     rig.writer.capture(sessionId(1), texts('Mine', 5));
     weakNote(rig);
 
-    expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'extract' });
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-    expect(rig.tap.calls.listSessions).toBe(1);
-    expect(await runLater(rig)).toMatchObject({ status: 'committed', mode: 'review' });
-
-    expect(classes(rig)).toEqual([1, 2]);
+    expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'review' });
     expect(rig.snapshot().budgets.reviewDue).toBe(false);
-  });
+    expect(rig.tap.calls.listSessions).toBe(0);
+    expect(await runLater(rig)).toMatchObject({ status: 'committed', mode: 'extract' });
 
-  it('stays due when the day has only the reserve left, with one scan in the run', async () => {
-    const rig = createRig();
-    otherSession(rig, agentId(9), texts('Note', 5));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
-    weakNote(rig);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
-    expect(rig.tap.calls.listSessions).toBe(1);
-    expectNoTrace(rig);
+    expect(classes(rig)).toEqual([2, 1]);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
   it.each([
     ['while the evidence is read', 'resolveCitation', 0],
-    ['during the scan', 'listSessions', 0],
     ['while the model works', 'model', 1],
   ] as const)('ends as stale when the user pins a note %s', async (_, step, calls) => {
     let pin = (): void => undefined;
@@ -3092,10 +2762,6 @@ describe('a review of class 2', () => {
         resolveCitation: (p, citation) => {
           if (step === 'resolveCitation') pin();
           return archive.resolveCitation(p, citation);
-        },
-        listSessions: (p, opts) => {
-          if (step === 'listSessions') pin();
-          return archive.listSessions(p, opts);
         },
       },
     });
@@ -3112,29 +2778,6 @@ describe('a review of class 2', () => {
     expect(rig.requests).toHaveLength(calls);
     expect(rig.snapshot().items).toMatchObject([{ pinned: true }]);
     expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
-  });
-
-  it('stays due when the scan can not read', async () => {
-    const rig = createRig({ archive: { listSessions: () => err('IO_ERROR') } });
-    otherSession(rig, agentId(9), texts('Note', 1));
-    weakNote(rig);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-  });
-
-  it('stays due and makes no call when a list of the reserve can not be read', async () => {
-    const rig = createRig({ archive: { listRecentSessions: () => err('IO_ERROR') } });
-    otherSession(rig, agentId(9), texts('Note', 1));
-    weakNote(rig);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
   });
 
   it('ends the try at once when its answer is refused, with no back-off', async () => {
@@ -3154,7 +2797,7 @@ describe('a review of class 2', () => {
 
   it('keeps a review of class 1 as before, also with nine other calls', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     storeWrites(rig, { items: [put('mine', 'lesson', 'A line.')], budget: { reviewDue: true } });
     otherCalls(rig, 9);
 
@@ -3169,7 +2812,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
    * pack that is late or lost after that shows as a difference too, so the rest of the day adds nothing.
    */
   const RUNS_AFTER = 5;
-  const MIDNIGHT = Math.ceil(T0 / DAY) * DAY;
+  const MIDNIGHT = Date.UTC(2026, 11, 15);
 
   interface Script {
     /** The runs before which a new session of class 1 arrives. */
@@ -3205,13 +2848,11 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     const sent: Array<{ run: number; mode: string; cites: string[] }> = [];
     let run = 0;
     let weakCalls = 0;
-    let mineTokens = 0;
     const model: Behaviour = request => {
       const batch = request.batch as PackedBatch;
       const tokens = estimateCallTokens(batch.stdin.length, 'text');
       priorTokens(rig, tokens, rig.time.now);
       if (batch.class === 1) {
-        mineTokens += tokens;
         sent.push({ run, mode: batch.mode, cites: batch.citations.map(one => `${one.sessionId}#${one.seq}`) });
         return answer(() => [])(request);
       }
@@ -3237,7 +2878,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
       await rig.go();
       rig.advance(STAMP_WINDOW);
     }
-    return { sent, mineTokens, weakCalls, parked: countOf(rig, 'parked_batches') };
+    return { sent, weakCalls, parked: countOf(rig, 'parked_batches') };
   }
 
   it.each<[string, Script]>([
@@ -3250,16 +2891,13 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     const without = await day(script, false);
     const with_ = await day(script, true);
 
-    // The script stays inside the reserve: five calls and the tokens of one full pack.
-    expect(without.sent.length).toBeLessThanOrEqual(5);
-    expect(without.mineTokens).toBeLessThanOrEqual(FULL);
     expect(without.sent.length).toBeGreaterThanOrEqual(script.mine.length);
     expect(with_.weakCalls).toBeGreaterThanOrEqual(3);
     expect(with_.parked).toBeGreaterThan(0);
     expect(with_.sent).toEqual(without.sent);
   }, 120_000);
 
-  it('a note of class 2 that is due for review', async () => {
+  it('a due review of class 2 runs first', async () => {
     const rig = createRig();
     otherSession(rig, agentId(1), texts('Other', 3));
     otherSession(rig, agentId(2), texts('Second', 2));
@@ -3271,12 +2909,12 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
 
     await rig.go();
 
-    expect(rig.requests.map(request => [request.batch.mode, (request.batch as PackedBatch).class]).at(-1)).toEqual(['extract', 1]);
+    expect(rig.requests.map(request => [request.batch.mode, (request.batch as PackedBatch).class]).at(-1)).toEqual(['review', 2]);
   });
 });
 
 describe('a project with only Claude Code', () => {
-  it('makes the same calls of the archive port in each run as before the reserve, and reads the runner records', async () => {
+  it('uses bounded archive reads and checks the runner records', async () => {
     const rig = createRig();
     rig.seed(2, 3);
     const calls = (): Record<string, number> => Object.fromEntries(Object.entries(rig.tap.calls).filter(([, n]) => n > 0));
@@ -3294,13 +2932,13 @@ describe('a project with only Claude Code', () => {
     await oneRun();
 
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract', 'review']);
-    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, sessionOrigins: 1 };
+    const every = { checkActiveProject: 1, checkClaudeDir: 1, currentCursor: 1, listDeletions: 1, sessionOrigins: 1 };
     expect(runs).toEqual([
       // A run reads the two records before the model step, and a run with a call reads them again for it.
-      { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
+      { ...every, guardPath: 12, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
       { ...every, guardPath: 9, listRecentSessions: 0, listSessions: 1, readEvents: 0, readAnchorSibling: 2 },
       {
-        ...every, guardPath: 15, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
+        ...every, guardPath: 13, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
         scanSecrets: 2, readAnchorSibling: 4,
       },
     ]);
@@ -3373,8 +3011,8 @@ describe('what can support or change a note', () => {
   ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, state) => {
     const rig = createRig();
     await rig.go();
-    if (source === agentId(1)) otherSession(rig, source, texts('Old', 1));
-    else rig.writer.capture(source, ['An old rule.']);
+    rig.writer.capture(source, recentPrompts(rig, ['A recent rule.']));
+    if (source === agentId(1)) rig.writer.side(source, { prompts: onePiece([1]) });
     await runLater(rig);
     storeWrites(rig, { items: [noteOf('kept', 'candidate', [source])] });
     rig.writer.capture(sessionId(2), texts('New', 5));
@@ -3383,6 +3021,7 @@ describe('what can support or change a note', () => {
       return [reinforceOf('kept', sessionId(2))];
     }));
 
+    rig.advance(12 * HOUR);
     await runLater(rig);
 
     expect(classes(rig)).toEqual([1]);
@@ -3476,7 +3115,7 @@ describe('what can support or change a note', () => {
 
   it('changes a note that is in the review pack, and not one with a live source outside it', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Other', 1));
     storeWrites(rig, {
       items: [noteOf('seen', 'active', [sessionId(1)]), noteOf('unseen', 'active', [agentId(1)])], budget: { reviewDue: true },
@@ -3523,7 +3162,7 @@ describe('what can support or change a note', () => {
     async function retireRun(door: Door, code: ErrorCode) {
       const { rig, fault } = rigThatFails(door, code);
       storeWrites(rig, { items: [noteOf('kept', 'candidate', [sessionId(1)])] });
-      rig.writer.capture(sessionId(1), texts('Old', 1));
+      rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
       otherSession(rig, agentId(1), texts('Other', 5));
       const reply = () => [retireOf('kept', agentId(1))];
       rig.script(answer(() => {
@@ -3596,7 +3235,7 @@ describe('what can support or change a note', () => {
       signals: [agentId(2), agentId(3)].map(id =>
         ({ itemId: itemId('twice'), sessionId: id, kind: 'contradicted', citation: `${id}#1`, note: '' })),
     });
-    rig.writer.capture(sessionId(1), texts('Old', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
     otherSession(rig, agentId(1), texts('Other', 5));
     otherSession(rig, agentId(2), texts('Second', 1));
     otherSession(rig, agentId(3), texts('Third', 1));

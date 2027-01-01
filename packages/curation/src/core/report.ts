@@ -6,7 +6,9 @@ import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
 import type { ItemState, RuleItem } from './rules.js';
 import { ITEM_LABELS, ITEM_TYPES, itemCountsByType } from './schema.js';
+import { EXTRACT_AGE_MS } from './schedule.js';
 import type { ItemType } from './schema.js';
+import type { PendingText } from './session-entries.js';
 
 /** A bounded list: the newest entries and the size of the whole set. */
 export interface Listing<T> {
@@ -101,6 +103,7 @@ export interface InstalledStatus {
   readonly installed: true;
   readonly curator?: CuratorStatus;
   readonly dailyUsage?: DailyUsage | null;
+  readonly waitingText?: PendingText;
   /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
   readonly dailyUsageFault?: string;
   readonly enabled: boolean;
@@ -293,9 +296,11 @@ export function formatStatus(report: StatusReport): string {
   if (report.curator !== undefined) lines.push(...curatorLines(report.curator));
   const daily = report.dailyUsage;
   if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
-  if (daily !== undefined && daily !== null) {
-    lines.push(`UTC today: ${daily.calls}/${daily.callLimit} calls, ${daily.tokens}/${daily.tokenLimit} tokens`);
-    if (daily.notice !== null) lines.push(daily.notice);
+  if (daily !== undefined && daily !== null) lines.push(`UTC today: ${daily.calls} calls, ${daily.tokens} tokens`);
+  if (report.waitingText !== undefined) {
+    const { chars, oldestMs } = report.waitingText;
+    lines.push(`Next extract: ${chars} waiting characters.`);
+    if (oldestMs !== null) lines.push(`The oldest waiting message reaches 12 hours at ${isoOrNever(oldestMs + EXTRACT_AGE_MS, 'never')}.`);
   }
   lines.push(`items: ${report.items.total}`);
   for (const state of ITEM_STATES) {

@@ -26,7 +26,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 ## How a correction becomes a lesson
 
 1. A hook of Claude Code starts the worker at the start or end of a session, after a compact, or during a session after five captures. In another agent, our MCP server starts it when the server starts and when it ends.
-2. The worker calls the model when it has at least five of your messages of one [class](#sessions-of-other-agents) that the curator did not read. It makes at most one call in 30 minutes and ten calls in 24 hours for each project.
+2. An extract is due at 24,000 waiting characters or when the oldest waiting message from you is 12 hours old. The worker checks each [class](#sessions-of-other-agents) on its own. Each project can make one call in 30 minutes.
 3. The model proposes at most three changes. The curator checks each one alone.
 4. A note becomes active in one of the [two ways](#sessions-of-other-agents) below. Until then, it waits as a candidate.
 5. A later session gets the active notes. See [what an agent gets](recall.md#what-an-agent-gets-at-a-session-start).
@@ -111,21 +111,20 @@ The call log holds the time, the token counts, a result code and the names of th
 ## What the calls cost
 
 The calls use your Claude Code account. `archive doctor` shows the calls and the tokens of each UTC day.
-`archive curation status` and `archive doctor` show the current UTC day and say when the curator must wait.
+`archive curation status` and `archive doctor` show the calls and tokens for the current UTC day.
 
 | Limit or measurement | Value |
 |---|---|
-| Calls | One in 30 minutes, ten in 24 hours for each project |
-| Daily allowance | 150,000 input and output tokens per project per UTC day |
+| Calls | One in 30 minutes for each project |
 | Input from your sessions and notes | 40,000 characters for each call |
 | Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
 | Measured input for one call with a corrected form | 34,413 tokens |
 
-Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. The one exception is a call that ends because the model command is signed out: if it reports no token count, or a count of zero for the input and for the output, it uses no call and no tokens of the day. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
+If usage is unknown or a used slot has no log entry, the report counts the estimate for a full pack. A sign-out with no token count or zero tokens uses no call and no tokens of the day.
 
-A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read or is not trusted, the worker makes no call, and `status` and `doctor` name the file.
+A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read, `status` and `doctor` name the file.
 
-A call that fails to start after the worker marks its slot still counts as a full pack, because this is the careful side. `status` and `doctor` also say when only the limit of ten calls in 24 hours blocks.
+A call that fails to start after the worker marks its slot still counts as a full pack, because this is the careful side.
 
 The estimate counts one token per two characters of input, the system prompt and the reply schema, when applicable. It adds 6,000 output tokens per request. It counts two requests for a fixed JSON form and one for text. This is an estimate, not a cap on the model's actual output or turns.
 

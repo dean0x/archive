@@ -5,7 +5,7 @@ import type { CurationResult } from './errors.js';
 import { isEligibleUser } from './rules.js';
 import type { ItemCounts } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
-import type { TrustClass } from './session-entries.js';
+import type { PendingText, TrustClass } from './session-entries.js';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -14,13 +14,10 @@ const DAY_MS = 86_400_000;
 export const SPAWN_WINDOW_MS = 1_800_000;
 export const SLOT_DAY_MS = DAY_MS;
 export const MAX_SLOTS_PER_WINDOW = 1;
-export const MAX_SLOTS_PER_DAY = 10;
-/** The slots of the 24 hours that a pack of class 2 or 3 leaves free while a session of class 1 is there. */
-export const RESERVED_SLOTS_PER_DAY = 5;
 /** A Stop hook starts work when the published cursor moved by at least this many captures. */
 export const TRIGGER_GAP = 5;
-/** The curator makes no model call before this many eligible user events are counted. */
-export const MIN_USER_EVENTS = 5;
+export const EXTRACT_CHARS = 24_000;
+export const EXTRACT_AGE_MS = 12 * HOUR_MS;
 /** The back-off after the first, second and third failure in a row. */
 export const BACKOFF_MS: readonly [number, number, number] = Object.freeze([HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS] as const);
 const MAX_BACKOFF_MS = 24 * HOUR_MS;
@@ -108,39 +105,34 @@ export interface SlotUse {
 }
 
 /**
- * The limit of the claim transaction, on rows that the caller read: one model run per 30 minutes and ten per
- * day. A freed slot counts for nothing. The claim transaction stays the authority.
+ * One model run per 30 minutes. A freed slot counts for nothing. The claim transaction stays the authority.
  */
 export function slotCheck(slots: readonly SlotUse[], nowMs: number): CurationResult<void> {
   if (slots.length > MAX_SLOT_ROWS) return curationErr('CURATION_LIMIT');
   if (!count(nowMs) || !slots.every(slot => count(slot.reservedMs))) return curationErr('CURATION_SCHEMA');
-  const live = slots.filter(slot => slot.state !== 'freed');
-  const recent = live.filter(slot => within(nowMs, slot.reservedMs, SPAWN_WINDOW_MS)).length;
-  const day = live.filter(slot => within(nowMs, slot.reservedMs, SLOT_DAY_MS)).length;
-  return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
+  const recent = slots.some(slot => slot.state !== 'freed' && within(nowMs, slot.reservedMs, SPAWN_WINDOW_MS));
+  return recent ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
 
-export type GateDecision = 'run' | 'drain-only' | 'backoff' | 'slot-limit' | 'few-events';
+export type GateDecision = 'run' | 'drain-only' | 'backoff' | 'slot-limit';
 
 export interface GateInput {
   readonly nowMs: number;
   readonly pendingPurge: boolean;
   readonly backoffUntilMs: number;
-  /** The eligible user events that the scans counted and no pack delivered. A pack need not hold that many. */
-  readonly eligibleUserEvents: number;
   readonly slots: readonly SlotUse[];
 }
 
 /** The first reason that stops a model call. A pending purge comes first: deletions drain before every budget check. */
 export function modelGate(input: GateInput): CurationResult<GateDecision> {
-  const { nowMs, backoffUntilMs, eligibleUserEvents } = input;
-  if (!count(nowMs, backoffUntilMs, eligibleUserEvents)) return curationErr('CURATION_SCHEMA');
+  const { nowMs, backoffUntilMs } = input;
+  if (!count(nowMs, backoffUntilMs)) return curationErr('CURATION_SCHEMA');
   if (input.pendingPurge) return ok('drain-only');
   // A back-off longer than the longest step shows a clock that moved back, so it ends.
   if (backoffUntilMs > nowMs && backoffUntilMs - nowMs <= MAX_BACKOFF_MS) return ok('backoff');
   const slots = slotCheck(input.slots, nowMs);
   if (!slots.ok) return slots.error.code === 'CURATION_SLOT_LIMIT' ? ok('slot-limit') : slots;
-  return ok(eligibleUserEvents < MIN_USER_EVENTS ? 'few-events' : 'run');
+  return ok('run');
 }
 
 // ---- failures and back-off (AC-8) ----
@@ -367,18 +359,24 @@ export function passedSessions(waiting: readonly WaitingSession[], olderHalfEnd:
   return passed;
 }
 
-/**
- * The trust class of a run: the strongest one with enough counted messages of its own, with that count. `null`: no
- * class has enough. One sum over all classes would start a model call for each single message of a strong class.
- */
+/** Pick the strongest class with enough text or an old enough user event. */
 export function classOfRun(
-  sessions: readonly { readonly trust: TrustClass; readonly count: number }[],
-): CurationResult<{ readonly trust: TrustClass; readonly count: number } | null> {
+  sessions: readonly (PendingText & { readonly trust: TrustClass })[], nowMs: number,
+): CurationResult<TrustClass | null> {
+  if (sessions.length > MAX_HEADERS) return curationErr('CURATION_LIMIT');
+  if (!count(nowMs) || sessions.some(({ chars, oldestMs }) => !count(chars) || (oldestMs !== null && !count(oldestMs)))) {
+    return curationErr('CURATION_SCHEMA');
+  }
   for (const trust of TRUST_CLASSES) {
-    const counted = countEligible(sessions.filter(session => session.trust === trust)
-      .map(session => ({ userEvents: session.count })));
-    if (!counted.ok) return counted;
-    if (counted.value >= MIN_USER_EVENTS) return ok({ trust, count: counted.value });
+    let chars = 0;
+    let oldestMs: number | null = null;
+    for (const session of sessions) {
+      if (session.trust !== trust) continue;
+      chars += session.chars;
+      if (session.oldestMs === null) continue;
+      oldestMs = oldestMs === null ? session.oldestMs : Math.min(oldestMs, session.oldestMs);
+    }
+    if (oldestMs !== null && (chars >= EXTRACT_CHARS || !within(nowMs, oldestMs, EXTRACT_AGE_MS))) return ok(trust);
   }
   return ok(null);
 }

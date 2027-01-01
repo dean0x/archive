@@ -9,7 +9,7 @@ export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING', 'CURATION_STALE', 'CURATION_CURSOR',
   'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'CURATION_PURGE_INCOMPLETE',
   'CURATION_SIGNED_OUT', 'CURATION_USAGE_LIMIT', 'CURATION_REFUSED', 'CURATION_MAX_TURNS',
-  'CURATION_TIMEOUT', 'CURATION_VERSION', 'CURATION_DAILY_LIMIT', 'CURATION_DAILY_UNAVAILABLE',
+  'CURATION_TIMEOUT', 'CURATION_VERSION',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -38,8 +38,6 @@ const MESSAGES = {
   CURATION_MAX_TURNS: 'The model did not answer within its turn limit.',
   CURATION_TIMEOUT: 'The model run took too long.',
   CURATION_VERSION: 'The model command or its version is not supported.',
-  CURATION_DAILY_LIMIT: 'The curator daily limit is reached.',
-  CURATION_DAILY_UNAVAILABLE: 'The curator cannot read today’s usage.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {
@@ -96,8 +94,6 @@ const CONTRACT_CODES = {
   CURATION_MAX_TURNS: 'IO_ERROR',
   CURATION_TIMEOUT: 'IO_ERROR',
   CURATION_VERSION: 'BAD_INPUT',
-  CURATION_DAILY_LIMIT: 'LIMIT_TOO_LARGE',
-  CURATION_DAILY_UNAVAILABLE: 'IO_ERROR',
 } as const satisfies Record<CurationErrorCode, ErrorCode>;
 
 function isCurationCode(code: ErrorCode | CurationErrorCode): code is CurationErrorCode {

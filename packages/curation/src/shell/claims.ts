@@ -2,8 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MAX_SLOTS_PER_DAY, MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
-import { readDailyUsage, setDailyWait } from './daily-budget.js';
+import { MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
 import { withTx } from './db.js';
 import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
@@ -110,15 +109,14 @@ function reservationOf(tx: ReadTx, token: string): ShellResult<number | null> {
 
 function checkSlotWindows(tx: WriteTx, nowMs: number, ownReservation: number | null): ShellResult<void> {
   const recent = countSlots(tx, nowMs, SPAWN_WINDOW_MS, ownReservation);
-  const day = countSlots(tx, nowMs, SLOT_DAY_MS, ownReservation);
-  if (recent === undefined || day === undefined) return damaged();
-  return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
+  if (recent === undefined) return damaged();
+  return recent >= MAX_SLOTS_PER_WINDOW ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
 
 // Keep recent dispatches even if the clock jumps ahead. A used slot can be the only record of a call.
 const RETAIN_USED_SLOTS = 100;
 
-/** Recheck both limits against the rows that this transaction holds, then reserve. */
+/** Recheck the pace against the rows that this transaction holds, then reserve. */
 function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResult<number> {
   tx.run(`DELETE FROM slots WHERE ? - reserved_ms >= ? AND (state != 'used' OR id < (
     SELECT id FROM slots WHERE state = 'used' ORDER BY id DESC LIMIT 1 OFFSET ?
@@ -133,7 +131,7 @@ function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResul
 /**
  * Claim the store for one worker. In one writer transaction it checks the project, the enabled state and
  * the generation, refuses a live claim of another owner, takes over a claim whose heartbeat is 900 seconds
- * old, and reserves a model slot after it rechecks the limits (one run per 30 minutes, ten per day).
+ * old, and reserves a model slot after it rechecks the pace of one run per 30 minutes.
  * A claim never raises the store revision. A slot reservation needs no pending purge.
  */
 export function claimStore(store: Store, request: ClaimRequest, deadline: StoreDeadline): ShellResult<ClaimGrant> {
@@ -201,16 +199,15 @@ export function freeSlot(
 
 export interface DispatchBudget {
   readonly nowMs: number;
-  readonly estimate: number;
   readonly storeRevision?: number;
   readonly consentId?: string;
 }
 
 /** Check the allowance and charge the slot in one writer transaction. */
 export function markSlotUsed(
-  store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, estimate, storeRevision, consentId }: DispatchBudget,
-): ShellResult<{ readonly used: boolean; readonly waiting?: true }> {
-  if (!Number.isSafeInteger(estimate) || estimate <= 0) return err('BAD_INPUT');
+  store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, storeRevision, consentId }: DispatchBudget,
+): ShellResult<{ readonly used: boolean }> {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
   const guard: WriteGuard = {
     ...workerGuard(handle), claimToken: handle.token, noPendingPurge: true,
     ...(storeRevision === undefined ? {} : { storeRevision }),
@@ -222,34 +219,9 @@ export function markSlotUsed(
     if (id.value === null) return ok({ used: false });
     const windows = checkSlotWindows(tx, nowMs, id.value);
     if (!windows.ok) return windows;
-    const usage = readDailyUsage(store, tx, nowMs);
-    if (!usage.ok) return curationErr('CURATION_DAILY_UNAVAILABLE');
-    const { calls, callLimit, tokens, tokenLimit } = usage.value;
-    if (calls >= callLimit || tokens + estimate > tokenLimit) {
-      setDailyWait(tx, nowMs, true);
-      return ok({ used: false, waiting: true as const });
-    }
     const used = tx.run(`UPDATE slots SET state = 'used', reserved_ms = ? WHERE token = ? AND state = 'reserved'`,
       nowMs, handle.token).changes === 1;
-    if (used) setDailyWait(tx, nowMs, false);
     return ok({ used });
-  });
-}
-
-/**
- * What the day holds beside the slot of this claim: the other slots of the last 24 hours and the tokens of today.
- * The claim keeps other runs out, so no other slot comes before the dispatch of this one.
- */
-export function readDayUse(
-  store: Store, handle: ClaimHandle, nowMs: number, deadline: StoreDeadline,
-): ShellResult<{ readonly otherSlots: number; readonly tokens: number }> {
-  return withTx(store, { mode: 'read', deadline }, tx => {
-    const id = reservationOf(tx, handle.token);
-    if (!id.ok) return id;
-    const otherSlots = countSlots(tx, nowMs, SLOT_DAY_MS, id.value);
-    if (otherSlots === undefined) return damaged();
-    const usage = readDailyUsage(store, tx, nowMs);
-    return usage.ok ? ok({ otherSlots, tokens: usage.value.tokens }) : curationErr('CURATION_DAILY_UNAVAILABLE');
   });
 }
 

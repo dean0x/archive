@@ -13,6 +13,7 @@ import {
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
+import type { PendingText } from '../core/session-entries.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
 import { damaged, flag, int, optionalInt, optionalText, text } from './rows.js';
@@ -1288,6 +1289,16 @@ export function readNotices(tx: ReadTx): ShellResult<Listing<string>> {
     paths.push(path);
   }
   return ok(Object.freeze({ total: total.value, shown: Object.freeze(paths) }));
+}
+
+/** Totals of the text that has not reached a pack. */
+export function readWaitingText(tx: ReadTx, version: Store['version']): ShellResult<PendingText> {
+  if (version === 1) return ok({ chars: 0, oldestMs: null });
+  const row = tx.get('SELECT coalesce(sum(chars), 0) AS chars, min(oldest_ms) AS oldest_ms FROM session_scan');
+  if (row === undefined) return damaged();
+  const chars = int(row, 'chars');
+  const oldestMs = optionalInt(row, 'oldest_ms');
+  return chars === undefined || oldestMs === undefined ? damaged() : ok({ chars, oldestMs });
 }
 
 /** The parked batches, newest first. */
