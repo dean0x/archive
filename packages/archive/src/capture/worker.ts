@@ -51,7 +51,7 @@ import type { Consent } from './consent.js';
 import { CWD_WAIT_MAX_MS, findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
-import { parseStartReason, spawnWorker, startRights } from './spawn.js';
+import { EXTRA_WAKE_USED_ENV, parseStartReason, spawnWorker, startRights } from './spawn.js';
 import type { SpawnFunction, StartReason } from './spawn.js';
 import { hookFileSync } from './sync-hook.js';
 import type { HookPathSync } from './sync-hook.js';
@@ -722,7 +722,7 @@ function agentHost(context: Context): AgentHost {
   const { p, options, env } = context;
   const { now, pid, table, readers, scanLimits, waitMs, clock, indexer, onStep, pause } = options;
   return {
-    p, managed: context.consent !== undefined, sleep: options.sleep ?? sleepFor,
+    p, managed: context.consent !== undefined, watch: context.reason === 'watch', sleep: options.sleep ?? sleepFor,
     ...(pid === undefined ? {} : { pid }),
     claudeWork: () => {
       const work = claudeWork(context);
@@ -831,12 +831,13 @@ function machineWork(context: Context): void {
   }
 }
 
-/** A successor can finish a wake from `watch`, but it does not raise one of its own. */
+/** A successor can finish the extra wake, but it shares the same limit of one. */
 function startNext(context: Context, host: AgentHost): void {
   const { p, options, reason } = context;
   if (options.entry === undefined || !needsNextWorker(host, context.agents)) return;
   const started = spawnWorker(p, {
     entry: options.entry, env: context.input, reason: reason === 'watch' ? 'server' : reason,
+    extraWakeUsed: context.agents.extraWakeUsed,
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.table === undefined ? {} : { table: options.table }),
   });
@@ -932,7 +933,7 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
 const ENV_KEYS = [
   // PATH, TMPDIR and LANG are for the programs of other agents.
   'HOME', 'PATH', 'TMPDIR', 'LANG', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv,
-  NAMES.consentFileEnv, NAMES.startReasonEnv,
+  NAMES.consentFileEnv, NAMES.startReasonEnv, EXTRA_WAKE_USED_ENV,
 ] as const;
 
 /**
@@ -991,7 +992,7 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
-    env, input, reason, agents: newAgentRounds(reason === 'watch'),
+    env, input, reason, agents: newAgentRounds(env[EXTRA_WAKE_USED_ENV] === '1'),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),

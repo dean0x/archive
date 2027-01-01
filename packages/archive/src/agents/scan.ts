@@ -107,6 +107,8 @@ export interface ScanReport {
   readonly added: number;
   /** True if the next round has more to do. */
   readonly more: boolean;
+  /** A full scan left a session of this project in `next-wake`. */
+  readonly nextWake: boolean;
   /** The end of the last full pass. */
   readonly stamp: string | null;
   /** True if this round kept a new fact about a session. With none, a next round would do the same. */
@@ -172,7 +174,7 @@ interface Retry {
 type Origin = 'stored' | 'unknown' | Retry | SessionHead;
 
 const nothing = (outcome: ScanReport['outcome']): Result<ScanReport> =>
-  ok({ outcome, agents: {}, added: 0, more: false, stamp: null, progress: false, limits: [] });
+  ok({ outcome, agents: {}, added: 0, more: false, nextWake: false, stamp: null, progress: false, limits: [] });
 
 function set(round: Round, key: string, entry: CacheEntry): void {
   round.entries.set(key, entry);
@@ -1229,6 +1231,10 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   return ok({
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
     added, more, stamp: stamp ?? cache.value.stamp, limits: [...reached],
+    nextWake: !knownOnly && open.some(({ found }) => {
+      const entry = round.entries.get(found.key);
+      return !settled.has(found.key) && entry?.kind === 'ours' && entry.state === 'next-wake';
+    }),
     progress: round.changed.size > 0 && !reached.has('cache'),
     ...(Object.keys(lists.refused).length === 0 ? {} : { refused: lists.refused }),
   });

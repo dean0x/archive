@@ -1270,14 +1270,26 @@ describe('the scan', () => {
       mine(4, { at: BEFORE });
       const changed = mine(5);
       firstWorker();
-      await run();
+      const first = await run();
       unwrap(forgetSessions(p, [idOf(thread(5))]));
       say(changed, 'Invented next request.');
       const seen: number[] = [];
 
       await run({ readers: hooked(() => seen.push(unread())) });
 
-      expect([unread(), seen, stored(1, 2, 3, 4, 5)]).toEqual([0, [], [false, false, false, false, false]]);
+      expect([unread(), seen, stored(1, 2, 3, 4, 5), first.nextWake]).toEqual([0, [], [false, false, false, false, false], false]);
+    });
+
+    it('reports a session that waits for the next wake only in a full scan', async () => {
+      mine(1);
+      init();
+      const readers: readonly AgentReader[] = [{ ...codex, source: () => err('LOCK_BUSY') }];
+
+      const busy = await run({ readers });
+      const known = await run({ knownOnly: true });
+      const storedNow = await run();
+
+      expect([busy.nextWake, known.nextWake, storedNow.nextWake, stored(1)]).toEqual([true, false, false, [true]]);
     });
 
     it('counts a session whose read has to be tried again', async () => {

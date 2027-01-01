@@ -23,18 +23,20 @@ export interface AgentRounds {
   more: boolean;
   /** A scan or the flag failed. This worker tries no other one. */
   failed: boolean;
-  /** The worker must raise one wake after its first complete full scan. */
-  watch: boolean;
+  /** This worker or its predecessor used the one extra wake. */
+  extraWakeUsed: boolean;
   /** The new events of the scans. */
   added: number;
 }
 
-export const newAgentRounds = (watch: boolean): AgentRounds => ({ more: false, failed: false, watch, added: 0 });
+export const newAgentRounds = (extraWakeUsed: boolean): AgentRounds => ({ more: false, failed: false, extraWakeUsed, added: 0 });
 
 export interface AgentHost {
   readonly p: ProjectRef;
   /** A managed project is never scanned. */
   readonly managed: boolean;
+  /** A `watch` start asks for an extra scan even if no session waits. */
+  readonly watch: boolean;
   readonly scan: ScanOptions;
   readonly sleep: (ms: number) => Promise<void>;
   readonly pid?: PidOptions;
@@ -151,8 +153,8 @@ export async function runAgentRound(host: AgentHost, state: AgentRounds): Promis
   if (!scanned.ok) return scanned;
   // With no progress, a next round would do the same.
   state.more = scanned.value !== undefined && scanned.value.more && scanned.value.progress;
-  if (state.watch && scanned.value?.outcome === 'ran' && !scanned.value.more) {
-    state.watch = false;
+  if (!state.extraWakeUsed && scanned.value?.outcome === 'ran' && !scanned.value.more && (host.watch || scanned.value.nextWake)) {
+    state.extraWakeUsed = true;
     const raisedAgain = raiseWake(host.p);
     if (!raisedAgain.ok) fail(host, state, raisedAgain.error.code);
   }

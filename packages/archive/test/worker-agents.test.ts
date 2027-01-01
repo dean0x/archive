@@ -325,6 +325,53 @@ describe('a watch start', () => {
   });
 });
 
+describe('a busy session', () => {
+  const busyReader = (busy: () => boolean): AgentReader => ({
+    ...codex,
+    source: (session, key) => busy() ? err('LOCK_BUSY') : codex.source(session, key),
+  });
+
+  it.each(['server', 'watch'])('stores the session after one extra scan with reason %s', async reason => {
+    init();
+    mine(1);
+    let busy = true;
+    during = () => { busy = false; };
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers: [busyReader(() => busy)], entry: ENTRY, spawn }, env(reason));
+
+    expect([report.rounds, count.full(), stored(1), clock - NOW, flagged(), calls.length])
+      .toEqual([2, 2, [true], 60_000, false, 0]);
+  });
+
+  it.each(['server', 'watch'])('ends after one extra scan if the session stays busy with reason %s', async reason => {
+    init();
+    mine(1);
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers: [busyReader(() => true)], entry: ENTRY, spawn }, env(reason));
+
+    expect([report.rounds, count.full(), stored(1), clock - NOW, flagged(), calls.length])
+      .toEqual([2, 2, [false], 60_000, false, 0]);
+  });
+
+  it('does not start another successor for the same busy session', async () => {
+    init();
+    mine(1);
+    const count = scans();
+    const { calls, spawn } = spawned();
+    const over = { readers: [busyReader(() => true)], entry: ENTRY, spawn, maxRounds: 1 };
+
+    await run(over, env('server'));
+    expect(calls.map(call => call.env[NAMES.startReasonEnv])).toEqual(['server']);
+    await run(over, calls[0]?.env);
+
+    expect([calls.length, count.full(), clock - NOW, flagged()]).toEqual([1, 2, 60_000, false]);
+  });
+});
+
 describe('the wake flag', () => {
   it('gives the known sessions that changed at once, then one full scan after the wait', async () => {
     init();
@@ -634,7 +681,7 @@ describe('the next worker', () => {
   it('is not started with no progress and no flag', async () => {
     init();
     vi.spyOn(scanModule, 'scanAgents').mockResolvedValue(ok({
-      outcome: 'ran', agents: {}, added: 0, more: true, progress: false, stamp: null, limits: ['checks'],
+      outcome: 'ran', agents: {}, added: 0, more: true, nextWake: false, progress: false, stamp: null, limits: ['checks'],
     }));
 
     const { calls, report } = await next({ maxRounds: 3 });

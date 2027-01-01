@@ -13,6 +13,9 @@ import { workerPidState } from './pid.js';
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const COPIED = ['PATH', 'HOME', 'TMPDIR', 'LANG', NAMES.claudeProjectDirEnv, NAMES.claudeConfigDirEnv] as const;
 
+/** Only a worker that starts a successor can pass this flag. */
+export const EXTRA_WAKE_USED_ENV = 'ARCHIVE_EXTRA_WAKE_USED';
+
 export type SpawnFunction = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
 
 /** What a worker may do for the reason of its start. Only an active agent is read or changed. */
@@ -50,6 +53,7 @@ export interface SpawnWorkerOptions {
   /** The environment of the hook parent. Only the allow list is copied. */
   readonly env: NodeJS.ProcessEnv;
   readonly reason: StartReason;
+  readonly extraWakeUsed?: boolean;
   readonly execPath?: string;
   readonly spawn?: SpawnFunction;
   readonly table?: AgentTable;
@@ -108,10 +112,12 @@ export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<
   if (cwd === undefined) return err('IO_ERROR');
   try {
     const run: SpawnFunction = options.spawn ?? ((command, args, spawnOptions) => nodeSpawn(command, [...args], spawnOptions));
+    const env = workerEnv(options.env, p.root, options.reason, options.table);
+    if (options.extraWakeUsed === true) env[EXTRA_WAKE_USED_ENV] = '1';
     const child = run(
       options.execPath ?? process.execPath,
       ['--disable-warning=ExperimentalWarning', entry, NAMES.captureWorkerCommand],
-      { shell: false, detached: true, stdio: 'ignore', cwd, env: workerEnv(options.env, p.root, options.reason, options.table) },
+      { shell: false, detached: true, stdio: 'ignore', cwd, env },
     );
     // A start that fails later must not raise an unhandled error in the hook parent.
     child.on('error', () => undefined);
