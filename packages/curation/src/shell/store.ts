@@ -7,10 +7,10 @@ import { CURATION_ERROR_CODES, curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
-  ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OPS_ROWS, MAX_OUTBOX_ROWS, MAX_SIGNAL_KEYS,
-  MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyUserAction, checkTransition, withinCaps,
+  ITEM_LOOKS, ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OPS_ROWS, MAX_OUTBOX_ROWS, MAX_SIGNAL_KEYS,
+  MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, withinCaps,
 } from '../core/rules.js';
-import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
+import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
@@ -29,9 +29,6 @@ export interface StoreIdentity {
 }
 
 /** A stored item: the core rule item plus the stored values that the rules and the commands also read. */
-const LOOKS = ['none', 'ready', 'wait', 'kept'] as const;
-export type ItemLook = typeof LOOKS[number];
-
 export interface StoredItem extends RuleItem {
   readonly look: ItemLook;
   readonly replaces: ItemId | null;
@@ -178,7 +175,7 @@ function parseItem(row: Row, sources: readonly ItemSource[], contradictions: rea
   const activeSinceMs = optionalInt(row, 'active_since_ms');
   const lastUsedAtMs = optionalInt(row, 'last_used_ms');
   const updatedAtMs = int(row, 'updated_ms');
-  const look = LOOKS.find(value => value === ('look' in row ? row.look : 'none'));
+  const look = ITEM_LOOKS.find(value => value === ('look' in row ? row.look : 'none'));
   const replaces = replacementOf(row);
   if (look === undefined || replaces === undefined || !id.ok || type === undefined || state === undefined || title === undefined || line === undefined ||
     body === undefined || why === undefined || pinned === undefined || revision === undefined ||
@@ -469,6 +466,8 @@ export type ItemPut = {
   readonly item: RuleItem;
   readonly look?: ItemLook;
   readonly replaces?: ItemId | null;
+  /** The live source links that a patch carries into a new note. */
+  readonly copySourcesFrom?: ItemId;
   /** The citations that link this item to its source sessions. Each one must name a session of the item. */
   readonly evidence?: readonly Citation[];
 };
@@ -561,9 +560,16 @@ export interface UserMutationRequest {
   readonly generation: number;
   /** When set, an item at any other revision is stale. A promotion sets it to the revision that it published. */
   readonly expectedRevision?: number;
+  readonly replacementAge?: ReplacementAge;
+}
+
+export interface ReplacementAge {
+  readonly revision: number;
+  readonly older: boolean;
 }
 
 export interface MutationOutcome {
+
   readonly item: RuleItem;
   readonly changed: boolean;
   readonly revision: number;
@@ -776,7 +782,7 @@ function linkSources(tx: WriteTx, item: RuleItem, evidence: readonly Citation[])
   return total > MAX_SOURCE_SESSIONS ? curationErr('CURATION_LIMIT') : ok(changed);
 }
 
-function insertItem(tx: WriteTx, { item, look = 'none', replaces = null }: ItemPut, nowMs: number): void {
+function insertItem(tx: WriteTx, item: RuleItem, look: ItemLook, replaces: ItemId | null, nowMs: number): void {
   const { type, title, line, body, why } = item.fields;
   tx.run(`INSERT INTO items (id, type, state, title, line, body, why, pinned, revision, created_ms, active_since_ms,
     updated_ms, look, replaces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
@@ -784,7 +790,9 @@ function insertItem(tx: WriteTx, { item, look = 'none', replaces = null }: ItemP
 }
 
 function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> {
-  const { item, look, replaces } = write;
+  const { item, copySourcesFrom } = write;
+  const look = write.look ?? item.look;
+  const replaces = write.replaces === undefined ? item.replaces : write.replaces;
   const evidence = write.evidence ?? [];
   if (item.sources.length > MAX_SOURCE_SESSIONS || evidence.length > MAX_DELTA_CITATIONS) {
     return curationErr('CURATION_LIMIT');
@@ -793,10 +801,17 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> 
   if (evidence.some(({ sessionId }) => !sessions.has(sessionId))) return schema();
   const stored = tx.get('SELECT type, state, title, line, body, why, pinned, active_since_ms, look, replaces FROM items WHERE id = ?', item.id);
   if (stored === undefined) {
-    insertItem(tx, write, nowMs);
+    if (copySourcesFrom !== undefined && (item.state !== 'candidate' || copySourcesFrom !== replaces ||
+      tx.get("SELECT 1 AS found FROM items WHERE id = ? AND state = 'active'", copySourcesFrom) === undefined)) return schema();
+    insertItem(tx, item, look ?? 'none', replaces ?? null, nowMs);
+    if (copySourcesFrom !== undefined) {
+      tx.run(`INSERT INTO item_sources (item_id, session_id, seq, gone)
+        SELECT ?, session_id, seq, 0 FROM item_sources WHERE item_id = ? AND gone = 0`, item.id, copySourcesFrom);
+    }
     const linked = linkSources(tx, item, evidence);
     return linked.ok ? ok(undefined) : linked;
   }
+  if (copySourcesFrom !== undefined) return schema();
   const from = ITEM_STATES.find(state => state === stored.state);
   if (from === undefined) return damaged();
   if (from !== item.state) {
@@ -863,8 +878,11 @@ function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
     const done = write.kind === 'put' ? putItem(tx, write, plan.nowMs) : buryItem(tx, write, plan.nowMs);
     if (!done.ok) return done;
   }
-  if (!writes.some(write => write.kind === 'put')) return ok(undefined);
-  // The caps are checked again here, against the rows that this transaction holds. Nothing is evicted.
+  if (writes.length === 0) return ok(undefined);
+  tx.run(`UPDATE items SET replaces = NULL, look = 'wait', revision = revision + 1, updated_ms = ?
+    WHERE state = 'candidate' AND replaces IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM items AS old WHERE old.id = items.replaces AND old.state = 'active')`, plan.nowMs);
+  // Check the caps against the rows in this transaction.
   const counts = readCounts(tx);
   if (!counts.ok) return counts;
   return withinCaps(counts.value) ? ok(undefined) : curationErr('CURATION_LIMIT');
@@ -1063,10 +1081,68 @@ export function commitBuiltPlan(
   });
 }
 
+function replacementCheck(
+  tx: ReadTx, identity: StoreIdentity, item: StoredItem, age?: ReplacementAge,
+): ShellResult<ReplacementCheck> {
+  if (item.replaces === null) return ok({ original: null, older: undefined });
+  const loaded = loadItems(tx, 'i.id = ?', [item.replaces]);
+  if (!loaded.ok) return loaded;
+  if (age !== undefined && age.revision !== identity.revision) return stale();
+  return ok({ original: loaded.value[0] ?? null, older: age?.older });
+}
+
+function approvalWrites({ item, deprecated, reason }: Approval): readonly ItemWrite[] {
+  if (reason !== undefined) return [{ kind: 'bury', itemId: item.id, reason }];
+  const next = { kind: 'put', item } as const;
+  return deprecated === undefined ? [next] : [{ kind: 'put', item: deprecated }, next];
+}
+
+export interface LookCommit {
+  readonly itemId: ItemId;
+  readonly verdict: LookVerdict;
+  readonly nowMs: number;
+  readonly guard: WriteGuard;
+  readonly replacementAge?: ReplacementAge;
+}
+
+/** Commit a verdict with the exact note and counts in the writer transaction. */
+export function commitLook(store: Store, request: LookCommit, deadline: StoreDeadline): ShellResult<CommitReceipt> {
+  const { guard, nowMs, itemId, verdict } = request;
+  return guardedWrite(store, { deadline, guard }, (tx, identity) => {
+    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+    if (!loaded.ok) return loaded;
+    const [item] = loaded.value;
+    if (item === undefined) return err('NOT_FOUND');
+    const counts = readCounts(tx);
+    if (!counts.ok) return counts;
+    const replacement = replacementCheck(tx, identity, item, request.replacementAge);
+    if (!replacement.ok) return replacement;
+    const result = applyLook(item, verdict, counts.value, nowMs, replacement.value);
+    if (!result.ok) return result;
+    return applyPlan(tx, identity, { nowMs, guard, items: approvalWrites(result.value),
+      ops: [{ op: `look-${verdict.kind}`, itemId, fromState: item.state, toState: result.value.item.state }] });
+  });
+}
+
+function acceptIn(
+  tx: ReadTx, identity: StoreIdentity, item: StoredItem, counts: ItemCounts, request: UserMutationRequest,
+): ShellResult<Approval> {
+  const replacement = replacementCheck(tx, identity, item, request.replacementAge);
+  return replacement.ok ? approveCandidate(item, counts, request.nowMs, replacement.value) : replacement;
+}
+
+function plainMutation(
+  tx: ReadTx, item: StoredItem, counts: ItemCounts, request: UserMutationRequest,
+): ShellResult<Approval> {
+  const changed = changeFor(tx, item, request, counts);
+  return changed.ok ? ok({ item: changed.value }) : changed;
+}
+
 /** The rule fields of a stored item, without the stored extras. */
 function ruleItemOf(item: RuleItem): RuleItem {
-  const { id, state, fields, pinned, createdAtMs, activeSinceMs, sources } = item;
-  return { id, state, fields, pinned, createdAtMs, activeSinceMs, sources };
+  const { id, state, fields, pinned, createdAtMs, activeSinceMs, sources, look, replaces } = item;
+  return { id, state, fields, pinned, createdAtMs, activeSinceMs, sources,
+    ...(look === undefined ? {} : { look }), ...(replaces === undefined ? {} : { replaces }) };
 }
 
 function fieldsOf(row: Row): ShellResult<ItemFields> {
@@ -1100,14 +1176,14 @@ function restoreLive(tx: ReadTx, item: StoredItem, counts: ItemCounts, nowMs: nu
   if (item.state !== 'candidate' && item.state !== 'active') return applyUserAction(item, 'restore', counts, nowMs);
   const fields = lastHistoryFields(tx, item.id);
   if (!fields.ok) return fields;
-  return fields.value === undefined ? curationErr('CURATION_TRANSITION') : ok({ ...item, fields: fields.value });
+  return fields.value === undefined ? curationErr('CURATION_TRANSITION') : ok({ ...item, fields: fields.value, look: 'kept' });
 }
 
 function changeFor(tx: ReadTx, item: StoredItem, request: UserMutationRequest, counts: ItemCounts): ShellResult<RuleItem> {
   const { mutation, nowMs } = request;
   if (mutation === 'pin' || mutation === 'unpin') {
     if (item.state === 'retired' || item.state === 'promoted') return curationErr('CURATION_TRANSITION');
-    return ok({ ...item, pinned: mutation === 'pin' });
+    return ok(mutation === 'pin' ? { ...item, pinned: true, look: 'kept' } : { ...item, pinned: false });
   }
   return mutation === 'restore' ? restoreLive(tx, item, counts, nowMs) : applyUserAction(item, mutation, counts, nowMs);
 }
@@ -1190,14 +1266,17 @@ export function userMutationIn(
     return request.mutation === 'restore' ? restoreBuried(tx, identity, request, counts.value) : err('NOT_FOUND');
   }
   if (request.expectedRevision !== undefined && current.revision !== request.expectedRevision) return stale();
-  const changed = changeFor(tx, current, request, counts.value);
+  const changed = request.mutation === 'accept'
+    ? acceptIn(tx, identity, current, counts.value, request)
+    : plainMutation(tx, current, counts.value, request);
   if (!changed.ok) return changed;
-  const next = ruleItemOf(changed.value);
-  if (next.state === current.state && next.pinned === current.pinned && sameFields(next.fields, current.fields)) {
+  const next = ruleItemOf(changed.value.item);
+  if (next.state === current.state && next.pinned === current.pinned && next.look === current.look &&
+    next.replaces === current.replaces && sameFields(next.fields, current.fields)) {
     return ok({ item: next, changed: false, revision: identity.revision });
   }
   const planned = applyPlan(tx, identity, {
-    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: next }],
+    nowMs: request.nowMs, guard: { generation: request.generation }, items: approvalWrites({ ...changed.value, item: next }),
     ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.state }],
   });
   return planned.ok ? ok({ item: next, changed: true, revision: planned.value.revision }) : planned;
@@ -1406,23 +1485,44 @@ const MAX_JUDGED_LINKS = 200;
 export function readSourceLinks(
   store: Store, itemIds: readonly ItemId[], deadline: StoreDeadline,
 ): ShellResult<ReadonlyMap<ItemId, readonly StoredLink[]>> {
+  return withTx(store, { mode: 'read', deadline }, tx => sourceLinksIn(tx, itemIds));
+}
+
+function sourceLinksIn(tx: ReadTx, itemIds: readonly ItemId[]): ShellResult<ReadonlyMap<ItemId, readonly StoredLink[]>> {
   if (itemIds.length > MAX_SNAPSHOT_ITEMS) return curationErr('CURATION_LIMIT');
-  return withTx(store, { mode: 'read', deadline }, tx => {
-    const byItem = new Map<ItemId, readonly StoredLink[]>();
-    for (const id of itemIds) {
-      const links: StoredLink[] = [];
-      for (const row of tx.all(`SELECT session_id, seq, row_number() OVER (PARTITION BY session_id ORDER BY seq DESC) AS newer
-        FROM item_sources WHERE item_id = ? AND gone = 0 ORDER BY newer, session_id LIMIT ?`, id, MAX_JUDGED_LINKS)) {
-        const sessionId = sessionOf(row.session_id);
-        const seq = int(row, 'seq');
-        const rank = int(row, 'newer');
-        if (sessionId === undefined || seq === undefined || rank === undefined) return damaged();
-        links.push(Object.freeze({ sessionId, seq, rank }));
-      }
-      byItem.set(id, links);
+  const byItem = new Map<ItemId, readonly StoredLink[]>();
+  for (const id of itemIds) {
+    const links: StoredLink[] = [];
+    for (const row of tx.all(`SELECT session_id, seq, row_number() OVER (PARTITION BY session_id ORDER BY seq DESC) AS newer
+      FROM item_sources WHERE item_id = ? AND gone = 0 ORDER BY newer, session_id LIMIT ?`, id, MAX_JUDGED_LINKS)) {
+      const sessionId = sessionOf(row.session_id);
+      const seq = int(row, 'seq');
+      const rank = int(row, 'newer');
+      if (sessionId === undefined || seq === undefined || rank === undefined) return damaged();
+      links.push(Object.freeze({ sessionId, seq, rank }));
     }
-    return ok(byItem);
-  });
+    byItem.set(id, links);
+  }
+  return ok(byItem);
+}
+
+export interface ReplacementSources {
+  readonly original: StoredItem;
+  readonly candidate: StoredItem;
+  readonly links: ReadonlyMap<ItemId, readonly StoredLink[]>;
+}
+
+export function replacementSourcesIn(tx: ReadTx, id: ItemId): ShellResult<ReplacementSources | null> {
+  const current = loadItems(tx, 'i.id = ?', [id]);
+  if (!current.ok) return current;
+  const [candidate] = current.value;
+  if (candidate === undefined || candidate.state !== 'candidate' || candidate.replaces === null) return ok(null);
+  const old = loadItems(tx, 'i.id = ?', [candidate.replaces]);
+  if (!old.ok) return old;
+  const [original] = old.value;
+  if (original === undefined || original.state !== 'active' || original.pinned) return ok(null);
+  const links = sourceLinksIn(tx, [original.id, candidate.id]);
+  return links.ok ? ok({ original, candidate, links: links.value }) : links;
 }
 
 /** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */

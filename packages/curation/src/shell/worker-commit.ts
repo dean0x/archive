@@ -145,13 +145,21 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       }
     }
     let newItemId: ItemId | undefined;
-    if (delta.kind === 'add' || delta.kind === 'supersede') {
-      const made = newId(tx, known, delta.fields, input.suffix);
+    const patchActive = delta.kind === 'patch' && current?.state === 'active';
+    const fields = delta.kind === 'add' || delta.kind === 'supersede' ? delta.fields
+      : delta.kind === 'patch' && current?.state === 'active' ? { ...current.fields, ...delta.fields } : undefined;
+    const prior = current !== null && (patchActive || delta.kind === 'supersede')
+      ? [...known.values()].find(item => item.state === 'candidate' && item.replaces === current?.id)
+      : undefined;
+    const counts = countsOf(known.values());
+    if (fields !== undefined) {
+      const made = newId(tx, known, fields, input.suffix);
       if (!made.ok) return made;
       newItemId = made.value;
     }
     const change = applyCuratorDelta(delta, current, {
-      mode: input.mode, batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      mode: input.mode, batch: input.batch, counts: prior === undefined || prior.pinned
+        ? counts : { ...counts, candidates: counts.candidates - 1 }, nowMs: input.nowMs,
       sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
       contradicting: current === null ? [] : contradicting.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
@@ -163,13 +171,25 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
     }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
     const added = delta.kind === 'contradicted' ? [] : linksOf(change.value.evidence);
-    for (const item of [change.value.item, change.value.replacement]) {
-      if (item === undefined) continue;
+    const { item, replacement } = change.value;
+    if (replacement === undefined) {
       known.set(item.id, item);
       links.set(item.id, [...(links.get(item.id) ?? []), ...added]);
       items.push({ kind: 'put', item, evidence });
+      ops.push(opOf(input.mode, delta, item.id, current, item));
+    } else {
+      if (prior?.pinned) return ok({ kind: 'refused', index, code: 'CURATION_PINNED', reason: RULE_REASONS.CURATION_PINNED });
+      if (prior !== undefined) {
+        const retired = { ...prior, state: 'retired' as const, replaces: null };
+        known.set(prior.id, retired);
+        items.push({ kind: 'put', item: retired });
+      }
+      known.set(replacement.id, replacement);
+      const copied = patchActive ? links.get(item.id) ?? [] : [];
+      links.set(replacement.id, [...copied, ...added]);
+      items.push({ kind: 'put', item: replacement, evidence, ...(patchActive ? { copySourcesFrom: item.id } : {}) });
+      ops.push(opOf(input.mode, delta, replacement.id, null, replacement));
     }
-    ops.push(opOf(input.mode, delta, change.value.item.id, current, change.value.item));
     signals.push(...signalsOf(delta, change.value.item.id, change.value.signalled));
   }
   return ok({ kind: 'planned', items, signals, ops, reviewCrossed: crossedReviewThreshold(before, countsOf(known.values())) });

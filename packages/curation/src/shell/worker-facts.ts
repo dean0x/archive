@@ -2,13 +2,15 @@ import { isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, RunMode } from '../core/curator-io.js';
+import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
+import { replacementIsOlder } from '../core/rules.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { OriginFacts } from '../core/session-entries.js';
 import type { ArchivePort } from './ports.js';
-import type { StoredItem, StoredLink } from './store.js';
+import type { ReplacementAge, ReplacementSources, StoredItem, StoredLink } from './store.js';
 
 // What the archive says about the sources of notes. A commit reads it before its write transaction, so no archive call
 // runs while the store is locked. A session or a row that the archive does not give says nothing.
@@ -35,7 +37,7 @@ const citeOf = (sessionId: SessionId, seq: number): string => `${sessionId}#${se
  * the event may not be sent.
  */
 export function storedEntry(
-  p: ProjectRef, archive: FactsArchive, origin: OriginFacts, sessionId: SessionId, event: ArchiveEvent,
+  p: ProjectRef, archive: Pick<FactsArchive, 'readEvents'>, origin: OriginFacts, sessionId: SessionId, event: ArchiveEvent,
 ): ShellResult<PackEntry | undefined> {
   const events = [event];
   const last = promptSpans(origin, Number.MAX_SAFE_INTEGER).get(event.seq);
@@ -50,7 +52,7 @@ export function storedEntry(
 
 /** The facts of one stored row, or `null` when the row can not be read. */
 function rowFacts(
-  p: ProjectRef, archive: FactsArchive, origin: OriginFacts, sessionId: SessionId, seq: number,
+  p: ProjectRef, archive: Pick<FactsArchive, 'readEvents'>, origin: OriginFacts, sessionId: SessionId, seq: number,
 ): ShellResult<EventFacts | null> {
   const page = archive.readEvents(p, sessionId, { afterSeq: seq - 1, limit: 1 });
   if (!page.ok) return UNREADABLE_ROW.has(page.error.code) ? ok(null) : page;
@@ -190,4 +192,35 @@ export async function readReplyFacts(
   const links = new Map([...stored].map(([itemId, own]) =>
     [itemId, own.map(({ sessionId, seq }) => ({ sessionId, seq, facts: read.get(citeOf(sessionId, seq)) ?? null }))] as const));
   return ok({ sessions, links });
+}
+
+/** Read the evidence of the two notes before the writer takes its lock. */
+export function readReplacementAge(
+  p: ProjectRef, archive: Pick<FactsArchive, 'readEvents' | 'sessionOrigins'>,
+  { candidate, original, links }: ReplacementSources, revision: number,
+): ShellResult<ReplacementAge> {
+  const ids = [...new Set([...links.values()].flatMap(rows => rows.map(row => row.sessionId)))];
+  const origins = archive.sessionOrigins(p, ids);
+  if (!origins.ok) return origins;
+  const read = new Map<string, EventFacts | null>();
+  const dated = new Map<ItemId, readonly SourceLink[]>();
+  for (const [itemId, rows] of links) {
+    const own: SourceLink[] = [];
+    for (const { sessionId, seq } of rows) {
+      const origin = origins.value.get(sessionId);
+      if (origin === undefined || origin.class === 3) continue;
+      if (origin.prompts !== null && !promptSpans(origin, Number.MAX_SAFE_INTEGER).has(seq)) continue;
+      const key = citeOf(sessionId, seq);
+      if (!read.has(key)) {
+        if (read.size >= MAX_SOURCE_READS) return curationErr('CURATION_LIMIT');
+        const facts = rowFacts(p, archive, origin, sessionId, seq);
+        if (!facts.ok) return facts;
+        read.set(key, facts.value);
+      }
+      own.push({ sessionId, seq, facts: read.get(key) ?? null });
+    }
+    dated.set(itemId, own);
+  }
+  return ok({ revision, older: replacementIsOlder(dated.get(original.id) ?? [], dated.get(candidate.id) ?? [],
+    original.contradictionSessions) });
 }

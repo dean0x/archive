@@ -27,9 +27,10 @@ import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readRunnerWait, readStateCounts, readWaitingText,
+  readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
 } from './store.js';
 import type { StoredItem } from './store.js';
+import { readReplacementAge } from './worker-facts.js';
 
 /**
  * The library commands of the curation module. A descriptor has a name, a parse step for the arguments
@@ -39,7 +40,8 @@ import type { StoredItem } from './store.js';
 export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive & Pick<ArchivePort, 'agentSessionCounts'>;
+export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive &
+  Pick<ArchivePort, 'agentSessionCounts' | 'readEvents' | 'sessionOrigins'>;
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
@@ -274,11 +276,20 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
 });
 
 function mutateItem(
-  store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
+  p: ProjectRef, store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
 ): ShellResult<MutationReport> {
-  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  const state = withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const sources = mutation === 'accept' && identity.value.enabled ? replacementSourcesIn(tx, itemId) : ok(null);
+    return sources.ok ? ok({ identity: identity.value, sources: sources.value }) : sources;
+  });
   if (!state.ok) return state;
-  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: state.value.generation }, deadline);
+  const { identity, sources } = state.value;
+  const age = sources === null ? ok(undefined) : readReplacementAge(p, deps.archive, sources, identity.revision);
+  if (!age.ok) return age;
+  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: identity.generation,
+    ...(age.value === undefined ? {} : { replacementAge: age.value }) }, deadline);
   if (!outcome.ok) return outcome;
   // Also a mutation that found nothing to change brings the file in line, so a retry after a failed refresh repairs it.
   const refreshed = refreshIndexFile(store, deps, deadline);
@@ -299,7 +310,7 @@ function mutationCommand(name: MutationName): CommandDescriptor<ItemCommandArgs,
     parse: parseItemArgs,
     run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
       const deps = depsOf(options);
-      return withStore(p, deps, (store, deadline) => mutateItem(store, name, args.itemId, deps, deadline));
+      return withStore(p, deps, (store, deadline) => mutateItem(p, store, name, args.itemId, deps, deadline));
     },
   });
 }

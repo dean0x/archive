@@ -268,6 +268,21 @@ function isOlder(
   return newest(strong.length > 0 ? strong : evidence) < newest(held);
 }
 
+/** A copied link does not prove the date of a proposal. Compare its own strong links with live support. */
+export function replacementIsOlder(
+  previous: readonly SourceLink[], proposed: readonly SourceLink[], contradicting: readonly SessionId[],
+): boolean {
+  const key = ({ sessionId, seq }: SourceLink): string => `${sessionId}#${seq}`;
+  const copied = new Set(previous.map(key));
+  const own = proposed.flatMap(link => !copied.has(key(link)) && link.facts !== null && isStrong(link.facts)
+    ? [link.facts] : []);
+  const weak = !own.some(isTyped);
+  const against = new Set(contradicting);
+  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null &&
+    (isTyped(facts) || (weak && isStrong(facts))) ? [facts] : []);
+  return newest(own) < newest(held);
+}
+
 function createItem(
   id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], context: CuratorContext,
   original: RuleItem | null = null, copySources = false,
@@ -373,8 +388,66 @@ export function applyCuratorDelta(
   return applyToItem(delta, item, evidence.value, context);
 }
 
+export type LookVerdict =
+  | { readonly kind: 'keep' | 'wait' }
+  | { readonly kind: 'repair'; readonly fields: Partial<Omit<ItemFields, 'type'>> }
+  | { readonly kind: 'drop'; readonly reason: string };
+
+export interface Approval {
+  readonly item: RuleItem;
+  readonly deprecated?: RuleItem;
+  readonly reason?: string;
+}
+
+export interface ReplacementCheck {
+  readonly original: RuleItem | null;
+  readonly older: boolean | undefined;
+}
+
 function activate(item: RuleItem, counts: ItemCounts, nowMs: number): CurationResult<RuleItem> {
-  return hasActivePlace(item.fields.type, counts) ? move(item, 'active', nowMs) : curationErr('CURATION_LIMIT');
+  return hasActivePlace(item.fields.type, counts) ? move({ ...item, look: 'kept' }, 'active', nowMs) : curationErr('CURATION_LIMIT');
+}
+
+export function freeActivePlace(counts: ItemCounts, item: RuleItem): CurationResult<ItemCounts> {
+  const type = item.fields.type;
+  return item.state !== 'active' || counts.active[type] < 1 ? curationErr('CURATION_SCHEMA')
+    : ok({ ...counts, active: { ...counts.active, [type]: counts.active[type] - 1 } });
+}
+
+/** An approval checks the same place, pin and age for a look and for a person. */
+export function approveCandidate(
+  item: RuleItem, counts: ItemCounts, nowMs: number, replacement: ReplacementCheck,
+): CurationResult<Approval> {
+  if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
+  if (item.state !== 'candidate') return curationErr('CURATION_TRANSITION');
+  if (item.replaces == null) {
+    const approved = activate(item, counts, nowMs);
+    return approved.ok ? ok({ item: approved.value }) : approved;
+  }
+  const { original, older } = replacement;
+  if (original === null || original.state !== 'active') return ok({ item: { ...item, replaces: null, look: 'wait' } });
+  if (original.id !== item.replaces) return curationErr('CURATION_SCHEMA');
+  if (original.pinned) return curationErr('CURATION_PINNED');
+  if (older !== false) return refused('CURATION_EVIDENCE', 'rule-older');
+  const room = freeActivePlace(counts, original);
+  if (!room.ok) return room;
+  const approved = activate(item, room.value, nowMs);
+  return approved.ok ? ok({ item: approved.value, deprecated: { ...original, state: 'deprecated' } }) : approved;
+}
+
+export function applyLook(
+  item: RuleItem, verdict: LookVerdict, counts: ItemCounts, nowMs: number, replacement: ReplacementCheck,
+): CurationResult<Approval> {
+  if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
+  if (item.pinned) return curationErr('CURATION_PINNED');
+  if ((item.state !== 'candidate' && item.state !== 'active') || item.look !== 'ready') {
+    return curationErr('CURATION_TRANSITION');
+  }
+  if (verdict.kind === 'wait') return ok({ item: { ...item, look: 'wait' } });
+  if (verdict.kind === 'drop') return ok({ item: { ...item, state: 'retired' }, reason: verdict.reason });
+  const changed = verdict.kind === 'repair' ? { ...item, fields: { ...item.fields, ...verdict.fields } } : item;
+  return changed.state === 'active' ? ok({ item: { ...changed, look: 'kept' } })
+    : approveCandidate(changed, counts, nowMs, replacement);
 }
 
 export function applyUserAction(
