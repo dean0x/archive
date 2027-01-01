@@ -316,7 +316,7 @@ describe('the keys of the rows', () => {
 });
 
 describe('the mark of a prompt', () => {
-  const claimed = 'claimed|Invented prompt.';
+  const later = 'later|Invented prompt.';
 
   it.each<readonly [string, Raw]>([
     ['a typed text', clinePrompt('m01', 'Invented prompt.')],
@@ -326,8 +326,8 @@ describe('the mark of a prompt', () => {
       '<mode_notice>The user switched from plan mode to act mode.</mode_notice>\nInvented prompt.'))])],
     ['a text with the note before the tag', clineUser('m01', [clineText(
       `<mode_notice>Invented note.</mode_notice>\n${typedText('Invented prompt.')}`)])],
-  ])('is claimed for %s', (_name, message) => {
-    expect(prompts(rowsOf([message]))).toEqual([claimed]);
+  ])('is later for %s', (_name, message) => {
+    expect(prompts(rowsOf([message]))).toEqual([later]);
   });
 
   it.each<readonly [string, Raw]>([
@@ -361,7 +361,7 @@ describe('the mark of a prompt', () => {
   it('keeps a typed text that holds the tag itself', () => {
     const typed = 'Why does <user_input mode="act"> end with </user_input> here?';
 
-    expect(prompts(rowsOf([clinePrompt('m01', typed)]))).toEqual([`claimed|${typed}`]);
+    expect(prompts(rowsOf([clinePrompt('m01', typed)]))).toEqual([`later|${typed}`]);
   });
 
   it('takes off a note about the mode that has no end with all after it', () => {
@@ -401,14 +401,14 @@ describe('the text that the program adds to a prompt', () => {
 
     expect(texts().join('\n')).toContain(typed);
     expect(stored(VALUE)).toBe(false);
-    expect(side().prompts.map(([, , mark]) => mark)).toEqual(['claimed']);
+    expect(side().prompts.map(([, , mark]) => mark)).toEqual(['later']);
   });
 
   it('leaves no value of a block that stands after the tag', () => {
     const text = `${typedText(typed)}\n\n${block('file_content path=".env"', 'file_content')}`;
     const rows = rowsOf([clineUser('m01', [clineText(text)])]);
 
-    expect(prompts(rows)).toEqual([expect.stringMatching(/^claimed\|Look at this\./u)]);
+    expect(prompts(rows)).toEqual([expect.stringMatching(/^later\|Look at this\./u)]);
     expect(JSON.stringify(rows)).not.toContain(VALUE);
   });
 
@@ -476,7 +476,7 @@ describe('a continued old task', () => {
   });
 
   it('keeps a typed text that quotes the warning', () => {
-    expect(prompts(rowsOf([clinePrompt('m01', warning)]))).toEqual([`claimed|${warning}`]);
+    expect(prompts(rowsOf([clinePrompt('m01', warning)]))).toEqual([`later|${warning}`]);
   });
 });
 

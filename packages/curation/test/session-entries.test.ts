@@ -189,9 +189,8 @@ describe('a prompt in more pieces', () => {
 describe.each(AGENT_FORMS)('the stored sessions of a %s agent', form => {
   /** The database of Crush and the history of Aider are in the project, so their class is 3. */
   const trust = form === 'crush' || form === 'aider' ? 3 : 2;
-  // A prompt in the project can only look typed. The mark of a prompt of Cline is not held here.
-  const marks = trust === 3 ? ['claimed', 'claimed']
-    : form === 'cline' ? [expect.any(String), expect.any(String)] : ['first', 'later'];
+  // A prompt in the project can only look typed. Cline has a mark for a session that no person started.
+  const marks = trust === 3 ? ['claimed', 'claimed'] : [form === 'cline' ? 'later' : 'first', 'later'];
   const made: string[] = [];
   afterEach(() => {
     for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true });

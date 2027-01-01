@@ -332,10 +332,10 @@ function userRows(reading: Reading, message: Message, text: string, part: number
   const row = { ...baseRow(message.line, message.id ?? '', part), text: said, imported: message.line.imported };
   if (team === 0) return [{ ...row, type: 'note' }];
   const { displayRole, displayOnly, userRunSpan: span } = message.metadata;
-  const claimed = byPerson && !reading.helper && !message.foreign && team < 0 && TYPED_MODES.has(typed.mode ?? '') &&
+  const typedHere = byPerson && !reading.helper && !message.foreign && team < 0 && TYPED_MODES.has(typed.mode ?? '') &&
     displayRole === undefined && displayOnly === undefined && (span === undefined || span === 0) &&
     !PROGRAM_PROMPTS.some(start => said.startsWith(start));
-  return [{ ...row, type: 'prompt', mark: claimed ? 'claimed' : 'no' }];
+  return [{ ...row, type: 'prompt', mark: typedHere ? 'later' : 'no' }];
 }
 
 function textRows(reading: Reading, message: Message, text: string, part: number): readonly FormRow[] {
