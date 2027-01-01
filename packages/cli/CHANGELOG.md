@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-31
+## [0.3.1] - 2027-01-01
 
 This version repairs a fault that could stop the archive of a project after an interrupted write. An update needs no other step: the stored files keep their form.
 
@@ -17,7 +17,8 @@ This version repairs a fault that could stop the archive of a project after an i
 
 ### Changed
 
-- The first import of the sessions of other agents is more than two times as fast in our test with 1,000 sessions.
+- The first import of the sessions of other agents is more than two times as fast: 51 seconds in our test with 1,000 Codex sessions, against 145 before.
+- A new prompt in a very large session of another agent is stored faster: 0.7 seconds in our test with a session of 1 GB, against 1.3 before.
 - `archive doctor` says in one line when two sessions share a number in the store.
 - `archive doctor` names a session that still waits after three busy writes.
 - `archive doctor` no longer has a line on skipped starts of the lesson worker.

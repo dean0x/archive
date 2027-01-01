@@ -16,8 +16,8 @@
   {
     "agent": "pi",
     "version": "1.12.0",
-    "date": "2026-12-31",
-    "archive": "0.3.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -25,13 +25,14 @@
       "change": "pass",
       "wake": "pass",
       "wayOut": "pass"
-    }
+    },
+    "code": "370bcbf476259f0896cc52cc75bb772fb40e6b8d6a97523795678bbb7eabe117"
   },
   {
     "agent": "kimi-code",
     "version": "2.11.0",
-    "date": "2026-12-31",
-    "archive": "0.3.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -39,13 +40,14 @@
       "change": "pass",
       "wake": "pass",
       "wayOut": "pass"
-    }
+    },
+    "code": "caea02d075a613ccc63bb08de35a62b88132ee35155adf6be5684d25841fb396"
   },
   {
     "agent": "qwen-code",
     "version": "0.35.0",
-    "date": "2026-12-31",
-    "archive": "0.3.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -53,13 +55,14 @@
       "change": "pass",
       "wake": "pass",
       "wayOut": "pass"
-    }
+    },
+    "code": "af7a2aee6800a55993faf3e8180c1c76003dae41825cbcf2f0396febadb70aa0"
   },
   {
     "agent": "gemini-cli",
     "version": "0.74.1",
-    "date": "2026-12-31",
-    "archive": "0.3.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -67,6 +70,7 @@
       "change": "pass",
       "wake": "pass",
       "wayOut": "pass"
-    }
+    },
+    "code": "9e74db4c22ebea2b46d26302b588e2ad883eaa76a87ac0e19f5b41b196fc6a57"
   }
 ]
