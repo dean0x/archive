@@ -133,9 +133,10 @@ function holdsCopy(tx: ReadTx, itemId: string): boolean {
  * reference, and its outbox rows, signal keys and promotion record go. The signals and source links of an
  * item go with its item row, by cascade.
  */
-function clearKeptRows(tx: WriteTx, itemId: string): void {
+function clearKeptRows(tx: WriteTx, itemId: string, nowMs: number): void {
   if (holdsCopy(tx, itemId)) return;
-  tx.run('UPDATE items SET replaces = NULL WHERE replaces = ?', itemId);
+  tx.run(`UPDATE items SET replaces = NULL, look = CASE WHEN state = 'candidate' THEN 'wait' ELSE look END,
+    revision = revision + 1, updated_ms = ? WHERE replaces = ?`, nowMs, itemId);
   tx.run('UPDATE graveyard SET replaces = NULL WHERE replaces = ?', itemId);
   tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', itemId, `${itemId}#*`);
   tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', purgedReference(itemId), itemId);
@@ -256,7 +257,7 @@ export function purgeCopies(
   const graveyard = removeCopies(tx, 'graveyard', 'graveyard_sources', scope.sessions, ids.value);
   if (!graveyard.ok) return graveyard;
   // An item that a session purge reaches only through a copy has no item row, so it is not in `ids`.
-  for (const id of new Set([...ids.value, ...history.value.itemIds, ...graveyard.value.itemIds])) clearKeptRows(tx, id);
+  for (const id of new Set([...ids.value, ...history.value.itemIds, ...graveyard.value.itemIds])) clearKeptRows(tx, id, nowMs);
   for (const session of scope.sessions) {
     tx.run('DELETE FROM outbox WHERE session_id = ?', session);
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);

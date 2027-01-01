@@ -3,7 +3,9 @@ import type { SessionId } from '@internal/contract';
 import type { ItemId } from '../src/core/schema.js';
 import type { Store } from '../src/shell/db.js';
 import * as store from '../src/shell/store.js';
-import { planDeltas } from '../src/shell/worker-commit.js';
+import { archive, noStages } from '../src/shell/ports.js';
+import { purgeItems } from '../src/shell/purge-tx.js';
+import { planDeltas, planMaintenance } from '../src/shell/worker-commit.js';
 import type { DeltaPlanInput } from '../src/shell/worker-commit.js';
 import { closeAll, commitItems, good, itemId, LIMIT, openFixtureStore, put, rawDb, sessionId, T0 } from './fixtures/curation-store.js';
 import type { StoreEnv } from './fixtures/curation-store.js';
@@ -136,9 +138,104 @@ it('repairs active text in place and lets a person restore its last text', () =>
   expect(notes(env)[0]).toMatchObject({ id: original, look: 'kept', fields: { line: 'Use a large box.' } });
 });
 
+it('restores each note through the middle link, also when that link is in the graveyard', () => {
+  const env = fixture();
+  good(reply(env, [supersede], 'aaaaaa'));
+  const middle = notes(env).find(note => note.state === 'candidate');
+  expect(middle).toBeDefined();
+  if (middle === undefined) return;
+  good(mutate(env, 'accept', middle.id));
+  good(reply(env, [{ ...supersede, itemId: middle.id }], 'bbbbbb'));
+  const newest = notes(env).find(note => note.state === 'candidate');
+  expect(newest).toBeDefined();
+  if (newest === undefined) return;
+  good(mutate(env, 'accept', newest.id));
+  commitItems(env, [{ kind: 'bury', itemId: middle.id, reason: 'The note expired.' }]);
+
+  for (const id of [original, middle.id, newest.id, original]) {
+    expect(mutate(env, 'restore', id)).toMatchObject({ ok: true });
+    expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([id]);
+    expect(notes(env).find(note => note.id === id)?.look).toBe('kept');
+  }
+});
+
 it('does not save a previous text when the original stays active', () => {
   const env = fixture();
   good(reply(env, [supersede], 'aaaaaa'));
 
   expect(rawDb(env, db => db.prepare('SELECT count(*) AS n FROM history').get())?.n).toBe(0);
 });
+
+type ChainMove = 'supersede' | 'patch' | 'keep' | 'drop' | 'accept' | 'restore' | 'retire' | 'pin' | 'maintain' | 'purge';
+const chainMoves: readonly ChainMove[] = ['supersede', 'patch', 'keep', 'drop', 'accept', 'restore', 'retire', 'pin', 'maintain', 'purge'];
+
+function runChainMove(env: StoreEnv, kind: ChainMove, step: number) {
+  const snapshot = good(store.readSnapshot(env.store, { deadline: LIMIT }));
+  const active = snapshot.items.find(note => note.state === 'active');
+  const candidate = snapshot.items.find(note => note.state === 'candidate');
+  const retired = snapshot.items.find(note => note.state === 'retired' || note.state === 'deprecated');
+  const guard = { generation: 1 };
+  const nowMs = T0 + 40 + step;
+  switch (kind) {
+    case 'patch':
+    case 'supersede':
+      if (active !== undefined) return reply(env, { patch: [{ ...supersede, kind: 'patch' as const, itemId: active.id,
+        fields: { line: fields.line } }], supersede: [{ ...supersede, itemId: active.id }] }[kind], `move${String(step).padStart(2, '0')}`);
+      return undefined;
+    case 'keep':
+    case 'drop': {
+      if (candidate === undefined) return undefined;
+      const verdict = kind === 'keep' ? { kind } : { kind, reason: 'The note does not help.' };
+      return store.commitLook(env.store, { itemId: candidate.id, verdict, nowMs, guard,
+        replacementAge: { revision: snapshot.identity.revision, older: false } }, LIMIT);
+    }
+    case 'accept': return candidate === undefined ? undefined : mutate(env, kind, candidate.id);
+    case 'restore': return retired === undefined ? undefined : mutate(env, kind, retired.id);
+    case 'retire':
+    case 'pin': return active === undefined ? undefined : mutate(env, kind, active.id);
+    case 'maintain': return store.commitBuiltPlan(env.store, { guard, deadline: LIMIT }, tx => {
+      const plan = planMaintenance(tx, nowMs + 90 * 86_400_000, new Map());
+      return plan.ok ? { ok: true, value: { ...plan.value, guard, nowMs } } : plan;
+    });
+    case 'purge': return active === undefined ? undefined : purgeItems(env.store,
+      { archive, stages: noStages, now: () => nowMs, busyMs: 2_000 }, [active.id], LIMIT);
+  }
+}
+
+function assertOneActivePerChain(env: StoreEnv) {
+  const rows = rawDb(env, db => db.prepare(`SELECT id, replaces, state FROM items
+    UNION ALL SELECT item_id, replaces, 'buried' FROM graveyard`).all());
+  const active = rows.filter(row => row.state === 'active');
+  for (const item of active) {
+    const connected = new Set([item.id]);
+    for (let pass = 0; pass < rows.length; pass += 1) {
+      for (const { id, replaces } of rows) {
+        if (replaces === null || (!connected.has(id) && !connected.has(replaces))) continue;
+        connected.add(id);
+        connected.add(replaces);
+      }
+    }
+    expect(active.filter(row => connected.has(row.id))).toHaveLength(1);
+  }
+}
+
+it('keeps at most one active note per chain across fixed orders of all chain operations', () => {
+  const expected = new Set(['CURATION_PINNED', 'CURATION_TRANSITION', 'CURATION_LIMIT', 'CURATION_EVIDENCE']);
+  for (let seed = 1; seed <= 12; seed += 1) {
+    const env = fixture();
+    let random = seed;
+    const order = [...chainMoves, ...chainMoves];
+    for (let at = order.length - 1; at >= 1; at -= 1) {
+      random = (Math.imul(random, 1_664_525) + 1_013_904_223) >>> 0;
+      const pick = random % (at + 1);
+      const first = order[at];
+      const second = order[pick];
+      if (first !== undefined && second !== undefined) [order[at], order[pick]] = [second, first];
+    }
+    for (const [step, kind] of order.entries()) {
+      const result = runChainMove(env, kind, step);
+      if (result !== undefined && !result.ok) expect(expected.has(result.error.code), result.error.code).toBe(true);
+      assertOneActivePerChain(env);
+    }
+  }
+}, 9_000);

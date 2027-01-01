@@ -395,7 +395,7 @@ export type LookVerdict =
 
 export interface Approval {
   readonly item: RuleItem;
-  readonly deprecated?: RuleItem;
+  readonly deprecated?: readonly RuleItem[];
   readonly reason?: string;
 }
 
@@ -432,7 +432,7 @@ export function approveCandidate(
   const room = freeActivePlace(counts, original);
   if (!room.ok) return room;
   const approved = activate(item, room.value, nowMs);
-  return approved.ok ? ok({ item: approved.value, deprecated: { ...original, state: 'deprecated' } }) : approved;
+  return approved.ok ? ok({ item: approved.value, deprecated: [{ ...original, state: 'deprecated' }] }) : approved;
 }
 
 export function applyLook(
@@ -456,7 +456,8 @@ export function applyUserAction(
   if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
   switch (action) {
     case 'accept':
-      return item.state === 'candidate' ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');
+      return item.state === 'candidate' && item.replaces == null
+        ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');
     case 'restore':
       return item.state === 'deprecated' || item.state === 'retired'
         ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');

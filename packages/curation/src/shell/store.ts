@@ -8,7 +8,7 @@ import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
   ITEM_LOOKS, ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OPS_ROWS, MAX_OUTBOX_ROWS, MAX_SIGNAL_KEYS,
-  MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, withinCaps,
+  MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, freeActivePlace, withinCaps,
 } from '../core/rules.js';
 import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
@@ -1094,7 +1094,7 @@ function replacementCheck(
 function approvalWrites({ item, deprecated, reason }: Approval): readonly ItemWrite[] {
   if (reason !== undefined) return [{ kind: 'bury', itemId: item.id, reason }];
   const next = { kind: 'put', item } as const;
-  return deprecated === undefined ? [next] : [{ kind: 'put', item: deprecated }, next];
+  return [...(deprecated ?? []).map(previous => ({ kind: 'put', item: previous } as const)), next];
 }
 
 export interface LookCommit {
@@ -1134,6 +1134,9 @@ function acceptIn(
 function plainMutation(
   tx: ReadTx, item: StoredItem, counts: ItemCounts, request: UserMutationRequest,
 ): ShellResult<Approval> {
+  if (request.mutation === 'restore' && (item.state === 'deprecated' || item.state === 'retired')) {
+    return restoreChain(tx, item, counts, request.nowMs);
+  }
   const changed = changeFor(tx, item, request, counts);
   return changed.ok ? ok({ item: changed.value }) : changed;
 }
@@ -1172,8 +1175,8 @@ function lastHistoryFields(tx: ReadTx, itemId: ItemId): ShellResult<ItemFields |
  * nothing to reactivate, so the restore puts back its last history version; the text that it replaces becomes
  * the newest history version, so a second restore undoes the first. An item with no history refuses.
  */
-function restoreLive(tx: ReadTx, item: StoredItem, counts: ItemCounts, nowMs: number): ShellResult<RuleItem> {
-  if (item.state !== 'candidate' && item.state !== 'active') return applyUserAction(item, 'restore', counts, nowMs);
+function restoreLive(tx: ReadTx, item: StoredItem): ShellResult<RuleItem> {
+  if (item.state !== 'candidate' && item.state !== 'active') return curationErr('CURATION_TRANSITION');
   const fields = lastHistoryFields(tx, item.id);
   if (!fields.ok) return fields;
   return fields.value === undefined ? curationErr('CURATION_TRANSITION') : ok({ ...item, fields: fields.value, look: 'kept' });
@@ -1185,7 +1188,44 @@ function changeFor(tx: ReadTx, item: StoredItem, request: UserMutationRequest, c
     if (item.state === 'retired' || item.state === 'promoted') return curationErr('CURATION_TRANSITION');
     return ok(mutation === 'pin' ? { ...item, pinned: true, look: 'kept' } : { ...item, pinned: false });
   }
-  return mutation === 'restore' ? restoreLive(tx, item, counts, nowMs) : applyUserAction(item, mutation, counts, nowMs);
+  return mutation === 'restore' ? restoreLive(tx, item) : applyUserAction(item, mutation, counts, nowMs);
+}
+
+const MAX_REPLACEMENT_CHAIN = 100;
+
+/** Traverse the live items and their newest buried copies in both directions. */
+function restoreChain(tx: ReadTx, item: RuleItem, counts: ItemCounts, nowMs: number): ShellResult<Approval> {
+  const chain = tx.all(`WITH RECURSIVE nodes(id, replaces) AS (
+    SELECT id, replaces FROM items
+    UNION ALL
+    SELECT g.item_id, g.replaces FROM graveyard AS g
+      WHERE NOT EXISTS (SELECT 1 FROM items WHERE id = g.item_id)
+      AND g.id = (SELECT id FROM graveyard WHERE item_id = g.item_id ORDER BY removed_ms DESC, id DESC LIMIT 1)
+  ), links(a, b) AS (
+    SELECT child.id, parent.id FROM nodes AS child JOIN nodes AS parent ON parent.id = child.replaces
+    UNION ALL
+    SELECT parent.id, child.id FROM nodes AS child JOIN nodes AS parent ON parent.id = child.replaces
+  ), chain(id) AS (
+    SELECT ? UNION SELECT b FROM links JOIN chain ON a = chain.id LIMIT ?
+  ) SELECT id FROM chain`, item.id, MAX_REPLACEMENT_CHAIN + 1);
+  if (chain.length > MAX_REPLACEMENT_CHAIN) return curationErr('CURATION_LIMIT');
+  const ids: ItemId[] = [];
+  for (const row of chain) {
+    const id = parseItemId(row.id);
+    if (!id.ok) return damaged();
+    ids.push(id.value);
+  }
+  const active = loadItems(tx, `i.state = 'active' AND i.id IN (${placeholders(ids)})`, ids);
+  if (!active.ok) return active;
+  let room = counts;
+  for (const other of active.value) {
+    const freed = freeActivePlace(room, other);
+    if (!freed.ok) return freed;
+    room = freed.value;
+  }
+  const restored = applyUserAction(item, 'restore', room, nowMs);
+  return restored.ok ? ok({ item: restored.value,
+    deprecated: active.value.map(other => ({ ...other, state: 'deprecated' as const })) }) : restored;
 }
 
 /** A buried item: the fields of its newest graveyard copy and the source links that the copy kept. */
@@ -1236,17 +1276,18 @@ function restoreBuried(
   if (grave.value === undefined) return err('NOT_FOUND');
   const { graveId, fields, sources, evidence, replaces } = grave.value;
   const buried: RuleItem = {
-    id: request.itemId, state: 'retired', fields, pinned: false, createdAtMs: request.nowMs, activeSinceMs: null, sources,
+    id: request.itemId, state: 'retired', fields, pinned: false, createdAtMs: request.nowMs, activeSinceMs: null, sources, replaces,
   };
-  const restored = applyUserAction(buried, 'restore', counts, request.nowMs);
+  const restored = restoreChain(tx, buried, counts, request.nowMs);
   if (!restored.ok) return restored;
   const planned = applyPlan(tx, identity, {
-    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: restored.value, evidence, replaces }],
-    ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.state }],
+    nowMs: request.nowMs, guard: { generation: request.generation },
+    items: [...approvalWrites(restored.value).slice(0, -1), { kind: 'put', item: restored.value.item, evidence }],
+    ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.item.state }],
   });
   if (!planned.ok) return planned;
   tx.run('DELETE FROM graveyard WHERE id = ?', graveId);
-  return ok({ item: restored.value, changed: true, revision: planned.value.revision });
+  return ok({ item: restored.value.item, changed: true, revision: planned.value.revision });
 }
 
 /**
