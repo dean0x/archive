@@ -75,6 +75,14 @@ const NOTICE_END = '</mode_notice>';
 /** The blocks that Cline adds after a typed text. */
 const ADDED = 'file_content|folder_content|url_content|workspace_diagnostics|terminal_output|git_working_state|git_commit';
 const ADDED_START = new RegExp(`^<(?:${ADDED})\\b`, 'u');
+/** The first of these blocks that stands on a line of its own, after the words of the person. */
+const ADDED_LINE = new RegExp(`^<(?:${ADDED})\\b`, 'mu');
+/**
+ * What is added to the number of a part for the note with the added blocks, which has the id of its message. The prompt
+ * keeps the number. No number of a part, of a picture or of a summary reaches this, so no other row of the message has
+ * the key of the note. Row ids are stored for good.
+ */
+const NOTE_PARTS = 2 ** 48;
 const ADDED_ENDS = ADDED.split('|').map(name => `</${name}>`);
 /** Terminal text that the editor adds (tag cli-v3.0.77, `vscode/src/extension.ts`): `Terminal output:` and a fence. */
 const TERMINAL_TEXT = /^Terminal output:[ \t]*\r?\n```/mu;
@@ -337,16 +345,23 @@ function userRows(reading: Reading, message: Message, text: string, part: number
   const { cwd, byPerson } = reading.manifest;
   const typed = typedOf(text);
   const team = typed.text.indexOf(TEAM);
+  // The added blocks are a note, so that the text of a file or of a web page is never taken as words of the person.
+  const start = team < 0 ? ADDED_LINE.exec(typed.text)?.index : undefined;
+  const words = start === undefined ? typed.text : typed.text.slice(0, start).trimEnd();
+  const added = start === undefined ? '' : withoutAdded(typed.text.slice(start), cwd);
   const said = team < 0
-    ? withoutAdded(typed.text, cwd) : `${withoutAdded(typed.text.slice(0, team), cwd)}${TEAM}\n${NO_CALL_DROP}`;
-  if (said === '') return [];
-  const row = { ...baseRow(message.line, message.id ?? '', part), text: said, imported: message.line.imported };
+    ? withoutAdded(words, cwd) : `${withoutAdded(words.slice(0, team), cwd)}${TEAM}\n${NO_CALL_DROP}`;
+  const rowOf = (held: string, number: number) =>
+    ({ ...baseRow(message.line, message.id ?? '', number), text: held, imported: message.line.imported });
+  const notes: readonly FormRow[] = added === '' ? [] : [{ ...rowOf(added, NOTE_PARTS + part), type: 'note' }];
+  if (said === '') return notes;
+  const row = rowOf(said, part);
   if (team === 0) return [{ ...row, type: 'note' }];
   const { displayRole, displayOnly, userRunSpan: span } = message.metadata;
   const typedHere = byPerson && !reading.helper && !message.foreign && team < 0 && TYPED_MODES.has(typed.mode ?? '') &&
     displayRole === undefined && displayOnly === undefined && (span === undefined || span === 0) &&
-    !PROGRAM_PROMPTS.some(start => said.startsWith(start));
-  return [{ ...row, type: 'prompt', mark: typedHere ? 'later' : 'no' }];
+    !PROGRAM_PROMPTS.some(begin => said.startsWith(begin));
+  return [{ ...row, type: 'prompt', mark: typedHere ? 'later' : 'no' }, ...notes];
 }
 
 function textRows(reading: Reading, message: Message, text: string, part: number): readonly FormRow[] {

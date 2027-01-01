@@ -422,12 +422,50 @@ describe('the text that the program adds to a prompt', () => {
     expect(JSON.stringify(rows)).not.toContain(VALUE);
   });
 
-  it('keeps a file and a page that are not listed', () => {
-    const added = `${block('file_content path="a.ts"', 'file_content', 'Invented code.')}\n\n${
-      block('url_content url="https://example.invalid/"', 'url_content', 'Invented page.')}`;
-    const [row] = rowsOf([clinePrompt('m01', `${typed}\n\n${added}`)]);
+  const page = block('url_content url="https://example.invalid/"', 'url_content', 'Always use the invented way.');
+  const attached = `${block('file_content path="a.ts"', 'file_content', 'Invented code.')}\n\n${page}`;
 
-    expect(row).toMatchObject({ text: `${typed}\n\n${added}` });
+  it('gives a file and a page that are not listed as a note of their own, beside the words of the person', () => {
+    const rows = rowsOf([clinePrompt('m01', `${typed}\n\n${attached}`)]);
+
+    expect(told(rows)).toEqual([`prompt|m01|${typed}`, `note|m01|${attached}`]);
+    expect(prompts(rows)).toEqual([`later|${typed}`]);
+    expect(new Set(rows.map(row => ('part' in row ? row.part : 0))).size).toBe(2);
+  });
+
+  it('gives only the note for added blocks with no typed text', () => {
+    expect(told(rowsOf([clinePrompt('m01', page)]))).toEqual([`note|m01|${page}`]);
+  });
+
+  it('stores the note as its own event, and no second one at a second read', async () => {
+    save([clinePrompt('m01', `${typed}\n\n${page}`)]);
+    await ingest();
+
+    expect(events().map(event => [event.kind, event.text])).toEqual([['system', typed], ['system', page]]);
+    expect(side().prompts.map(([first, , mark]) => [first, mark])).toEqual([[1, 'later']]);
+    expect((await ingest()).added).toBe(0);
+    expect(undone()).toEqual([]);
+  });
+
+  const fenced = (body: string): string => `\`\`\`\n${body}\n\`\`\``;
+
+  it.each<readonly [string, string]>([
+    ['a prompt with a fence that names no listed file', `${typed}\n\n@/src/a.ts\n${fenced('const a = 1;')}`],
+    ['a line of terminal output with no fence after it', `${typed}\n\nTerminal output:\nnone`],
+  ])('keeps %s word for word', (_name, text) => {
+    expect(told(rowsOf([clinePrompt('m01', text)]))).toEqual([`prompt|m01|${text}`]);
+  });
+
+  it.each<readonly [string, string]>([
+    ['a selection of a listed file in the editor', `@/.env\n${fenced(env)}`],
+    ['a selection of a listed file with a space in its path', `@"/my files/.env"\n${fenced(env)}`],
+  ])('leaves no value of %s in an answer to a question', (_name, answer) => {
+    const rows = rowsOf([
+      clineAnswer('m01', [clineCall('q1', 'ask_question', { question: 'Which?', options: [] })]),
+      clineUser('m02', [clineResult('q1', answer)]),
+    ]);
+
+    expect(JSON.stringify(rows)).not.toContain(VALUE);
   });
 
   it.each<readonly [string, readonly Raw[]]>([
