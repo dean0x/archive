@@ -28,7 +28,7 @@ import type { Fields } from './tools.js';
 export const CLINE_READER = '1';
 
 const DOCUMENT_END = '.messages.json';
-const SESSION_NAME = /^[A-Za-z0-9_-]{1,200}$/u;
+const SESSION_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/u;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 /** The start of a document, which holds its origin and the id of its first message. */
 const HEAD_BYTES = 16 * 1024;

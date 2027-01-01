@@ -575,6 +575,13 @@ describe('the head and the files of a session', () => {
     rmSync(outside, { recursive: true });
   });
 
+  it('lists a helper with a dot in its name', () => {
+    save([clinePrompt('m01', 'Invented prompt.')]);
+    writeDocument(sessions, { messages: [] }, 'mate.one');
+
+    expect(list().map(one => one.id).toSorted()).toEqual([CLINE_SESSION, `${CLINE_SESSION}__mate.one`]);
+  });
+
   it('lists no helper in a folder with no session of its own', () => {
     writeDocument(sessions, { messages: [] }, 'agent_1');
 
