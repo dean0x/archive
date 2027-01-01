@@ -198,10 +198,13 @@ describe('the scan of an Aider history', () => {
 
   it('stores each session once, and reads only the one that text was added to', async () => {
     writeHistory(p.root, first, next);
+    utimesSync(history(), new Date(0), new Date(0));
     const one = await run({ readers: [watched()] });
     const two = await run({ readers: [watched()] });
 
     expect([one.added, two.added, asked]).toEqual([4, 0, ['/2026-12-29 09:10:00/0', '/2026-12-29 09:00:00/0']]);
+    // The archive writes nothing to the file.
+    expect([statSync(history()).mtimeMs, readFileSync(history(), 'utf8')]).toEqual([0, first + next]);
 
     asked = [];
     writeHistory(p.root, aiderTurn('Invented third.', 'Invented third answer.'));
@@ -413,6 +416,16 @@ describe('a history file that is not read', () => {
 
     expect(refusals(await run())).toEqual([0, [idOf()], 1]);
     expect(held()).toEqual(before);
+  });
+
+  it('is one of another repository that now stands in the place of a work folder', async () => {
+    const tree = join(outside, 'tree');
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    rmSync(join(tree, '.git'));
+    runGit(tree, ['init']);
+    writeHistory(tree, first);
+
+    expect(refusals(await run())).toEqual([0, [], 1]);
   });
 
   it('is a link', async () => {
