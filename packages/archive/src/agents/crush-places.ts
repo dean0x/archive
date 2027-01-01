@@ -1,10 +1,14 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseJson } from '@internal/contract';
-import type { ErrorCode, Result } from '@internal/contract';
+import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { isWithin } from '../capture/source-root.js';
 import { readUserFile, statPath } from '../fsx.js';
+import { readState } from '../store/state.js';
+import { readCache } from './cache-read.js';
+import type { SharedDatabase } from './cache-read.js';
 import type { ProjectPlaces, ProjectScope, Refusal } from './form.js';
+import { cacheDigest } from './identity.js';
 import { gitQuestions, realFolders, realOf } from './project-git.js';
 import type { GitQuestions } from './project-git.js';
 import { isHomePath } from './table.js';
@@ -135,6 +139,34 @@ interface Judged {
   readonly refusal: Refusal | undefined;
 }
 
+/**
+ * A database that another project used is not read again, also with its entry gone, as the text of that project stays in
+ * it. The cache keeps keyed digests of its path and of its file, and one of the two is enough: a moved project gives a
+ * new path, and a database that is copied back is a new file. `shared` are those that the cache does not hold yet.
+ */
+function barred(p: ProjectRef, judged: readonly Judged[]): Result<{
+  readonly all: readonly Judged[]; readonly shared: readonly SharedDatabase[];
+}> {
+  const wouldRead = (one: Judged): boolean => one.refusal === undefined || one.refusal === 'unlisted';
+  // With no database to take and none that is shared now, no file of the store is needed.
+  if (!judged.some(one => wouldRead(one) || one.refusal === 'shared')) return ok({ all: judged, shared: [] });
+  const cache = readCache(p);
+  if (!cache.ok) return cache;
+  const state = readState(p);
+  if (!state.ok) return state;
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const kept = cache.value.shared ?? [];
+  const shared: SharedDatabase[] = [];
+  const all = judged.map((one): Judged => {
+    const at = { path: cacheDigest(key, ['shared path', one.path]), file: cacheDigest(key, ['shared file', one.file]) };
+    const known = wouldRead(one) && kept.some(old => old.path === at.path || old.file === at.file);
+    if (one.refusal !== 'shared' && !known) return one;
+    if (!kept.some(old => old.path === at.path && old.file === at.file)) shared.push(at);
+    return known ? { ...one, refusal: 'shared-before' } : one;
+  });
+  return ok({ all, shared });
+}
+
 /** The database of one data folder, or undefined for a folder with none. */
 function judge(git: GitQuestions, folders: readonly string[], data: string, list: ListFacts): Judged | undefined {
   const named = join(data, DATABASE);
@@ -200,11 +232,14 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
     const made = judge(git, folders, data, facts);
     if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
   }
-  const all = [...judged.values()];
+  const checked = barred(scope.p, [...judged.values()]);
+  if (!checked.ok) return checked;
+  const { all, shared } = checked.value;
   if (all.some(one => one.refusal === 'no-answer')) unread ??= 'GIT_FAILED';
   return ok({
     places: all.flatMap(one => (one.refusal === undefined ? [one.path] : [])).toSorted(),
     refused: all.flatMap(one => (one.refusal === undefined ? [] : [{ folder: one.folder, reason: one.refusal }])),
     ...(unread === undefined ? {} : { unread }),
+    ...(shared.length === 0 ? {} : { shared }),
   });
 }

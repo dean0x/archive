@@ -16,7 +16,8 @@ import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { readCache } from '../src/agents/cache.js';
+import { readCache, updateCache, writeCache } from '../src/agents/cache.js';
+import { placeLines } from '../src/install/agent-places.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { ProjectPlaces } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
@@ -638,6 +639,136 @@ describe('the scan of the Crush databases', () => {
 
     expect(report.refused).toEqual({ crush: 1 });
     expect(Object.keys(unwrap(readCache(p)).counts?.['crush'] ?? {})).not.toContain('refused');
+  });
+});
+
+describe('a database that another project used too', () => {
+  const OTHER = 'Invented words of the other project.';
+  let other: string;
+  let db: InventedCrush;
+  /** A session that starts later, in the same database. */
+  const later = (): void => {
+    db.session('later', START + 600);
+    db.message('later', 'user', [crushText('Invented later request.'), crushFinish('stop')]);
+  };
+
+  const bothNamed = (): void => void crushList(global, [ownEntry(), { path: other, data_dir: own() }]);
+  /** The other project starts with its own data folder, so Crush replaces its entry. */
+  const onlyOwnNamed = (): void => void crushList(global, [{ path: other, data_dir: join(other, '.crush') }, ownEntry()]);
+  const kept = (): number => unwrap(readCache(p)).shared?.length ?? 0;
+
+  beforeEach(() => {
+    other = join(outside, 'other');
+    mkdirSync(other);
+    db = database(own(), SESSION, OTHER);
+    bothNamed();
+  });
+
+  it('is not read after the other project has its own, with no old and no new session', async () => {
+    await run();
+    onlyOwnNamed();
+    later();
+
+    const report = await run();
+
+    expect([report.added, report.refused, refused()]).toEqual([0, { crush: 1 }, ['shared-before']]);
+    expect([stored(), stored('later'), everything().includes(OTHER)]).toEqual([false, false, false]);
+  });
+
+  it('is not read after the project moved too, and again after a further move', async () => {
+    await run();
+    for (const at of ['first', 'second']) {
+      const moved = `${p.root}-${at}`;
+      renameSync(p.root, moved);
+      p = unwrap(checkActiveProject(moved));
+      onlyOwnNamed();
+
+      await run();
+
+      expect([refused(), stored()]).toEqual([['shared-before'], false]);
+    }
+  });
+
+  it('is not read when a copy of it is put back in its place', async () => {
+    await run();
+    onlyOwnNamed();
+    const bytes = readFileSync(join(own(), 'crush.db'));
+    renameSync(join(own(), 'crush.db'), join(outside, 'away'));
+    writeFileSync(join(own(), 'crush.db'), bytes);
+    settle(join(own(), 'crush.db'));
+
+    expect(refused()).toEqual(['shared-before']);
+  });
+
+  it('leaves a database in another folder of the project as it is', async () => {
+    await run();
+    database(join(p.root, '.state'), 'later');
+    crushList(global, [{ path: p.root, data_dir: join(p.root, '.state') }]);
+
+    await run();
+
+    expect([stored(), stored('later')]).toEqual([false, true]);
+  });
+
+  it('is kept by a round with no session, and by a look at the known sessions', async () => {
+    rmSync(own(), { recursive: true });
+    inventedCrush(own());
+
+    unwrap(await scanAgents(p, { env: env(), runner: () => linearRunner, table: TABLE, knownOnly: true }));
+
+    expect(kept()).toBe(1);
+  });
+
+  it('is kept by the other writers of the cache, and one time', async () => {
+    await run();
+    unwrap(updateCache(p, present => ({ cache: { ...present, tried: 1 }, value: undefined })));
+    await run();
+
+    expect([kept(), unwrap(readCache(p)).tried]).toEqual([1, 1]);
+  });
+
+  it('keeps at most 200, and the oldest one goes first', () => {
+    const of = (at: number) => ({ path: at.toString(16).padStart(32, '0'), file: at.toString(16).padStart(32, '1') });
+    const change = { sessions: new Map(), folders: [], stamp: null, listed: new Set<string>() };
+    unwrap(writeCache(p, { ...change, shared: Array.from({ length: 200 }, (_, at) => of(at)) }));
+
+    unwrap(writeCache(p, { ...change, shared: [of(200)] }));
+
+    const shared = unwrap(readCache(p)).shared ?? [];
+    expect([shared.length, shared[0], shared.at(-1)]).toEqual([200, of(1), of(200)]);
+  });
+
+  it.each<readonly [string, () => void]>([
+    ['Git tracks it', () => {
+      onlyOwnNamed();
+      runGit(p.root, ['add', '--force', '.crush/crush.db']);
+    }],
+    ['Git gives no answer', () => {
+      onlyOwnNamed();
+      git.silent = true;
+    }],
+    ['the list can not be taken', () => void crushList(global, '{"projects": [')],
+  ])('keeps nothing of a database that is refused as %s', async (_name, arrange) => {
+    arrange();
+
+    await run();
+
+    expect(kept()).toBe(0);
+  });
+
+  it('says it in doctor, which writes nothing', async () => {
+    const row = TABLE.find(one => one.key === 'crush') as (typeof TABLE)[number];
+    const lines = () => placeLines(p, env(), homedir())(row).notes;
+    expect(lines()).toHaveLength(1);
+    expect(kept()).toBe(0);
+    await run();
+    onlyOwnNamed();
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(lines()).toEqual([
+      'The archive does not read the Crush sessions in .crush of the project folder: another project used this database before.',
+    ]);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
   });
 });
 

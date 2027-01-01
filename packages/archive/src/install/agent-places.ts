@@ -27,6 +27,7 @@ const WHY: Readonly<Record<Refusal, string>> = Object.freeze({
   outside: 'it is not in this project',
   tracked: 'Git tracks it',
   shared: 'more than one project uses it',
+  'shared-before': 'another project used this database before',
   linked: 'it is a link',
   'no-answer': 'Git or the disk gave no answer about it',
   unlisted: 'the project list of Crush does not name it for this project. Start Crush one time in the project',

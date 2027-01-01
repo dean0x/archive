@@ -14,6 +14,7 @@ import { isHomePath } from './table.js';
 export const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 export const MAX_CACHE_SESSIONS = 40_000;
 export const MAX_CACHE_FOLDERS = 1_000;
+export const MAX_SHARED_DATABASES = 200;
 const MAX_PATH_CHARS = 4_096;
 const MAX_TEXT_CHARS = 200;
 const MAX_NAME_CHARS = 255;
@@ -66,6 +67,12 @@ export interface AddCount {
   readonly bytes: number;
 }
 
+/** A database that another project used too, by keyed digests of its path and of its file. */
+export interface SharedDatabase {
+  readonly path: string;
+  readonly file: string;
+}
+
 /** What the last scan counted for one agent. It holds no name of a file. */
 export interface KeptCounts {
   /** The entry of the agent in the decision file at that scan, as text. */
@@ -96,6 +103,8 @@ export interface AgentsCache {
   readonly tried?: number;
   /** The counts of each agent that the last scan covered, by its key. */
   readonly counts?: Readonly<Record<string, KeptCounts>>;
+  /** The databases that are not read again, the oldest first. */
+  readonly shared?: readonly SharedDatabase[];
 }
 
 export const emptyCache = (): AgentsCache => ({ sessions: new Map(), folders: [], stamp: null });
@@ -144,6 +153,7 @@ const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check
 };
 
 const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: count, bytes: count });
+const isShared: Check = value => exact(value, { path: digest, file: digest });
 
 type RequiredCount = Exclude<keyof KeptCounts, 'startedElsewhere'>;
 
@@ -183,12 +193,14 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     'add?': isAddCount,
     'tried?': count,
     'counts?': isCounts,
+    'shared?': listOf(isShared, MAX_SHARED_DATABASES),
   })) return undefined;
   const file = json.value;
   const unread = file['unread'] as number | undefined;
   const add = file['add'] as AddCount | undefined;
   const tried = file['tried'] as number | undefined;
   const counts = file['counts'] as AgentsCache['counts'];
+  const shared = file['shared'] as AgentsCache['shared'];
   return {
     sessions: new Map(Object.entries(file['sessions'] as Readonly<Record<string, CacheEntry>>)),
     folders: file['folders'] as readonly string[],
@@ -197,6 +209,7 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     ...(add === undefined ? {} : { add }),
     ...(tried === undefined ? {} : { tried }),
     ...(counts === undefined ? {} : { counts }),
+    ...(shared === undefined ? {} : { shared }),
   };
 }
 

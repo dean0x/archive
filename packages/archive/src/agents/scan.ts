@@ -21,7 +21,7 @@ import { readTombstones } from '../store/tombstones.js';
 import { MAX_GROUP_BYTES, MAX_GROUP_EVENTS, MAX_GROUP_SESSIONS, isFatal, writeGroup } from '../store/writer.js';
 import type { BatchResult, CaptureOptions } from '../store/writer.js';
 import { MAX_CACHE_FOLDERS, readCache, writeCache } from './cache.js';
-import type { CacheEntry, KeptCounts } from './cache.js';
+import type { CacheEntry, KeptCounts, SharedDatabase } from './cache.js';
 import { coverText } from './decision-read.js';
 import { coveredAgent, decide, readDecision } from './decision.js';
 import type { FormSource } from './form.js';
@@ -935,10 +935,12 @@ const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof cou
  */
 function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
   readonly limited: boolean; readonly failed: ReadonlySet<Agent>; readonly refused: Readonly<Record<string, number>>;
+  readonly shared: readonly SharedDatabase[];
 } {
   let limited = false;
   const failed = new Set<Agent>();
   const refused: Record<string, number> = {};
+  const shared: SharedDatabase[] = [];
   const fail = (agent: Agent, code: ErrorCode): void => {
     log(round, code);
     limited = true;
@@ -950,6 +952,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
       fail(agent, own.error.code);
       continue;
     }
+    shared.push(...own?.value.shared ?? []);
     const listing = agent.reader.list(own?.value.places ?? agent.places, limits);
     if (own !== undefined && own.value.refused.length > 0) refused[agent.reader.agent] = own.value.refused.length;
     if (!listing.ok) {
@@ -969,7 +972,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
       round.listed.set(key, { agent, session, key, sig, partial });
     }
   }
-  return { limited, failed, refused };
+  return { limited, failed, refused, shared };
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
@@ -1004,6 +1007,14 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   };
   const reached = new Set<ScanLimit>();
   const lists = list(round, agents, limits.list);
+  // Kept at once, so that a round that reads nothing or ends early keeps them too.
+  if (lists.shared.length > 0) {
+    if (!current()) return err('NOT_ACTIVE');
+    const marked = writeCache(p, {
+      sessions: new Map(), folders: [], stamp: null, listed: new Set(), shared: lists.shared,
+    }, options);
+    if (!marked.ok) return marked;
+  }
   if (lists.limited) reached.add('listing');
   if (work.value.limited) reached.add('folders');
 
