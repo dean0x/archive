@@ -3,14 +3,18 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createScratch } from './helpers/agent-scratch.js';
-import { probePrograms } from './helpers/probe-programs.js';
+import { OPENCODE_GOOSE, probePrograms } from './helpers/probe-programs.js';
+import type { ProgramName } from './helpers/probe-programs.js';
 
 const FILES = [
   'oc1/node_modules/opencode-darwin-arm64/bin/opencode', 'oc2/node_modules/@opencode/cli-darwin-arm64/bin/opencode',
   'goose/goose',
 ] as const;
+const LATER_FILES = [
+  'cline/node_modules/@cline/cli-darwin-arm64/bin/cline', 'crush/crush_1.2.1_Darwin_arm64/crush', 'aider/bin/aider',
+] as const;
 
-describe('the programs of a probe of OpenCode and Goose', () => {
+describe('the programs of a probe', () => {
   let folder = '';
   beforeEach(() => {
     folder = realpathSync(mkdtempSync(join(tmpdir(), 'archive-programs-')));
@@ -25,9 +29,9 @@ describe('the programs of a probe of OpenCode and Goose', () => {
       chmodSync(join(folder, file), 0o700);
     }
   };
-  const refusal = (env: NodeJS.ProcessEnv): string => {
+  const refusal = (env: NodeJS.ProcessEnv, names: readonly ProgramName[] = OPENCODE_GOOSE): string => {
     try {
-      probePrograms(env);
+      probePrograms(names, env);
     } catch (error) {
       return (error as Error).message;
     }
@@ -35,16 +39,33 @@ describe('the programs of a probe of OpenCode and Goose', () => {
   };
   const from = (value: string): string => refusal({ ARCHIVE_PROOF_DIR: value });
 
-  it('gives the three programs of the folder that the variable names', () => {
+  it('gives the programs that a probe names, at their places in the folder of the variable', () => {
     invent(...FILES);
 
-    expect(probePrograms({ ARCHIVE_PROOF_DIR: folder })).toEqual({
+    expect(probePrograms(OPENCODE_GOOSE, { ARCHIVE_PROOF_DIR: folder })).toEqual({
       folder, opencode1: join(folder, FILES[0]), opencode2: join(folder, FILES[1]), goose: join(folder, FILES[2]),
     });
   });
 
+  it('gives Cline, Crush and Aider, with no program of OpenCode or Goose there', () => {
+    invent(...LATER_FILES);
+
+    expect(probePrograms(['cline', 'crush', 'aider'], { ARCHIVE_PROOF_DIR: folder })).toEqual({
+      folder, cline: join(folder, LATER_FILES[0]), crush: join(folder, LATER_FILES[1]),
+      aider: join(folder, LATER_FILES[2]),
+    });
+  });
+
+  it('asks for no program that the probe does not name', () => {
+    invent(LATER_FILES[1]);
+
+    expect(Object.keys(probePrograms(['crush'], { ARCHIVE_PROOF_DIR: folder }))).toEqual(['folder', 'crush']);
+    expect(refusal({ ARCHIVE_PROOF_DIR: folder }, ['aider', 'crush']))
+      .toBe(`ARCHIVE_PROOF_DIR has no program file at: ${LATER_FILES[2]}`);
+  });
+
   it('says in one line that the variable is missing, also for an empty one', () => {
-    const line = 'Set ARCHIVE_PROOF_DIR to the folder that holds the OpenCode and Goose programs.';
+    const line = 'Set ARCHIVE_PROOF_DIR to the folder that holds the programs of the probe.';
 
     expect([refusal({}), from('')]).toEqual([line, line]);
   });
@@ -76,7 +97,7 @@ describe('the programs of a probe of OpenCode and Goose', () => {
 });
 
 describe('the programs that a run left', () => {
-  // `ps` gives the full path of a program on macOS only. The probe of OpenCode and Goose uses macOS programs.
+  // `ps` gives the full path of a program on macOS only. The probes use macOS programs.
   it.skipIf(process.platform !== 'darwin')('lists a process of a program below the named folder, which is not below the scratch folder', async () => {
     const scratch = createScratch('invented-left');
     const running = scratch.start('/bin/sleep', ['20'], { env: scratch.env({}), cwd: scratch.work, timeoutMs: 30_000 });

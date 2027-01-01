@@ -1,27 +1,20 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { leaveMachine, setUpEntries } from '../../../archive/src/install/agent-entries.js';
 import type { EntryOutcome } from '../../../archive/src/install/agent-entries.js';
-import { activeBin } from '../../../../tests/helpers/active-bin.js';
-import { activeTable } from '../../../../tests/helpers/agent-server.js';
-import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
-import type { Running, Scratch } from '../../../../tests/helpers/agent-scratch.js';
-import { OTHER_ID, PROJECT_ID, unwrap } from '../../../../tests/helpers/archive-project.js';
-import { waitFor } from '../../../../tests/helpers/built-bin.js';
-import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
-import type { FakeModel, ModelCall, ModelRequest, Reply } from '../../../../tests/helpers/fake-model.js';
+import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import {
-  OPENCODE_MODEL, OPENCODE_SWITCHES, START_LIMIT_MS, expectNormalEnds, gooseVariables, openCodeSettings, probePrograms,
-  shellCall, startsOf,
+  OPENCODE_GOOSE, OPENCODE_MODEL, OPENCODE_SWITCHES, START_LIMIT_MS, expectNormalEnds, gooseVariables, openCodeSettings,
 } from '../../../../tests/helpers/probe-programs.js';
-import type { ProgramName, Programs } from '../../../../tests/helpers/probe-programs.js';
 import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
-import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
-import type { Shop } from '../../../../tests/helpers/probe-shop.js';
+import {
+  FIFTH_ID, FOURTH_ID, THIRD_ID, VERSION_TEST, WAY_TEST, addEntry, addedText, count, leave, limitOf, lineChange,
+  newMachine, read, runTests, textOf, wakeRuns, wakeTests,
+} from '../../../../tests/helpers/probe-shop.js';
+import type { Machine, Program, Runs, Shops } from '../../../../tests/helpers/probe-shop.js';
+import { OTHER_ID, PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
 
 // Opt-in probes of the real OpenCode 1.x, OpenCode 2.x and Goose with our MCP server. They run only with
 // ARCHIVE_PROOF=1, after `npm run build`. They install nothing: they take the programs from the folder that
@@ -33,37 +26,14 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const V1 = '1.19.6';
 const V2 = '2.7.0';
 const GOOSE = '1.64.0';
-/** A worker makes a full scan at most one time in 60 seconds, so the last turn of a run can wait that long. */
-const STORED_MS = 90_000;
-/** The most time of the runs of one suite: each start has its limit, and there are two waits for the store. */
-const limitOf = (starts: number): number => starts * START_LIMIT_MS + 2 * STORED_MS + 30_000;
-const THIRD_ID = '12345678-1234-4234-8234-123456789fed';
-const FOURTH_ID = '12345678-1234-4234-8234-123456789cba';
-const FIFTH_ID = '12345678-1234-4234-8234-123456789aaa';
-const QUERY = 'invented migration';
-const RED = 'Invented answer of the first run.';
-const GREEN = 'Invented answer with no call.';
-const BEFORE = 'Invented answer before the stop.';
-const AFTER = 'Invented answer after the stop.';
-const MOVED = 'Invented answer of a moved home.';
-/** The last answer of each run that has to reach the store of its project. */
-const LAST = [['red', RED], ['green', GREEN], ['blue', BEFORE], ['blue', AFTER]] as const;
 
 const ONE_SUITE = `opencode ${V1} with the archive server`;
 const TWO_SUITE = `opencode ${V2} with the archive server`;
 const GOOSE_SUITE = `goose ${GOOSE} with the archive server`;
-const VERSION_TEST = 'runs the version that its results name';
 const ENTRY_TEST = 'keeps each byte of the settings file outside our entry, and starts our server from it';
 const GOOSE_ENTRY_TEST = 'gets our plugin file, starts our server from it, and keeps each value of config.yaml';
-const TWO_TEST = 'gives each of two projects its own store';
-const STOP_TEST = 'is stopped in the middle of a reply, and starts again in the same project';
-const MOVED_TEST = 'stores a run with a moved home, whose variable the program gives our server';
-const WAY_TEST = 'sends the model the lessons at the start or with the first search, and no text of another project';
-const LAST_TESTS = LAST.map(([name, text]) => `stores the last turn of each run in ${name}: ${text}`);
 
 /** The tests of this file that prove a check of each agent. Their reader probe proves the other checks. */
-const wakeTests = (suite: string, entry: string): readonly string[] =>
-  inSuite(suite, VERSION_TEST, entry, TWO_TEST, STOP_TEST, MOVED_TEST, ...LAST_TESTS);
 const CLAIMS: readonly AgentClaim[] = [{
   agent: 'opencode', version: V2, signedIn: false,
   checks: {
@@ -77,204 +47,13 @@ const CLAIMS: readonly AgentClaim[] = [{
 startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 
-type Agent = 'opencode' | 'goose';
-
-interface Program {
-  readonly name: ProgramName;
-  /** The words of one headless run. */
-  readonly headless: (prompt: string) => readonly string[];
-}
-
-/** The scratch machine of one suite. */
-interface Machine {
-  readonly programs: Programs;
-  readonly scratch: Scratch;
-  readonly model: FakeModel;
-  readonly starts: ReturnType<typeof startsOf>;
-  /** The copy of the built bin in which the agent is active. */
-  readonly bin: string;
-  /** A new project on the machine list of a home folder. */
-  readonly project: (name: string, id: string, home: string) => Shop;
-  readonly close: () => Promise<void>;
-}
-
-async function newMachine(label: string, agent: Agent): Promise<Machine> {
-  const programs = probePrograms();
-  const scratch = createScratch(label);
-  const model = await startFakeModel('Invented side answer.');
-  const made: Shop[] = [];
-  return {
-    programs, scratch, model, starts: startsOf(scratch),
-    bin: activeBin(scratch.folder('home', 'bin'), agent),
-    project(name, id, home) {
-      const each = shop(name, id, home, agent);
-      made.push(each);
-      return each;
-    },
-    async close() {
-      scratch.close();
-      await model.close();
-      for (const each of made) rmSync(each.p.root, { recursive: true, force: true });
-      expect(scratch.leftPrograms(programs.folder)).toEqual([]);
-    },
-  };
-}
-
-const entryOptions = (agent: Agent, env: NodeJS.ProcessEnv, bin: string) =>
-  ({ env, source: { node: process.execPath, entry: bin }, table: activeTable(null, [agent]) });
-
-/** Add our entry as `init` does. */
-const addEntry = (at: Shop, agent: Agent, env: NodeJS.ProcessEnv, bin: string): readonly EntryOutcome[] =>
-  unwrap(setUpEntries(at.p, { ...entryOptions(agent, env, bin), noWait: true, putBack: true }));
-
-/** Take each project off its machine as `uninstall` does. The last one takes the entry with it. */
-const leave = (shops: readonly Shop[], agent: Agent, env: NodeJS.ProcessEnv, bin: string): readonly string[] =>
-  shops.flatMap(at => unwrap(leaveMachine(at.p, entryOptions(agent, env, bin))));
-
-interface Shops {
-  readonly red: Shop;
-  readonly blue: Shop;
-  readonly green: Shop;
-  /** The project of the run with a moved home: the worker of a project keeps the variables of its start. */
-  readonly white: Shop;
-}
-
-const offered = (request: ModelRequest | undefined): readonly string[] =>
-  ((request?.body['tools'] ?? []) as { name?: string; function?: { name?: string } }[])
-    .map(tool => tool.function?.name ?? tool.name ?? '');
-const listsTools = (request: ModelRequest): boolean => offered(request).length > 0;
-
-/**
- * The call of our search, by the name that the program offers. OpenCode 2.x shows the tools of a server only inside
- * its tool `execute`. That this script form calls it is read from the sources.
- */
-function searchCall(tools: readonly string[], id: string): ModelCall {
-  const own = tools.find(name => name.includes(NAMES.mcpServer) && name.endsWith('search'));
-  return own === undefined
-    ? { id, name: 'execute', args: JSON.stringify({ code: `return await tools["${NAMES.mcpServer}"].search({ query: '${QUERY}' });` }) }
-    : { id, name: own, args: JSON.stringify({ query: QUERY }) };
-}
-
-/** A reply that searches. It reads the tool names from the request that it answers. */
-const searches = (model: FakeModel, id: string): Reply => ({
-  get calls() {
-    return [searchCall(offered(model.requests.findLast(listsTools)), id)];
-  },
-});
-
-/** How often the last request holds the fact and the note of red, then of blue. */
-const holds = (request: ModelRequest | undefined, { red, blue }: Shops): readonly boolean[] => {
-  const text = textOf(request);
-  return [red.fact, red.note, blue.fact, blue.note].map(part => count(text, part) > 0);
-};
-const says = (p: ProjectRef, words: string): boolean => stored(p).some(text => text.includes(words));
-
-interface Runs {
-  /** The requests with tools of the first run in red. */
-  readonly first: readonly ModelRequest[];
-  /** What the request after the search holds, in red and then in blue. */
-  readonly served: readonly (readonly boolean[])[];
-  /** The signal that ended the stopped run, and whether the test sent it. */
-  readonly stopped: readonly [NodeJS.Signals | null, boolean];
-  readonly movedStored: boolean;
-}
-
-/** One run with a moved home, one with a search, one with no call, one that is stopped and one after it. */
-async function wakeRuns(
-  { programs, scratch, model, starts }: Machine, program: Program, shops: Shops, env: NodeJS.ProcessEnv,
-  movedEnv: NodeJS.ProcessEnv,
-): Promise<Runs> {
-  const file = programs[program.name];
-  const headless = (at: Shop, prompt: string, over: NodeJS.ProcessEnv = env) =>
-    starts.run(file, program.headless(prompt), over, at.p.root);
-  const { red, blue, green, white } = shops;
-
-  model.next({ text: MOVED });
-  await headless(white, 'Invented prompt of a moved home.', movedEnv);
-
-  model.next(searches(model, 'call_red'), { text: RED });
-  const before = model.requests.length;
-  await headless(red, 'Invented prompt one.');
-  const first = model.requests.slice(before).filter(listsTools);
-
-  // No tool call, so only the start and the end of the server can wake the reader for this turn.
-  model.next({ text: GREEN });
-  await headless(green, 'Invented prompt with no call.');
-
-  // The stop comes while the reply after the call is on its way, so the words before the call are the last whole ones.
-  let running: Running | undefined;
-  let byTest = false;
-  model.next(
-    { text: BEFORE, calls: [shellCall(program.name, 'call_echo', 'echo invented')] },
-    {
-      text: 'Invented answer that the stop cuts.',
-      midway: async () => {
-        byTest = true;
-        running?.kill();
-      },
-    },
-  );
-  running = scratch.start(file, program.headless('Invented prompt three.'),
-    { env, cwd: blue.p.root, timeoutMs: START_LIMIT_MS });
-  running.child.stdin?.end();
-  const { signal } = await running.exit;
-
-  model.next(searches(model, 'call_blue'), { text: AFTER });
-  await headless(blue, 'Invented prompt four.');
-  const served = [holds(first[1], shops), holds(model.requests.findLast(listsTools), shops)];
-
-  await waitFor(() => LAST.every(([name, text]) => says(shops[name].p, text)), STORED_MS);
-  await waitFor(() => says(white.p, MOVED), STORED_MS);
-  return { first, served, stopped: [signal, byTest], movedStored: says(white.p, MOVED) };
-}
-
-/** The tests of the runs that are the same for each program. */
-function runTests(suite: string, made: () => { readonly shops: Shops; readonly runs: Runs }): void {
-  it(TWO_TEST, () => {
-    const { shops: { red, blue, green }, runs } = made();
-    expect(runs.served).toEqual([[true, true, false, false], [false, false, true, true]]);
-    expect([says(red.p, GREEN), says(red.p, AFTER), says(blue.p, RED), says(green.p, RED)])
-      .toEqual([false, false, false, false]);
-  });
-
-  it(STOP_TEST, () => {
-    expect(made().runs.stopped).toEqual(['SIGKILL', true]);
-  });
-
-  it.each(LAST)('stores the last turn of each run in %s: %s', (name, text) => {
-    expect(stored(made().shops[name].p)).toContainEqual(expect.stringContaining(text));
-  });
-
-  it(MOVED_TEST, () => {
-    expect(made().runs.movedStored).toBe(true);
-  });
-
-  it(WAY_TEST, () => {
-    const { shops: { red, blue, green }, runs: { first } } = made();
-    const [start, searched] = first;
-    const where = count(textOf(start), red.note) > 0 ? 'at the start'
-      : count(textOf(searched), red.note) > 0 ? 'with the first search' : 'not at all';
-    process.stdout.write(`lessons of ${suite}: ${where}\n`);
-    expect(where).not.toBe('not at all');
-    const others = [blue.fact, blue.note, green.fact, green.note];
-    expect(first.flatMap(request => others.filter(part => count(textOf(request), part) > 0))).toEqual([]);
-  });
-}
-
-const read = (file: string): string => readFileSync(file, 'utf8');
-
-/** The one text that was put into `before` to give `after`, or undefined when more than that changed. */
-function addedText(before: string, after: string): string | undefined {
-  let same = 0;
-  while (same < before.length && before[same] === after[same]) same += 1;
-  const size = after.length - before.length;
-  return size > 0 && after.slice(0, same) + after.slice(same + size) === before ? after.slice(same, same + size) : undefined;
-}
+type Made = Machine<(typeof OPENCODE_GOOSE)[number]>;
+type OpenCode = 'opencode1' | 'opencode2';
 
 const other = { type: 'local', command: ['/usr/bin/true'] };
 
 /** A settings file of a person for one OpenCode line, with comments and one other server. */
-const personalSettings = (program: 'opencode1' | 'opencode2', url: string): string => [
+const personalSettings = (program: OpenCode, url: string): string => [
   '// An invented comment of the person.',
   '{',
   '  "$schema": "https://opencode.ai/config.json",',
@@ -295,11 +74,11 @@ function settingsWith(scratch: Scratch, name: string, mcp: unknown): { readonly 
   return { folder, file };
 }
 
-function openCodeSuite(suite: string, program: Program & { name: 'opencode1' | 'opencode2' }, version: string): void {
+function openCodeSuite(suite: string, program: Program<OpenCode>, version: string): void {
   const two = program.name === 'opencode2';
 
   describe.runIf(ACTIVE)(suite, () => {
-    let machine: Machine;
+    let machine: Made;
     let shops: Shops;
     let runs: Runs;
     let added: readonly EntryOutcome[] = [];
@@ -312,7 +91,7 @@ function openCodeSuite(suite: string, program: Program & { name: 'opencode1' | '
     const refusal = { before: '', after: '' };
 
     beforeAll(async () => {
-      machine = await newMachine(`${program.name}-server`, 'opencode');
+      machine = await newMachine(`${program.name}-server`, 'opencode', OPENCODE_GOOSE);
       const { programs, scratch, model, starts, bin, project } = machine;
       const file = programs[program.name];
       const env = scratch.env(OPENCODE_SWITCHES);
@@ -409,21 +188,8 @@ openCodeSuite(TWO_SUITE, {
   name: 'opencode2', headless: prompt => ['run', '--standalone', '--model', OPENCODE_MODEL, prompt],
 }, V2);
 
-/** The lines of `config.yaml` that went and that came. Goose writes one value on each line. */
-function lineChange(before: string, after: string): Readonly<Record<'gone' | 'added', readonly string[]>> {
-  const gone = before.split('\n').filter(line => line.trim() !== '');
-  const added = after.split('\n').filter(line => {
-    if (line.trim() === '') return false;
-    const at = gone.indexOf(line);
-    if (at < 0) return true;
-    gone.splice(at, 1);
-    return false;
-  });
-  return { gone, added };
-}
-
 describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
-  let machine: Machine;
+  let machine: Made;
   let shops: Shops;
   let runs: Runs;
   let added: readonly EntryOutcome[] = [];
@@ -438,7 +204,7 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
   const refusal = { before: '', after: '', folder: false };
 
   beforeAll(async () => {
-    machine = await newMachine('goose-server', 'goose');
+    machine = await newMachine('goose-server', 'goose', OPENCODE_GOOSE);
     const { programs, scratch, model, starts, bin, project } = machine;
     const variables = gooseVariables(model.url);
     const env = scratch.env(variables);

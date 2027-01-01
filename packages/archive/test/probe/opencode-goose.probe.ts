@@ -1,35 +1,24 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
-import { linearRunner } from '../../../../tests/helpers/agent-session.js';
-import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { unwrap } from '../../../../tests/helpers/archive-project.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
-import { silentWays, someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { silentWays } from '../../../../tests/helpers/probe-controls.js';
 import {
-  OPENCODE_MODEL, OPENCODE_SWITCHES, expectNormalEnds, gooseVariables, openCodeSettings, probePrograms, readCall, shellCall,
-  startsOf,
+  OPENCODE_GOOSE, OPENCODE_MODEL, OPENCODE_SWITCHES, expectNormalEnds, gooseVariables, openCodeSettings, probePrograms,
+  readCall, shellCall, startsOf,
 } from '../../../../tests/helpers/probe-programs.js';
-import type { ProgramName, Programs } from '../../../../tests/helpers/probe-programs.js';
+import type { Programs, ToolProgram } from '../../../../tests/helpers/probe-programs.js';
+import {
+  closeRun, databaseFacts, expectFailedCall, expectOnlyNew, expectUnchanged, filesOfDatabase, holding, ingestAll, kept,
+  marksOf, newProject, readFresh, removeProjects, sessionsIn, times, written,
+} from '../../../../tests/helpers/probe-reads.js';
+import type { Place, Read } from '../../../../tests/helpers/probe-reads.js';
 import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
-import { storedEvents } from '../../../../tests/helpers/session-capture.js';
-import { ingestSession } from '../../src/agents/ingest.js';
-import { AGENT_READERS, LIST_LIMITS } from '../../src/agents/readers.js';
-import type { AgentReader } from '../../src/agents/readers.js';
-import { AGENT_TABLE, sessionPlaces } from '../../src/agents/table.js';
-import type { AgentRow } from '../../src/agents/table.js';
-import { checkActiveProject } from '../../src/project.js';
-import { readSideFile } from '../../src/store/agent-file.js';
-import { findHeader } from '../../src/store/headers.js';
-import { pathsForHeader } from '../../src/store/paths.js';
-import { repairAtStart } from '../../src/store/repair.js';
-import { readState } from '../../src/store/state.js';
 
 // An opt-in probe of the real OpenCode 1.x, OpenCode 2.x and Goose. It runs only with ARCHIVE_PROOF=1. It installs
 // nothing: it takes the programs from the folder that ARCHIVE_PROOF_DIR names. It runs invented sessions against a model
@@ -106,91 +95,9 @@ const CLAIMS: readonly AgentClaim[] = [{
 }];
 startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
+afterAll(removeProjects);
 
-interface Place {
-  readonly agent: 'opencode' | 'goose';
-  /** The environment of the program, which also says where its database is. */
-  readonly env: NodeJS.ProcessEnv;
-}
-
-/** The sessions of the database of an agent, as the table and its reader list them. */
-function sessionsIn({ agent, env }: Place) {
-  const row = AGENT_TABLE.find(one => one.key === agent) as AgentRow;
-  const reader = AGENT_READERS.find(one => one.agent === agent) as AgentReader;
-  const places = unwrap(sessionPlaces(row, env)) ?? [];
-  return { reader, database: places[0] ?? '', sessions: unwrap(reader.list(places, LIST_LIMITS)).sessions };
-}
-
-/** What the store holds of one session after an ingest, and what the reader says of its origin. */
-interface Read {
-  readonly nativeId: string;
-  readonly copyOf: string | null;
-  readonly unnamedParent: boolean;
-  readonly events: readonly ArchiveEvent[];
-  readonly unknown: readonly unknown[];
-  /** The mark and the text of each stored prompt. */
-  readonly marks: readonly (readonly [mark: string, text: string])[];
-}
-
-const roots: string[] = [];
-function newProject(): ProjectRef {
-  const project = unwrap(checkActiveProject(initializedRoot()));
-  unwrap(repairAtStart(project));
-  roots.push(project.root);
-  return project;
-}
-afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
-});
-
-function storedOf(project: ProjectRef, id: SessionId): Pick<Read, 'events' | 'unknown' | 'marks'> {
-  const header = findHeader(project, id);
-  // A copy with no row of its own gets no session.
-  if (!header.ok && header.error.code === 'NOT_FOUND') return { events: [], unknown: [], marks: [] };
-  const side = unwrap(readSideFile(project, unwrap(pathsForHeader(unwrap(header)))));
-  if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
-  const events = storedEvents(project, id);
-  const marks = side.side.prompts.map(([seq, , mark]) =>
-    [mark, events.find(event => event.seq === seq)?.text ?? ''] as const);
-  return { events, unknown: side.side.unknown, marks };
-}
-
-/** Each session of the database, the oldest first, taken into the store of a project. */
-async function ingestAll(project: ProjectRef, place: Place): Promise<readonly Read[]> {
-  const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-  const { reader, sessions } = sessionsIn(place);
-  const headed = sessions.map(session => ({ session, head: unwrap(reader.head(session, key)) }))
-    .toSorted((a, b) => a.head.startedAt.localeCompare(b.head.startedAt));
-  const reads: Read[] = [];
-  for (const { session, head } of headed) {
-    const source = unwrap(reader.source(session, key));
-    const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
-    reads.push({
-      nativeId: head.nativeId, copyOf: source.session.copyOf?.nativeId ?? null, unnamedParent: head.unnamedParent === true,
-      ...storedOf(project, made.sessionId),
-    });
-  }
-  return reads;
-}
-
-/** A read into a new project, and a search in all files of that store. */
-async function readFresh(place: Place) {
-  const project = newProject();
-  const reads = await ingestAll(project, place);
-  return { reads, holds: (needle: string) => someFileHolds(project.root, needle) };
-}
-
-/** Run a read at its moment between two runs. Each test that asks for it gets its result, or its error. */
-async function kept<T>(read: () => Promise<T>): Promise<() => T> {
-  try {
-    const value = await read();
-    return () => value;
-  } catch (error) {
-    return () => {
-      throw error;
-    };
-  }
-}
+type Made = Programs<(typeof OPENCODE_GOOSE)[number]>;
 
 /** The most chunks that a look at the rows of one session takes. */
 const MAX_CHUNKS = 100;
@@ -211,20 +118,8 @@ function rowIds(place: Place, nativeId: string): readonly string[] {
   throw new Error('the session has too many chunks');
 }
 
-/** How many events of these sessions hold a text. `opencode run` of 1.x puts quotes around its message. */
-const times = (reads: readonly Read[], text: string): number =>
-  reads.flatMap(read => read.events).filter(event => event.text.includes(text)).length;
-const holding = (reads: readonly Read[], text: string): Read => {
-  const found = reads.find(read => times([read], text) > 0);
-  if (found === undefined) throw new Error(`no session with ${text}`);
-  return found;
-};
-const marksOf = (reads: readonly Read[]): readonly (readonly string[])[] => reads
-  .map(read => read.marks.map(([mark, text]) => `${mark} ${PROMPTS.find(prompt => text.includes(prompt)) ?? text}`))
-  .filter(marks => marks.length > 0);
-
 /** The calls of the first run: a key file, a `.env` file, and a file that is not there, so that one call fails. */
-const firstCalls = (program: ProgramName, work: string): readonly ModelCall[] => [
+const firstCalls = (program: ToolProgram, work: string): readonly ModelCall[] => [
   readCall(program, 'call_pem', join(work, 'shop.pem')),
   shellCall(program, 'call_env', 'cat .env'),
   readCall(program, 'call_gone', join(work, ABSENT)),
@@ -243,39 +138,8 @@ function openCodeEnv(scratch: Scratch, url: string, program: 'opencode1' | 'open
   return scratch.env({ ...OPENCODE_SWITCHES, XDG_CONFIG_HOME: join(folder, '..') });
 }
 
-/** The files that hold the rows of a database. */
-const filesOf = (database: string): readonly string[] => [database, `${database}-wal`];
-const bytesOf = (file: string): Buffer => (existsSync(file) ? readFileSync(file) : Buffer.alloc(0));
-/** What the program wrote into its database, as one text. */
-const written = (database: string): string => filesOf(database).map(file => bytesOf(file).toString('latin1')).join('');
-const digests = (database: string): readonly (readonly [number, string])[] => filesOf(database).map(file => {
-  const bytes = bytesOf(file);
-  return [bytes.length, createHash('sha256').update(bytes).digest('hex')] as const;
-});
-
 /** The tables whose rows the reader finds by the id of their session. */
 const BY_SESSION = ['message', 'part', 'session_message', 'session_part'];
-
-/** The journal mode, the columns of the reader that are not there, and the tables with no index on the session id. */
-function databaseFacts(database: string, tables: readonly string[]) {
-  const db = new DatabaseSync(database, { readOnly: true });
-  try {
-    const names = (sql: string, of: string): string[] => db.prepare(sql).all(of).map(row => String(row['name']));
-    const indexed = (table: string): boolean => names('SELECT name FROM pragma_index_list(?)', table)
-      .some(index => names('SELECT name FROM pragma_index_info(?) WHERE seqno = 0', index)[0] === 'session_id');
-    return {
-      journal: db.prepare('PRAGMA journal_mode').get()?.['journal_mode'],
-      missing: tables.flatMap(table => {
-        const there = new Set(names('SELECT name FROM pragma_table_xinfo(?)', table));
-        return (asked.get(table) ?? ['no table of the reader']).filter(column => !there.has(column))
-          .map(column => `${table}.${column}`);
-      }),
-      unindexed: tables.filter(table => BY_SESSION.includes(table) && !indexed(table)),
-    };
-  } finally {
-    db.close();
-  }
-}
 
 /** The names of the tables that the reader of this agent asks now. */
 function tablesOfReader(place: Place): readonly string[] {
@@ -284,41 +148,15 @@ function tablesOfReader(place: Place): readonly string[] {
   return [...asked.keys()];
 }
 
+const factsOf = (place: Place, tables: readonly string[]) =>
+  databaseFacts(sessionsIn(place).database, asked, tables, BY_SESSION);
+
 /** A read changes nothing while no program is at work. */
-async function expectUnchanged(place: Place, scratch: Scratch, programs: Programs): Promise<void> {
-  const { database } = sessionsIn(place);
-  expect(scratch.leftPrograms(programs.folder)).toEqual([]);
-  const before = digests(database);
-  const { reads } = await readFresh(place);
-  expect(reads.length).toBeGreaterThan(0);
-  expect(digests(database)).toEqual(before);
-}
-
-/** The events of the second read hold those of the first one as they were, and then only the new message. */
-function expectOnlyNew(first: Read, second: Read, added: readonly string[], old: readonly string[]): void {
-  expect(first.events.length).toBeGreaterThan(0);
-  expect(second.events.slice(0, first.events.length)).toEqual(first.events);
-  const text = second.events.slice(first.events.length).map(event => event.text).join('\n');
-  expect([...added, ...old].map(part => text.includes(part))).toEqual([...added.map(() => true), ...old.map(() => false)]);
-}
-
-/** A failed call is stored with its result, as a call that worked is. */
-function expectFailedCall(reads: readonly Read[]): void {
-  const events = reads.flatMap(read => read.events);
-  const call = events.find(event => event.kind === 'tool_use' && event.text.includes(ABSENT));
-  expect(call).toBeDefined();
-  expect(events.filter(event => event.kind === 'tool_result' && event.tool_use_id === call?.tool_use_id)).toHaveLength(1);
-}
-
-async function stop(scratch: Scratch | undefined, model: FakeModel | undefined, programs: Programs | undefined): Promise<void> {
-  scratch?.close();
-  await model?.close();
-  await new Promise(done => setTimeout(done, 300));
-  expect(programs === undefined ? [] : scratch?.leftPrograms(programs.folder) ?? []).toEqual([]);
-}
+const databaseUnchanged = (place: Place, scratch: Scratch, programs: Made): Promise<void> =>
+  expectUnchanged(place, filesOfDatabase(sessionsIn(place).database), scratch, programs.folder);
 
 describe.runIf(ACTIVE)(ONE_SUITE, () => {
-  let programs: Programs;
+  let programs: Made;
   let scratch: Scratch;
   let model: FakeModel;
   let starts: ReturnType<typeof startsOf>;
@@ -330,7 +168,7 @@ describe.runIf(ACTIVE)(ONE_SUITE, () => {
   let forked: () => readonly Read[];
 
   beforeAll(async () => {
-    programs = probePrograms();
+    programs = probePrograms(OPENCODE_GOOSE);
     scratch = createScratch('opencode1-reader');
     model = await startFakeModel();
     starts = startsOf(scratch);
@@ -353,7 +191,7 @@ describe.runIf(ACTIVE)(ONE_SUITE, () => {
     forked = await kept(() => ingestAll(project, place));
   }, 600_000);
 
-  afterAll(() => stop(scratch, model, programs));
+  afterAll(() => closeRun(scratch, model, programs?.folder));
 
   it('ends each run normally and takes each reply of the model server', () => {
     expectNormalEnds(starts.ended);
@@ -368,7 +206,7 @@ describe.runIf(ACTIVE)(ONE_SUITE, () => {
   it(DATABASE_TEST, () => {
     const tables = ['session', 'message', 'part', 'event_sequence'];
     expect(tablesOfReader(place)).toEqual(expect.arrayContaining(tables));
-    expect(databaseFacts(sessionsIn(place).database, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
+    expect(factsOf(place, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
   });
 
   // The names of the tools and of their fields are read from the sources.
@@ -379,13 +217,13 @@ describe.runIf(ACTIVE)(ONE_SUITE, () => {
     const { reads, holds } = whole();
     expect(reads.map(read => read.unknown)).toEqual(reads.map(() => []));
     for (const text of [FIRST, NOTE, ANSWER_ONE, SECOND, ANSWER_TWO]) expect([text, times(reads, text)]).toEqual([text, 1]);
-    expectFailedCall(reads);
+    expectFailedCall(reads, ABSENT);
     expect([holds(FIRST), holds(ENV_VALUE), holds(PEM_VALUE)]).toEqual([true, false, false]);
   });
 
   // `run` writes its three denials on a new session, and a fork does not copy them. Both are read from the sources.
   it(TYPED_TEST, () => {
-    expect(marksOf(forked())).toEqual([
+    expect(marksOf(forked(), PROMPTS)).toEqual([
       [`no ${FIRST}`, `no ${SECOND}`],
       [`first ${FIRST}`, `later ${SECOND}`, `later ${FORKED}`],
     ]);
@@ -406,11 +244,11 @@ describe.runIf(ACTIVE)(ONE_SUITE, () => {
     expect(source.events).toEqual(holding(second(), FIRST).events);
   });
 
-  it(UNCHANGED_TEST, () => expectUnchanged(place, scratch, programs));
+  it(UNCHANGED_TEST, () => databaseUnchanged(place, scratch, programs));
 });
 
 describe.runIf(ACTIVE)(TWO_SUITE, () => {
-  let programs: Programs;
+  let programs: Made;
   let scratch: Scratch;
   let model: FakeModel;
   let starts: ReturnType<typeof startsOf>;
@@ -421,7 +259,7 @@ describe.runIf(ACTIVE)(TWO_SUITE, () => {
   let whole: () => Awaited<ReturnType<typeof readFresh>>;
 
   beforeAll(async () => {
-    programs = probePrograms();
+    programs = probePrograms(OPENCODE_GOOSE);
     scratch = createScratch('opencode2-reader');
     model = await startFakeModel();
     starts = startsOf(scratch);
@@ -448,7 +286,7 @@ describe.runIf(ACTIVE)(TWO_SUITE, () => {
     whole = await kept(() => readFresh(place));
   }, 600_000);
 
-  afterAll(() => stop(scratch, model, programs));
+  afterAll(() => closeRun(scratch, model, programs?.folder));
 
   it('ends each run normally and takes each reply of the model server', () => {
     expectNormalEnds(starts.ended);
@@ -463,7 +301,7 @@ describe.runIf(ACTIVE)(TWO_SUITE, () => {
   it(DATABASE_TEST, () => {
     const tables = tablesOfReader(place);
     expect(tables).toEqual(expect.arrayContaining([...BY_SESSION, 'session', 'session_v2', 'kv']));
-    expect(databaseFacts(sessionsIn(place).database, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
+    expect(factsOf(place, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
   });
 
   // The names of the tools of 2.x and of their fields are read from the sources.
@@ -477,13 +315,13 @@ describe.runIf(ACTIVE)(TWO_SUITE, () => {
     for (const text of [FIRST, NOTE, ANSWER_ONE, CONTINUED, LATER_NOTE, CONTINUED_ANSWER, NEW, NEW_ANSWER]) {
       expect([text, times(reads, text)]).toEqual([text, 1]);
     }
-    expectFailedCall(reads);
+    expectFailedCall(reads, ABSENT);
     expect([holds(FIRST), holds(ENV_VALUE), holds(PEM_VALUE), holds(LATER_ENV_VALUE)]).toEqual([true, false, false, false]);
   });
 
   // `run` of 2.x leaves no mark (read from the sources), and the 1.x row of a copied session keeps its denials.
   it(TYPED_TEST, () => {
-    expect(marksOf(whole().reads)).toEqual([[`no ${FIRST}`, `no ${CONTINUED}`], [`first ${NEW}`]]);
+    expect(marksOf(whole().reads, PROMPTS)).toEqual([[`no ${FIRST}`, `no ${CONTINUED}`], [`first ${NEW}`]]);
   });
 
   // That `run --continue` of 2.x takes the copied session is inferred.
@@ -501,11 +339,11 @@ describe.runIf(ACTIVE)(TWO_SUITE, () => {
     for (const text of [FIRST, NOTE, ANSWER_ONE]) expect([text, times(reads, text)]).toEqual([text, 1]);
   });
 
-  it(UNCHANGED_TEST, () => expectUnchanged(place, scratch, programs));
+  it(UNCHANGED_TEST, () => databaseUnchanged(place, scratch, programs));
 });
 
 describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
-  let programs: Programs;
+  let programs: Made;
   let scratch: Scratch;
   let model: FakeModel;
   let starts: ReturnType<typeof startsOf>;
@@ -517,7 +355,7 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
   let forked: () => readonly Read[];
 
   beforeAll(async () => {
-    programs = probePrograms();
+    programs = probePrograms(OPENCODE_GOOSE);
     scratch = createScratch('goose-reader');
     model = await startFakeModel();
     starts = startsOf(scratch);
@@ -544,7 +382,7 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
     forked = await kept(() => ingestAll(project, place));
   }, 600_000);
 
-  afterAll(() => stop(scratch, model, programs));
+  afterAll(() => closeRun(scratch, model, programs?.folder));
 
   it('ends each run normally and takes each reply of the model server', () => {
     expectNormalEnds(starts.ended);
@@ -558,7 +396,7 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
   it(GOOSE_DATABASE_TEST, () => {
     const tables = tablesOfReader(place);
     expect(tables).toEqual(expect.arrayContaining(['sessions', 'messages']));
-    expect(databaseFacts(sessionsIn(place).database, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
+    expect(factsOf(place, tables)).toEqual({ journal: 'wal', missing: [], unindexed: [] });
   });
 
   // That the shell tool is there with no settings for it, and that a failed command is a failed result, are inferred.
@@ -568,13 +406,13 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
     const { reads, holds } = whole();
     expect(reads.map(read => read.unknown)).toEqual(reads.map(() => []));
     for (const text of [FIRST, NOTE, ANSWER_ONE, SECOND, ANSWER_TWO]) expect([text, times(reads, text)]).toEqual([text, 1]);
-    expectFailedCall(reads);
+    expectFailedCall(reads, ABSENT);
     expect([holds(FIRST), holds(ENV_VALUE), holds(PEM_VALUE)]).toEqual([true, false, false]);
   });
 
   // `goose run` leaves no mark (read from the sources), so its prompts count as those of a person, and none as typed.
   it(TYPED_TEST, () => {
-    expect(marksOf(forked())).toEqual([[`first ${FIRST}`, `later ${SECOND}`]]);
+    expect(marksOf(forked(), PROMPTS)).toEqual([[`first ${FIRST}`, `later ${SECOND}`]]);
   });
 
   it(CHANGE_TEST, () => {
@@ -593,5 +431,5 @@ describe.runIf(ACTIVE)(GOOSE_SUITE, () => {
     for (const text of [FIRST, ANSWER_ONE, SECOND, ANSWER_TWO]) expect([text, times(reads, text)]).toEqual([text, 1]);
   });
 
-  it(UNCHANGED_TEST, () => expectUnchanged(place, scratch, programs));
+  it(UNCHANGED_TEST, () => databaseUnchanged(place, scratch, programs));
 });

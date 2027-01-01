@@ -8,6 +8,7 @@ import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel } from '../../../../tests/helpers/fake-model.js';
+import { plainScreen, terminalRelay } from '../../../../tests/helpers/probe-programs.js';
 
 // An opt-in check of the row forms of OpenCode and Cline. It runs only with ARCHIVE_PROOF=1. Each program gets one
 // invented session in a scratch folder and a model server on this machine. Each test states a fact that the run showed.
@@ -301,20 +302,10 @@ describe.runIf(ACTIVE)(`the rows of Cline ${CLINE}`, () => {
       { env, cwd: scratch.work, timeoutMs: 60_000 });
     if (auth.status !== 0) throw new Error(`auth ${auth.status}: ${auth.stderr.slice(-800)}`);
 
-    // A relay between this process and a terminal. It answers the two questions of the program about the terminal.
-    const relay = join(scratch.root, 'relay.exp');
-    writeFileSync(relay, [
-      'set stty_init "rows 50 columns 160"', 'set timeout 150', 'spawn -noecho {*}$argv', 'set pty $spawn_id', 'expect {',
-      '  -i $pty -re {\\x1b\\[6n} { send -i $pty "\\x1b\\[1;1R"; exp_continue }',
-      '  -i $pty -re {\\x1b\\[c} { send -i $pty "\\x1b\\[?62;22c"; exp_continue }',
-      '  -i $pty -re {.+?(?=\\x1b)} { exp_continue }',
-      '  -i $user_spawn_id -re {.+} { send -i $pty -- $expect_out(0,string); exp_continue }',
-      '  -i $pty eof {}', '}', '',
-    ].join('\n'));
-    const tui = scratch.start('/usr/bin/expect', [relay, binary, '-i', '--auto-approve', 'false'],
+    const tui = scratch.start('/usr/bin/expect', [terminalRelay(scratch.root), binary, '-i', '--auto-approve', 'false'],
       { env: { ...env, TERM: 'xterm-256color' }, cwd: scratch.work, timeoutMs: 120_000 });
     tui.child.stdout?.on('data', (data: Buffer) => { screen += data.toString(); });
-    const plain = (from: number): string => screen.slice(from).replace(/\x1b\[[0-9;?<>=$ "]*[a-zA-Z~]/gu, ' ');
+    const plain = (from: number): string => plainScreen(screen.slice(from));
     const until = async (test: () => boolean, what: string): Promise<void> => {
       for (let tries = 0; tries < 300; tries += 1) {
         if (test()) return;
