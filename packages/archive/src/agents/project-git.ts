@@ -10,6 +10,11 @@ import type { ProjectScope } from './form.js';
 /** The folders of entries, and the places, that one call asks Git about. Each question can take seconds. */
 const MAX_ASKED_FOLDERS = 100;
 const MAX_ASKED_PLACES = 100;
+/**
+ * The time for all questions of one call. After it, there is no answer. Crush and Aider ask one after the other, and
+ * the last call of each can take 10 s more: 2 × (15 s + 10 s) = 50 s, below the 60 s after which `worker.pid` is stale.
+ */
+const MAX_ASKING_MS = 15_000;
 
 /** The real path, in the letters in which the file system holds each name, also for a path that is typed in other ones. */
 export function realOf(path: string): string | undefined {
@@ -28,12 +33,17 @@ export const realFolders = ({ p, folders }: ProjectScope): readonly string[] =>
  * The questions to Git of one call, with their limits. After the first one with no answer, none is asked. `undefined`
  * is no answer.
  */
-export function gitQuestions({ p, roots = new Map() }: ProjectScope, folders: readonly string[]) {
+export function gitQuestions(
+  { p, roots = new Map() }: ProjectScope, folders: readonly string[], clock: () => number = () => performance.now(),
+) {
   const start = roots.size;
   let silent = false;
   let places = 0;
+  /** Set at the first question. */
+  let ends: number | undefined;
   const answer = <T>(ask: () => Result<T>): T | undefined => {
-    if (silent) return undefined;
+    ends ??= clock() + MAX_ASKING_MS;
+    if (silent || clock() >= ends) return undefined;
     const given = ask();
     silent = !given.ok;
     return given.ok ? given.value : undefined;
@@ -49,7 +59,8 @@ export function gitQuestions({ p, roots = new Map() }: ProjectScope, folders: re
       places += 1;
       return places > MAX_ASKED_PLACES ? undefined : owner(folder);
     },
-    tracked: (folder: string, name: string): boolean | undefined => answer(() => gitTracked(folder, name)),
+    tracked: (folder: string, name: string, ...more: readonly string[]): boolean | undefined =>
+      answer(() => gitTracked(folder, name, ...more)),
   };
 }
 

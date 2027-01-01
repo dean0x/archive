@@ -22,7 +22,7 @@ The files of Crush and Aider are usually in your project. The archive reads such
 - The file is no link.
 - The file belongs to this project only. If a setting puts the sessions of all projects into one Crush database, the archive reads none of them, because Crush does not name the project of a session.
 - For Crush, the archive can use the list `projects.json`, and the list names the database for this project. If the list does not name it, for example after you move the project or after a last use before Crush 0.25.0, start Crush one time in the project.
-- For Crush, the archive saw no other project use the database before. If it did, it never reads a database in that folder again, also when the other project has its own. `archive doctor` says this. A database in another folder of the project is read. A run of version 0.3.0 or a damaged private cache forgets which databases were shared. If another project uses a database only between two scans, no scan sees it.
+- For Crush, the archive saw no other project use the database before. If it did, it never reads a database in that folder again, also when the other project has its own. `archive doctor` says this. A database in another folder of the project is read. A run of version 0.3.0 or a damaged private file of the archive forgets which databases were shared. If another project uses a database only between two scans, no scan sees it.
 
 `archive doctor` names each file that it does not read for one of these reasons. In a project without Git, it gives one line for each of the two programs that it finds.
 
@@ -58,7 +58,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 **Crush**
 - The last answer, if it never ended. It is stored when it ends or a later message comes.
 - A message of more than 8 MiB.
-- All sessions, while `projects.json` has more than 100 start folders in this project that the archive can not check.
+- Sessions, while `projects.json` has more than 100 start folders with a database in this project, or while the checks take too long. `archive doctor` then says that Git or the disk gave no answer.
 
 **Aider**
 - A history file in another place or with another name, such as one from `--chat-history-file`, `.env` or `.aider.conf.yml`. The archive does not read these settings.

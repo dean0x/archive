@@ -36,8 +36,8 @@ interface Entry {
   readonly data: string;
 }
 
-/** The project that the start folder of an entry is in. */
-type Side = 'here' | 'other' | 'no-answer';
+/** The project that the start folder of an entry is in. `absent` is an entry of this place with no database. */
+type Side = 'here' | 'other' | 'no-answer' | 'absent';
 
 const pathOf = (value: unknown): string | undefined =>
   (typeof value === 'string' && value.length <= MAX_PATH_CHARS && isHomePath(value) ? value : undefined);
@@ -69,14 +69,22 @@ function identityOf(path: string): string | undefined {
   }
 }
 
+/** False only for a data folder that has no database for certain. */
+function mayHold(data: string): boolean {
+  const found = statPath(join(data, DATABASE));
+  return !found.ok || found.value !== undefined;
+}
+
 /**
  * The project of a start folder. Git is asked only about a folder below a work folder of the project: each other one is
  * not of this project. A folder that is gone from a work folder counts as one of the project.
  */
-function sideOf(git: GitQuestions, folders: readonly string[], folder: string | undefined): Side {
+function sideOf(git: GitQuestions, folders: readonly string[], { folder, data }: Entry): Side {
   if (folder === undefined) return 'other';
   const at = realOf(folder) ?? folder;
   if (!folders.some(work => isWithin(at, work))) return 'other';
+  // With no database, the entry adds none, so Git is not asked about it.
+  if (!mayHold(data)) return 'absent';
   const owner = git.entryOwner(folder);
   if (owner === undefined) return 'no-answer';
   return owner === 'other' ? 'other' : 'here';
@@ -87,7 +95,7 @@ function takenElsewhere(entries: readonly Entry[], sides: readonly Side[]): Read
   const taken = new Map<string, Refusal>();
   for (const [at, { data }] of entries.entries()) {
     const side = sides[at];
-    const file = side === 'here' ? undefined : identityOf(join(data, DATABASE));
+    const file = side === 'here' || side === 'absent' ? undefined : identityOf(join(data, DATABASE));
     if (file === undefined || taken.get(file) === 'shared') continue;
     taken.set(file, side === 'other' ? 'shared' : 'no-answer');
   }
@@ -96,12 +104,9 @@ function takenElsewhere(entries: readonly Entry[], sides: readonly Side[]): Read
 
 /** Whether Git tracks the database or its log. With no answer, the database is not read. */
 function tracking(git: GitQuestions, folder: string): Refusal | undefined {
-  for (const name of [DATABASE, `${DATABASE}-wal`]) {
-    const tracked = git.tracked(folder, name);
-    if (tracked === undefined) return 'no-answer';
-    if (tracked) return 'tracked';
-  }
-  return undefined;
+  const tracked = git.tracked(folder, DATABASE, `${DATABASE}-wal`);
+  if (tracked === undefined) return 'no-answer';
+  return tracked ? 'tracked' : undefined;
 }
 
 /** What the project list says about the databases, each one named by the file that it is. */
@@ -152,10 +157,11 @@ function barred(p: ProjectRef, judged: readonly Judged[]): Result<{
   if (!judged.some(one => wouldRead(one) || one.refusal === 'shared')) return ok({ all: judged, shared: [] });
   const cache = readCache(p);
   if (!cache.ok) return cache;
-  const state = readState(p);
-  if (!state.ok) return state;
-  const key = Buffer.from(state.value.hmac_key, 'hex');
   const kept = cache.value.shared ?? [];
+  const state = readState(p);
+  // A scan needs the state too. So without one, only `doctor` comes here, and with nothing kept it needs no key.
+  if (!state.ok) return state.error.code === 'NOT_FOUND' && kept.length === 0 ? ok({ all: judged, shared: [] }) : state;
+  const key = Buffer.from(state.value.hmac_key, 'hex');
   const shared: SharedDatabase[] = [];
   const all = judged.map((one): Judged => {
     const at = { path: cacheDigest(key, ['shared path', one.path]), file: cacheDigest(key, ['shared file', one.file]) };
@@ -219,14 +225,15 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
   let { unread } = listed;
   const folders = realFolders(scope);
   const git = gitQuestions(scope, folders);
-  const sides = entries.map(entry => sideOf(git, folders, entry.folder));
+  const sides = entries.map(entry => sideOf(git, folders, entry));
   if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
   // The work folders are first, so that no entry of the list uses up the questions before them.
-  const candidates = new Set([
+  const candidates = [...new Set([
     ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
     ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
-  ]);
-  const facts = listFacts(entries, sides, listed.unread === undefined);
+  ])].filter(mayHold);
+  // With no database to judge, no database of another project is looked at.
+  const facts = listFacts(candidates.length === 0 ? [] : entries, sides, listed.unread === undefined);
   const judged = new Map<string, Judged>();
   for (const data of candidates) {
     const made = judge(git, folders, data, facts);

@@ -23,6 +23,7 @@ import { placeLines } from '../src/install/agent-places.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { ProjectPlaces } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
+import { gitQuestions } from '../src/agents/project-git.js';
 import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import { canScan, scanAgents } from '../src/agents/scan.js';
@@ -58,10 +59,23 @@ vi.mock('../src/git.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/git.js')>();
   return {
     ...actual,
-    gitTracked: (folder: string, name: string) => {
-      git.asked.push(name);
+    gitTracked: (folder: string, name: string, ...more: string[]) => {
+      git.asked.push([name, ...more].join(' '));
       return git.silent || folder === git.mute
-        ? { ok: false as const, error: { code: 'GIT_FAILED' as const } } : actual.gitTracked(folder, name);
+        ? { ok: false as const, error: { code: 'GIT_FAILED' as const } } : actual.gitTracked(folder, name, ...more);
+    },
+  };
+});
+/** The files whose data was asked for through links. */
+const stats = vi.hoisted(() => ({ of: [] as string[] }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const stat = actual.statSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    statSync: (...args: unknown[]) => {
+      stats.of.push(String(args[0]));
+      return stat(...args);
     },
   };
 });
@@ -421,7 +435,8 @@ describe('the scan of the Crush databases', () => {
 
     await run();
 
-    expect(git.asked.toSorted()).toEqual(['crush.db', 'crush.db', 'crush.db-wal']);
+    // One call for the database and its log, and one of the scan before it reads the database.
+    expect(git.asked.toSorted()).toEqual(['crush.db', 'crush.db crush.db-wal']);
   });
 
   it.each<readonly [string, () => void, string]>([
@@ -867,12 +882,18 @@ it('marks a summary of a session of one database when the other one is there aga
 });
 
 describe('the Git calls for the project list', () => {
-  /** Entries of folders of the project, each with its own data folder that has no database. */
-  const entries = (count: number): { path: string; data_dir: string }[] => Array.from({ length: count }, (_, at) => {
-    const folder = join(p.root, 'work', String(at));
-    mkdirSync(folder, { recursive: true });
-    return { path: folder, data_dir: join(folder, '.crush') };
-  });
+  /** Entries of folders of the project, each with the data folder `data`, else its own one with no database. */
+  const entries = (count: number, data?: string): { path: string; data_dir: string }[] =>
+    Array.from({ length: count }, (_, at) => {
+      const folder = join(p.root, 'work', String(at));
+      mkdirSync(folder, { recursive: true });
+      return { path: folder, data_dir: data ?? join(folder, '.crush') };
+    });
+  /** A data folder of the project with a database, which many entries can name. */
+  const state = (): string => {
+    database(join(p.root, '.state'));
+    return join(p.root, '.state');
+  };
 
   /** The places, and the count of the programs that were run for them. */
   function counted(silent = false) {
@@ -885,33 +906,66 @@ describe('the Git calls for the project list', () => {
     return { places: given.places, reasons: given.refused.map(one => one.reason), unread: given.unread, ran: programs.run };
   }
 
+  it('are not made for entries with no database', () => {
+    database(own());
+    const { ran } = counted();
+    crushList(global, [ownEntry(), ...entries(100)]);
+
+    const given = counted();
+
+    expect([given.ran, given.places]).toEqual([ran, [join(own(), 'crush.db')]]);
+  });
+
   it('are made for at most 100 entries, and a database that a further one names is refused', () => {
     database(own());
-    crushList(global, [...entries(130), { path: join(p.root, 'work', '129'), data_dir: own() }]);
+    crushList(global, [...entries(130, state()), { path: join(p.root, 'work', '129'), data_dir: own() }]);
 
     const { ran, ...given } = counted();
 
-    expect(given).toEqual({ places: [], reasons: ['no-answer'], unread: 'GIT_FAILED' });
+    expect(given).toEqual({ places: [], reasons: ['no-answer', 'no-answer'], unread: 'GIT_FAILED' });
     expect(ran).toBeLessThan(120);
   });
 
   it('reach each entry of a list with fewer', () => {
     database(own());
-    crushList(global, [...entries(60), { path: join(p.root, 'work', '59'), data_dir: own() }]);
+    crushList(global, [...entries(60, state()), { path: join(p.root, 'work', '59'), data_dir: own() }]);
 
     const given = counted();
 
-    expect([given.places, given.unread]).toEqual([[join(own(), 'crush.db')], undefined]);
+    expect([given.places, given.unread])
+      .toEqual([[own(), join(p.root, '.state')].map(folder => join(folder, 'crush.db')), undefined]);
   });
 
   it('stop after the first one with no answer', () => {
     database(own());
-    crushList(global, entries(20));
+    crushList(global, entries(20, state()));
 
     const given = counted(true);
 
     expect([given.places, given.reasons, given.ran]).toEqual([[], ['no-answer'], 1]);
   });
+
+  it('get no answer after 15 s in all', () => {
+    let now = 0;
+    const questions = gitQuestions({ p, folders: [p.root] }, [p.root], () => now);
+    const first = questions.placeOwner(p.root);
+    now = 14_999;
+    const second = questions.tracked(p.root, 'invented');
+    now = 15_000;
+
+    expect([first, second, questions.tracked(p.root, 'invented'), questions.placeOwner(p.root)])
+      .toEqual(['this-project', false, undefined, undefined]);
+  });
+});
+
+it('looks at no database of another project while this one has none', () => {
+  const other = join(outside, 'other');
+  database(join(other, '.crush'));
+  crushList(global, [ownEntry(), { path: other, data_dir: join(other, '.crush') }]);
+  stats.of.length = 0;
+
+  expect(places()).toEqual({ places: [], refused: [] });
+  expect(stats.of.filter(path => path.startsWith(other))).toEqual([]);
 });
 
 describe('the look of the server at the Crush databases', () => {
