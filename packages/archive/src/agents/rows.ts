@@ -1,5 +1,5 @@
 import { parseJson } from '@internal/contract';
-import { LISTED_FILE_DROP, NO_CALL_DROP, judgeAgentUse } from '../redact/secret-files.js';
+import { LISTED_FILE_DROP, NO_CALL_DROP, dropsResult, judgeAgentUse } from '../redact/secret-files.js';
 import type { FormFile, FormRow, FormTime } from './form.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -96,8 +96,9 @@ export function withoutBlock(text: string, start: RegExp, ...ends: readonly stri
 }
 
 /**
- * True for the path or the address of a listed file. A `file:` address is judged with its `%` codes decoded, and one
- * that can not be decoded counts as listed.
+ * True for the path or the address of a listed file, or of a session file of another program, whose text goes like a
+ * result that names it. A `file:` address is judged with its `%` codes decoded, and one that can not be decoded counts
+ * as listed.
  */
 export function isListedAddress(address: string, folder: string): boolean {
   let path = address;
@@ -108,7 +109,7 @@ export function isListedAddress(address: string, folder: string): boolean {
       return true;
     }
   }
-  return judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
+  return dropsResult(judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder));
 }
 
 /**

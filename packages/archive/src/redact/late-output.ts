@@ -77,6 +77,35 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   // of the log, also those of our server.
   ['crush', /^(?:agent(?:_dispatch|_send|_status|_stop)?|agentic_fetch|job_(?:output|kill|list)|terminal|recall|crush_info|mcp_{1,2}archive_{1,2}\w+)$/u],
 ]);
+// The session files of Aider, Crush and Cline hold what their readers leave out, and a person can keep two of them in
+// the project. So the result of a call of any agent that names one is dropped, and the call stays. A name that a normal
+// project can have is not here. Each pattern tests one word in the form of `normalPath`.
+const AIDER_SESSION_FILES: readonly RegExp[] = [
+  /(?:^|\/)\.aider\.(?:chat\.history\.md|input\.history|llm\.history)(?!\.?[\w-])/u,
+  /(?:^|\/)\.aider[^/*?[{]*[*?[{]/u,
+  /\$\{?aider_(?:chat|input|llm)_history_file(?!\w)/u,
+];
+const CRUSH_SESSION_FILES: readonly RegExp[] = [
+  // The data folder of a project: the database, the copies of old messages, the log and the files of long outputs.
+  /(?:^|\/)\.crush(?:\/|$)/u,
+  // The database and the copies in a data folder with another name.
+  /(?:^|\/)crush\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+  // The global data folder, and the variables that name a data folder.
+  /(?:^|\/)share\/crush(?:\/|$)/u,
+  /\$\{?crush_(?:data_dir|global_data)(?!\w)/u,
+];
+const CLINE_SESSION_FILES: readonly RegExp[] = [
+  // The folder of Cline, its data folder, a glob in them, and the sessions, databases and old tasks below.
+  /(?:^|\/)\.cline(?:\/data)?(?:$|\/[^/]*[*?[{])/u,
+  /(?:^|\/)\.cline\/data\/(?:sessions|db|tasks)(?:\/|$)/u,
+  // The variables that name a folder of Cline.
+  /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
+];
+const SESSION_FILES: readonly RegExp[] = [...AIDER_SESSION_FILES, ...CRUSH_SESSION_FILES, ...CLINE_SESSION_FILES];
+// A word with none of these names no file of the lists above, so it is not parsed.
+const SESSION_PROGRAMS = /aider|crush|cline/iu;
+// Not the backslash, which separates the parts of a Windows path.
+const PLACE_SEPARATORS = /[\s;&|<>()`"'=:]+/u;
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
 // output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
@@ -152,10 +181,7 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /\$\{?opencode_db(?!\w)/u,
   ]],
   ['crush', [
-    // The data folder of a project: the database, the copies of old messages, the log and the files of long outputs.
-    /(?:^|\/)\.crush(?:\/|$)/u,
-    // The database and the copies in a data folder with another name.
-    /(?:^|\/)crush\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    ...CRUSH_SESSION_FILES,
     /(?:^|\/)crush(?:\.[a-z-]{0,8})?[*?[{][^/]*$/u,
     // A long output that Crush saved, `output-<digits>.log`: in `shell-output/` of the data folder, or else in the
     // temporary folder.
@@ -163,23 +189,16 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)output-(?:\d{1,10}\.log(?!\.?[\w-])|\d{0,10}[*?[{])/u,
     /(?:^|\/)compaction\/[^/]+\/[^/]*\.txt(?!\.?[\w-])/u,
     /(?:^|\/)crush\.log(?!\.?[\w-])/u,
-    // The global data folder, and the variables that name a data folder.
-    /(?:^|\/)share\/crush(?:\/|$)/u,
-    /\$\{?crush_(?:data_dir|global_data)(?!\w)/u,
   ]],
   ['cline', [
+    ...CLINE_SESSION_FILES,
     // `<temporary folder>/cline-command-<random>/`: the log of a command in the background, and the file beside it.
     /(?:^|\/)cline-(?:command-|[^/*?[{]*[*?[{])/u,
-    // The folder of Cline, its data folder, a glob in them, and the sessions, databases and old tasks below.
-    /(?:^|\/)\.cline(?:\/data)?(?:$|\/[^/]*[*?[{])/u,
-    /(?:^|\/)\.cline\/data\/(?:sessions|db|tasks)(?:\/|$)/u,
     // The session files in any folder, also with a glob at their end.
     /\.(?:messages|compaction)\.(?:json(?!\.?[\w-])|[^/*?[{]{0,32}[*?[{])/u,
     // The databases in any folder, and the list of sessions that stands for one of them.
     /(?:^|\/)(?:sessions|session-search)\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
     /(?:^|\/)sessions\.index\.json(?!\.?[\w-])/u,
-    // The variables that name a folder of Cline.
-    /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
@@ -214,6 +233,15 @@ const DROPPED_SCRIPT = '*script';
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
+
+/** True if a word of a text that names a place is a session file of Aider, Crush or Cline. */
+export function namesSessionFile(text: string): boolean {
+  return SESSION_PROGRAMS.test(text) && text.split(PLACE_SEPARATORS).some(word => {
+    if (!SESSION_PROGRAMS.test(word)) return false;
+    const path = normalPath(word);
+    return SESSION_FILES.some(pattern => pattern.test(path));
+  });
+}
 
 export interface LateOutput {
   /** Take the task that a tool result starts. `taskId` is the id that the entry holds apart from the text. */

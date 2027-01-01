@@ -609,6 +609,48 @@ describe('a capture of a session with background commands', () => {
     expect(texts()).toEqual(['first lines', 'all tests pass']);
   });
 
+  const results = () => storedEvents(p, SESSION).filter(event => event.kind === 'tool_result').map(event => event.text);
+  const calls = () => storedEvents(p, SESSION).filter(event => event.kind === 'tool_use').map(event => event.text);
+
+  it.each(['.aider.chat.history.md', '.crush/crush.db', '~/.cline/data/sessions/a/a.messages.json'])(
+    'keeps a Claude Code call that prints %s whole, and drops its result', async file => {
+      const input = { command: `cat ${file}` };
+      const path = writeSourceFile(folder, 'a.jsonl', jsonl([call(1, 'tu_a', 'Bash', input), resultEntry(2, 'tu_a', CONTENT, p.root)]));
+
+      await capture(path);
+
+      expect([calls(), results()]).toEqual([[JSON.stringify(input)], [LISTED_FILE_DROP]]);
+    },
+  );
+
+  it('drops the result of a read and of a search that name a session file, and of a call in such a folder', async () => {
+    const inside = assistantEntry(5, [toolUse('tu_c', 'Bash', { command: 'cat logs/a' })], {}, `${p.root}/.crush`);
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Read', { file_path: '.aider.input.history' }), resultEntry(2, 'tu_a', CONTENT, p.root),
+      call(3, 'tu_b', 'Grep', { pattern: 'a', path: '.crush' }), resultEntry(4, 'tu_b', CONTENT, p.root),
+      inside, resultEntry(6, 'tu_c', CONTENT, p.root),
+      call(7, 'tu_d', 'Read', { file_path: '.crush.json' }), resultEntry(8, 'tu_d', 'a clean result', p.root),
+    ]));
+
+    await capture(path);
+
+    expect(results()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP, LISTED_FILE_DROP, 'a clean result']);
+  });
+
+  it('drops the later output of a command that prints a session file in the background', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command: 'cat .crush/crush.db', run_in_background: true }),
+      resultEntry(2, 'tu_a', started(HIT), p.root),
+    ]));
+    await capture(path);
+    appendSourceFile(path, jsonl([call(3, 'tu_b', 'BashOutput', { bash_id: HIT }), resultEntry(4, 'tu_b', CONTENT, p.root)]));
+
+    await capture(path);
+
+    expect(results()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
   it('drops a notice with lines of a monitor that reads a listed file, and keeps the other notices', async () => {
     const monitor = (id: string) => `Monitor started (task ${id}, expires in 15m).`;
     const path = writeSourceFile(folder, 'a.jsonl', jsonl([

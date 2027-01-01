@@ -444,6 +444,18 @@ describe('from the source', () => {
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
   });
 
+  it.each([
+    ['a command', '{"command":"cat .aider.chat.history.md"}'],
+    ['a command that was cut', '{"command":"cat .aider.chat.history.md; echo a a'],
+  ])('drops the stored result of %s that names a session file, and keeps the call', async (_name, call) => {
+    unwrap(repairAtStart(p));
+    storedCall(call, 'Bash');
+
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT } }));
+
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([call, LISTED_FILE_DROP]);
+  });
+
   it('drops the later output of a background command that the archive stored before', async () => {
     unwrap(repairAtStart(p));
     const calls = (command: string) => [
@@ -732,6 +744,20 @@ describe('a session of another agent', () => {
     expect(unwrap(await rerun())).toMatchObject({ sessions: 1 });
     expect(side().tools).toBe('1');
   });
+
+  it.each(['the source', 'the stored text'])(
+    'drops the stored result of a call that names a session file, judged by %s', async kind => {
+      const rows = [called('c1', 'cat .crush/crush.db'), resulted('c1', 'opaque text')];
+      await store([older(rows[0] as FormRow), rows[1] as FormRow]);
+      setSide({ tools: '0' });
+      expect(texts()[1]).toBe('opaque text');
+
+      unwrap(await rerun(kind === 'the source' ? { formSources: from(rows) } : {}));
+
+      expect(texts()).toEqual(['{"cmd":"cat .crush/crush.db"}', LISTED_FILE_DROP]);
+      expect(leaks('opaque')).toEqual([]);
+    },
+  );
 
   it('judges a stored call with the table of its agent', async () => {
     await store([withArgs('c1', 'exec_command', { cmd: 'ls src', justification: '.env' }), resulted('c1', 'opaque text')]);

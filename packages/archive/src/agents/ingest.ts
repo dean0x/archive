@@ -16,7 +16,8 @@ import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import { createRunningSessions, isTaskKey } from '../redact/late-output.js';
 import type { RunningSessions } from '../redact/late-output.js';
 import {
-  LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+  LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, dropsResult, judgeAgentUse, openAgentCall, restoreOpenPairs,
+  snapshotOpenPairs,
 } from '../redact/secret-files.js';
 import type { OpenPairs } from '../redact/secret-files.js';
 import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
@@ -451,11 +452,13 @@ function draftOf(
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
       const folder = row.folder ?? context.source.session.folder;
       // A title that names a listed file is a hit of the call, as a text of its input is.
-      const verdict = row.titled === true && judgeAgentUse(UNKNOWN_USE, row.tool, folder).hit
+      const title = row.titled === true ? judgeAgentUse(UNKNOWN_USE, row.tool, folder) : undefined;
+      const verdict = title?.hit === true
         ? { hit: true, input: LISTED_FILE_DROP } : judgeAgentUse(use, row.input, folder);
       // The later output of a running command has the verdict of that command.
       const judged = row.titled === true ? [row.tool, row.input] : row.input;
-      const closes = run.running.drops(row.tool, judged, verdict.hit) || row.withheld === true;
+      const named = dropsResult(verdict) || (title !== undefined && dropsResult(title));
+      const closes = run.running.drops(row.tool, judged, named) || row.withheld === true;
       openAgentCall(run.open, callId, closes);
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.

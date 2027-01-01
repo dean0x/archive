@@ -87,3 +87,5 @@ The rules of [Secrets](privacy.md#secrets) hold. Two limits are special to Aider
 
 - If an answer quotes a file such as `.env` and does not name it near the quote, the archive stores the quote.
 - A commit message is stored as it is, except for the values that the rules know.
+
+In a session of any agent, the archive also drops the result of a call that names a session file of these three programs. A search of a whole folder that does not name the file keeps its result. [Secrets](privacy.md#secrets) gives the names and the other limits.

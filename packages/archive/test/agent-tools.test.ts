@@ -14,7 +14,7 @@ import { toolTableOf, toolUseOf } from '../src/agents/tools.js';
 import { checkActiveProject } from '../src/project.js';
 import {
   LISTED_FILE_DROP, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_TEXTS, NO_CALL_DROP,
-  agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+  agentResultDrop, judgeAgentUse, judgeStoredAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
 } from '../src/redact/secret-files.js';
 import type { OpenPairs } from '../src/redact/secret-files.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -532,6 +532,35 @@ describe('the judgement of a call of another agent', () => {
 
   it.each(['read', 'write', 'shell'] as const)('counts a %s use with nothing to judge as a hit', toolClass => {
     expect(judgeAgentUse({ class: toolClass, paths: [], commands: [] }, {}).hit).toBe(true);
+  });
+});
+
+describe('a call of an agent that names a session file of Cline, Crush or Aider', () => {
+  const judged = (from: typeof CODEX, tool: string, input: unknown, cwd?: string) =>
+    judgeAgentUse(toolUseOf(from, tool, input), input, cwd);
+
+  it.each([
+    [CODEX, 'exec_command', '{"cmd": "cat .aider.chat.history.md"}'],
+    [CODEX, 'apply_patch', patch('*** Update File: .crush/a', '@@', '+x')],
+    [OPENCODE, 'bash', { command: 'sqlite3 .crush/crush.db .dump' }],
+    [CLINE, 'run_commands', { commands: ['ls', 'cat ~/.cline/data/db/a'] }],
+    [PI, 'read', { path: '/work/app/.aider.input.history' }],
+    [PI, 'some_tool', { note: ['see .aider.llm.history'] }],
+  ])('drops only the result for %s and its tool %s, and keeps the call whole', (from, tool, input) => {
+    expect(judged(from, tool, input)).toEqual({ hit: false, input, resultOnly: true });
+  });
+
+  it('judges the current folder, and no text that names no place', () => {
+    expect(judged(OPENCODE, 'bash', { command: 'ls' }, '/work/app/.crush').resultOnly).toBe(true);
+    expect(judged(OPENCODE, 'task', { prompt: 'Read .crush/crush.db' }).resultOnly).toBeUndefined();
+    expect(judged(OPENCODE, 'write', { filePath: '.gitignore', content: '.crush/' }).resultOnly).toBeUndefined();
+  });
+
+  it('judges a stored call again', () => {
+    const text = '{"cmd":"cat .aider.chat.history.md"}';
+
+    expect(judgeStoredAgentUse(input => toolUseOf(CODEX, 'exec_command', input), text))
+      .toEqual({ hit: false, input: JSON.parse(text), resultOnly: true });
   });
 });
 

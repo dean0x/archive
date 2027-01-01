@@ -9,7 +9,9 @@ import type { LateOutput } from '../redact/late-output.js';
 import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
-import { LISTED_FILE_DROP, judgeToolUse, restoreOpenPairs, snapshotOpenPairs } from '../redact/secret-files.js';
+import {
+  LISTED_FILE_DROP, dropsResult, judgeToolUse, restoreOpenPairs, snapshotOpenPairs,
+} from '../redact/secret-files.js';
 import type { OpenPairs } from '../redact/secret-files.js';
 import { findHeader } from '../store/headers.js';
 import { pathsForHeader } from '../store/paths.js';
@@ -161,7 +163,7 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
     }
     case 'tool_use': {
       const verdict = judgeToolUse(block.name, block.input, cwd);
-      const hit = verdict.hit || late.isDropped(block.name, jsonText(block.input ?? {}));
+      const hit = dropsResult(verdict) || late.isDropped(block.name, jsonText(block.input ?? {}));
       open.set(block.id, hit || open.get(block.id) === true);
       names.set(block.id, block.name);
       const json = jsonText(verdict.input ?? {});
