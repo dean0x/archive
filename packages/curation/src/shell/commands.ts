@@ -26,7 +26,7 @@ import type { PendingRow } from './purge-tx.js';
 import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
-  applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
+  applyUserMutation, countGoneSources, countReadyLooks, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
   readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
 } from './store.js';
 import type { StoredItem } from './store.js';
@@ -106,6 +106,8 @@ function readStatus(
     if (!identity.ok) return identity;
     const counts = readStateCounts(tx);
     if (!counts.ok) return counts;
+    const readyForLook = countReadyLooks(tx, store.version);
+    if (!readyForLook.ok) return readyForLook;
     const pending = readPendingRows(tx);
     if (!pending.ok) return pending;
     const goneSources = countGoneSources(tx);
@@ -123,6 +125,7 @@ function readStatus(
     const daily = readDailyUsage(store, tx, nowMs);
     return ok(Object.freeze({ ...buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
+      readyForLook: readyForLook.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
     }), waitingText: waiting.value, curator: curator(readRunnerWait(tx)),

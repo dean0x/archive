@@ -1418,6 +1418,14 @@ export function readReviewState(store: Store, deadline: StoreDeadline): ShellRes
 export const MAX_LISTED_NOTICES = 100;
 export const MAX_LISTED_PARKED = 20;
 
+/** The notes that can take a second look when they have room. */
+export function countReadyLooks(tx: ReadTx, version: Store['version']): ShellResult<number> {
+  if (version === 1) return ok(0);
+  const row = tx.get("SELECT count(*) AS n FROM items WHERE look = 'ready' AND pinned = 0 AND state IN ('candidate', 'active')");
+  const n = row === undefined ? undefined : int(row, 'n');
+  return n === undefined ? damaged() : ok(n);
+}
+
 /** The number of items for each state and type. It never loads item text. */
 export function readStateCounts(tx: ReadTx): ShellResult<readonly StateCount[]> {
   const counts: StateCount[] = [];

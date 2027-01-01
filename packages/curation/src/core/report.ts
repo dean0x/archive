@@ -43,6 +43,7 @@ export interface StatusInput {
     readonly purgeDebt: boolean;
   };
   readonly counts: readonly StateCount[];
+  readonly readyForLook: number;
   readonly pending: readonly PendingRowView[];
   readonly goneSources: number;
   /** The skill paths of the promoted-skill notices. A notice holds no item text. */
@@ -126,6 +127,7 @@ export interface InstalledStatus {
     readonly alsoIn?: readonly string[];
   };
   readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
+  readonly readyForLook: number;
   readonly review: {
     readonly lastReviewMs: number | null;
     readonly due: boolean;
@@ -169,6 +171,7 @@ export function buildStatus(input: StatusInput): InstalledStatus {
     generation: identity.generation,
     revision: identity.revision,
     items: tally(input.counts),
+    readyForLook: input.readyForLook,
     pendingForgets: summarizePending(input.pending),
     purgeIncomplete: identity.purgeDebt,
     sourcesGone: input.goneSources,
@@ -323,6 +326,7 @@ export function formatStatus(report: StatusReport): string {
       lines.push(`  ${sessionId} #${fromSeq}-#${toSeq} ${code}`);
     }
   }
+  lines.push(`notes ready for the second look: ${report.readyForLook}`);
   const { lastReviewMs, due, changedItems } = report.review;
   lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);

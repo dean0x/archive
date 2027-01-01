@@ -18,6 +18,7 @@ function input(over: Partial<StatusInput> = {}): StatusInput {
     counts: [{ state: 'active', type: 'lesson', count: 2 }, { state: 'candidate', type: 'pitfall', count: 1 }],
     pending: [],
     goneSources: 0,
+    readyForLook: 0,
     notices: { total: 0, shown: [] },
     parked: { total: 0, shown: [] },
     review: { lastReviewMs: null, due: false, changedItems: { total: 0, shown: [] } },

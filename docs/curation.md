@@ -27,8 +27,8 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 
 1. A hook of Claude Code starts the worker at the start or end of a session, after a compact, or during a session after five captures. In another agent, our MCP server starts it when the server starts and when it ends.
 2. An extract is due at 24,000 waiting characters or when the oldest waiting message from you is 12 hours old. The worker checks each [class](#sessions-of-other-agents) on its own. Each project can make one call in 30 minutes.
-3. The model proposes at most three changes. The curator checks each one alone.
-4. A note becomes active in one of the [two ways](#sessions-of-other-agents) below. Until then, it waits as a candidate.
+3. The model proposes at most six changes. The curator checks each one alone.
+4. When a candidate has enough support, a later call checks its evidence and its value. The note becomes active if it passes that check.
 5. A later session gets the active notes. See [what an agent gets](recall.md#what-an-agent-gets-at-a-session-start).
 
 An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
@@ -138,7 +138,7 @@ When a session starts with active notes or an old ledger, the archive asks the m
 
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
 
-- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
+- `status` shows the store state, item counts, how many notes are ready for the second look, and the review state. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
 - `show <item>` shows one item and its sources.
 - `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
 - `retire <item>` retires an item.

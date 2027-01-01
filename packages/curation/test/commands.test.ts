@@ -124,6 +124,16 @@ function runStatus(env: Env, over: CommandOptions = {}) {
 }
 
 describe('the status command', () => {
+  it('counts active notes and candidates that are ready for the second look', () => {
+    const env = setup();
+    commit(env, { items: [put('ready', 'wish', [1], { state: 'candidate', activeSinceMs: null, look: 'ready' }),
+      put('old', 'lesson', [1], { look: 'ready' }), put('wait', 'lesson', [1], { look: 'wait' })] });
+
+    const report = good(runStatus(env));
+
+    expect(formatStatus(report)).toContain('notes ready for the second look: 2');
+  });
+
   // TP-110
   it('reports counts, source loss, promoted notices, parked batches, pending forgets, purge debt and the review state', () => {
     const env = setup();
@@ -160,6 +170,7 @@ describe('the status command', () => {
       installed: true, enabled: true, generation: 1, revision: expect.any(Number), curator: { state: 'none' },
       dailyUsage: { calls: 0, tokens: 0 },
       waitingText: { chars: 0, oldestMs: null },
+      readyForLook: 0,
       items: {
         total: 4,
         byState: {
