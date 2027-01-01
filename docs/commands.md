@@ -30,6 +30,7 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 | `archive recall show <citation>` | Shows one event of a session. See [Recall](recall.md) |
 | `archive notes [words...]` | Searches active lessons and old devflow notes. See [Read the notes](curation.md#read-the-notes) |
 | `archive curation <sub>` | Runs a curation command. See [Manage the notes](curation.md#manage-the-notes) |
+| `archive curation list [--waiting \| --removed] [--json]` | Shows notes and their short codes. See [Manage the notes](curation.md#manage-the-notes) |
 | `archive add` | Stores one session of another agent from stdin. See [Add a session](#add-a-session) |
 | `archive add --held <session id>` | Lets one held session in. See [Add a session](#add-a-session) |
 | `archive forget <session id>...` | Forgets 1 to 1,000 sessions. See [Maintenance](#maintenance) |
@@ -83,7 +84,9 @@ After an interrupted write of version 0.3.0 or older, two sessions can share a n
 
 A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store was busy, or the write needs more than 2 seconds. The next capture tries it again.
 
-`doctor` also reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
+`doctor` reports the last curator call result in `curator`. `lastAnswer` explains why the curator refused the last answer or left out notes. It is `null` if there is nothing to report. `answerForm` is `text` for Claude Code, or `null` if its version is unknown.
+
+`dailyUsage` reports calls and tokens for the current UTC day. If a fault makes this field `null`, `dailyUsageFault` names the file and tells you what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, `doctor` also tells you if the store is still in `.archive/`.
 
 The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
 
@@ -106,6 +109,12 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 - A maintenance command that finds another one at work stops with `LOCK_BUSY`. Run it again later.
 
 ## Upgrade notes
+
+### From 0.3.x to 0.4.0
+
+- Update DevFlow and the `archive` command together on each machine that uses both.
+- The first run that can write the curation store changes it to format 2. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
+- If a lock or a running curator blocks the update, the worker or a later curation command can try again. Read commands can still show the old notes while the update waits.
 
 ### From 0.2.x to 0.3.0
 

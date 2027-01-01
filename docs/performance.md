@@ -50,7 +50,9 @@ The memory of a process is the peak resident set size of the whole process. It i
 
 ## Curator use
 
-Each project can make one call in 30 minutes. The worker groups extracts by text size and age. See [Curator costs](curation.md#what-the-calls-cost).
+An extract is due at 24,000 characters of new text or when the oldest new user message reaches 12 hours. A project can make one extract, second look or review call in 30 minutes. There is no daily call or token limit per project.
+
+Extracts send user messages, summaries and the last available answer of each turn. This cuts the text that the model reads. The token totals in `archive doctor` can include estimates when the actual counts are not available. See [curator costs](curation.md#what-the-calls-cost).
 
 ## Run the tests
 

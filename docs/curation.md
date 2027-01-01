@@ -1,6 +1,13 @@
 # Lessons and curation
 
-The curator reads your past sessions in the background. It keeps a short list of notes for the project: decisions, pitfalls and lessons. A new session starts with the active notes.
+The curator reads your past sessions in the background. It keeps a short list of notes for the project. A new session starts with the active notes, in this order:
+
+| Label | Kind | What it records |
+|---|---|---|
+| What you want | `wish` | A goal, requirement or preference that still applies after the task |
+| Decision | `decision` | A choice that still applies, and why you made it |
+| Trap | `pitfall` | A mistake to prevent, and what to do instead |
+| Way to work | `lesson` | A method that works in this project |
 
 ## What curation needs
 
@@ -26,9 +33,9 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 ## How a correction becomes a lesson
 
 1. A hook of Claude Code starts the worker at the start or end of a session, after a compact, or during a session after five captures. In another agent, our MCP server starts it when the server starts and when it ends.
-2. An extract is due at 24,000 waiting characters or when the oldest waiting message from you is 12 hours old. The worker checks each [class](#sessions-of-other-agents) on its own. Each project can make one call in 30 minutes.
-3. The model proposes at most six changes. The curator checks each one alone.
-4. When a candidate has enough support, a later call checks its evidence and its value. The note becomes active if it passes that check.
+2. An extract is due at 24,000 characters of new text or when the oldest new user message reaches 12 hours. The worker checks each [class](#sessions-of-other-agents) on its own. An extract must include a user message.
+3. The model proposes changes. The curator checks each one alone and keeps at most six.
+4. When a candidate has enough support, it waits for the [second look](#the-second-look). The note becomes active if it passes that check and there is room.
 5. A later session gets the active notes. See [what an agent gets](recall.md#what-an-agent-gets-at-a-session-start).
 
 An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
@@ -39,17 +46,29 @@ The first run reads only the ten newest sessions in the archive, by their start 
 
 | Limit | Value |
 |---|---|
-| Active notes | 30, and 10 of each type |
+| Active notes | 40 in all, with at most 10 of each kind |
 | Candidates | 50 |
-| Notes at a session start | 30 lines and 4,000 characters |
-| Candidate that never becomes active | Retired after 60 days |
-| Active note with no use | Retired after 90 days |
+| Notes at a session start | 40 note lines and 5,000 characters of note text |
+| Inactive candidate | The curator retires it after 60 days |
+| Active note with no use | The curator retires it after 90 days |
 
-A new note starts as a candidate. When the list has 50 candidates, the curator makes room by moving one to the graveyard. It selects by weakest best source, then by earliest date. A weak pack cannot displace a candidate with a class 1 source. The curator does not displace a pinned candidate. A note that two of its sessions contradict is retired. The curator never retires a pinned active note.
+A new note starts as a candidate. If the list is full, the curator can move a candidate to the removed list. It selects by the class of the best source, weakest first. If the class is the same, it selects the oldest note. A pack from class 2 or 3 cannot displace a candidate with a class 1 source. A pinned note stays as it is.
 
-The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
+Claude Code gets the notes at a new session start, after `/clear` and after a compact. A resumed session does not load them again. See [recall](recall.md#what-an-agent-gets-at-a-session-start) for the other agents.
 
-A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes. It leaves a note as it is when it did not read any of the messages that the note rests on.
+## The second look
+
+A wish can qualify for the second look after one clear message that you typed in Claude Code. Other note kinds need support from two sessions. A message from an agent, a question, a guess or an order for one task does not establish a wish.
+
+The second look is a separate call. It asks if the evidence supports the note, if the rule still applies and if it changes what an agent does. The model can keep, repair, drop or defer a note. If it drops the note, the curator retires it with a reason. If it defers the note or gives no usable answer, the note waits. New evidence can qualify it for another check.
+
+A replacement or proposed edit waits without changing the active note. A keep or repair result can activate the new note and remove the old one from the active list in one step. `accept` can also approve the change. `restore` can bring back the old note and remove its replacement from the active list.
+
+## Review of active notes
+
+The review clock starts with the first active note. A review is due after seven days, after five new notes become active, or when a count reaches 25 total or eight of one kind. The clock uses the end of the last round when that date is later. If there are no active notes that are not pinned, no review is due.
+
+Each round takes the active notes that are not pinned at its start. If they do not fit in one call, the curator checks them in parts. A review can correct, merge or retire a note only with evidence from its sources. The `status` command shows the next review date or why there is no date. It also shows if a round is in progress and what the last completed round changed.
 
 ## Sessions of other agents
 
@@ -72,10 +91,7 @@ A supported candidate is ready for approval. A wish needs one `typed` message or
 
 A source is one session. Copies of a session count as one. A change to an active note needs a `typed` message or strong messages from two sources. A patch or replacement leaves the old note active until the new note passes approval. Use `accept` to approve a candidate. Use `restore` to bring back a note and take its replacement out of the active list.
 
-One call holds sessions of one class only, and class 1 goes first. Classes 2 and 3 have more limits:
-
-- They add no source to a note that has 10 sources.
-- If the project has sessions of Claude Code, their calls leave 5 of the 10 calls and the tokens of one full call free.
+One extract holds sessions of one class. If more than one class is due, the strongest goes first. Classes 2 and 3 add no source to a note that has 10 sources. Of the sessions from `archive add`, only the newest 20 can wait for an extract.
 
 If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches. To keep the curator away from one agent, see [Leave out an agent](privacy.md#leave-out-an-agent).
 
@@ -85,7 +101,7 @@ Each note of an answer passes the checks alone. A bad note stays out, and the go
 
 The curator refuses a note for one of these reasons:
 
-- The form is wrong: a field is missing, wrong or extra, or the answer has more than three notes.
+- The form is wrong: a field is missing, wrong or extra, or the answer exceeds the limit for that call.
 - The evidence is wrong: a citation or an item was not in the input, or the evidence is too weak for the change.
 - The text is too long, is empty, or holds a character that is not permitted.
 - The text holds code marks, a web address, a file name with a dot or a possible secret.
@@ -96,32 +112,45 @@ The curator refuses a note for one of these reasons:
 
 The last reason is not a fault of the answer. Such a change stays out, and the rest of the answer is saved. The curator does not try it again, also when no other note stays.
 
-Claude Code reads the input once and gives a text answer in one turn. The curator accepts one JSON object, also in a code fence or with text on other lines. Codex uses its strict answer form.
+The curator asks Claude Code for a text answer in one turn. The answer must contain one JSON object. It can be in a code fence or have text on other lines.
 
 A failed paid try waits one hour, then six hours. After the third paid fault, the curator sets the work aside. A weak extract that gets a bad answer is set aside after the first paid fault. A sign-out or account usage limit does not use a try.
 
 To see the reason, run one of these commands:
 
 - `archive curation status` says why the curator refused the last answer, or how many notes it left out and why.
-- `archive doctor` gives the same text in `lastAnswer`. `answerForm` is `structured` or `text`.
+- `archive doctor` gives the same text in `lastAnswer`. `answerForm` is `text` for Claude Code, or `null` if its version is unknown.
 
 The call log holds the time, the token counts, a result code and the names of the failed checks. It never holds text of the answer.
 
 ## What the calls cost
 
-The calls use your Claude Code account. `archive doctor` shows the calls and the tokens of each UTC day.
-`archive curation status` and `archive doctor` show the calls and tokens for the current UTC day.
+The calls use your Claude Code account. There is no daily call or token limit per project. Each project can make one call in 30 minutes, for an extract, a second look or a review. The worker gives the second look first priority, then review, then extract. After two calls that are not extracts, a due extract goes first.
 
-| Limit or measurement | Value |
-|---|---|
-| Calls | One in 30 minutes for each project |
-| Input from your sessions and notes | 40,000 characters for each call |
+`archive curation status` and `archive doctor` show the calls and tokens for the current UTC day. `archive doctor` also shows the totals of earlier UTC days.
+
+| Input limit | Characters |
+|---|---:|
+| Session and note data for one call | 40,000 |
+| One user message | 4,000 |
+| One agent answer | 1,500 |
+| One summary | 4,000 |
+
+An extract keeps eligible user messages, summaries and only the last available answer of each turn. The second look and review read the cited evidence without this selection rule.
 
 If usage is unknown or a used slot has no log entry, the report counts the estimate for a full pack. A sign-out with no token count or zero tokens uses no call and no tokens of the day.
 
 A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read, `status` and `doctor` name the file.
 
 The estimate counts one token per two characters of input and adds 6,000 output tokens. It is not a limit.
+
+## Model test
+
+We tested the new prompts once on 16 made-up cases and 10 made-up notes for each model. Sonnet and the GPT model `sol` passed. Haiku passed 14 of 16 cases, below the required 15. It missed one note and made one title that repeats its line. The second look gave the expected result for all 10 notes on each model.
+
+The strict check for the Japanese case expected one note. Each model gave a second note for a rule that the user stated once. The repository test accepts a second note if it only waits. The GPT calls used the `claude` program, not Codex. The test did not use `gpt-6-luna`, the default GPT model of the Codex runner.
+
+We changed three lines of the prompt and tested Haiku again. It passed 16 of 16 cases and 10 of 10 notes in the second look. We did not test Sonnet or GPT with the changed prompt. Each case ran once for each prompt.
 
 ## Read the notes
 
@@ -139,16 +168,19 @@ When a session starts with active notes or an old ledger, the archive asks the m
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
 
 - `status` shows the store state, item counts, how many notes are ready for the second look, and the review state. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
-- `show <item>` shows one item and its sources.
+- `list [--waiting | --removed] [--json]` shows active notes by kind, followed by candidates that wait. `--waiting` shows only candidates. `--removed` shows only removed notes. Add `--json` to any of these views for JSON with full item IDs.
+- `show <item> [--json]` starts with Do, When, Why and From. It then shows the note ID and details. Use `--json` for the report fields.
 - `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
 - `retire <item>` retires an item.
-- `accept <item>` makes a candidate active.
-- `restore <item>` brings back a retired item.
+- `accept <item>` makes a candidate active if the active list has room.
+- `restore <item>` brings back a removed item if the active list has room.
 - `promote <item>` makes an active item a skill in `.claude/skills`. It writes the same file to `.agents/skills`, the folder that other agents read. If something else is there, it stays as it is, and `promote` says so. The item is promoted also then. `promote` does not touch `AGENTS.md`, `CLAUDE.md`, your home folder or Git.
-- `purge <item>` removes an item and every copy of it in the archive. The skill files that you made with `promote` stay, and `status` names them.
+- `purge <item>` deletes the note text and its copies from the curation store. This includes text in waiting notes, removed notes and note history. The skill files that you made with `promote` stay, and `status` names them.
 - `doctor` reports the state of the curation install in fixed fields.
 
-Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
+Use the full item ID or its last four characters with `show`, `pin`, `unpin`, `retire`, `accept`, `restore` or `promote`. Use the full ID with `purge`. If a short code matches more than one note, the command lists the matches and stops. Use the full ID to select one.
+
+Each command prints its result and sets the exit code. A failed command prints an error code and a message. It does not repeat the text of an argument.
 
 ## Devflow
 
