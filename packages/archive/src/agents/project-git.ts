@@ -11,9 +11,10 @@ import type { ProjectScope } from './form.js';
 const MAX_ASKED_FOLDERS = 100;
 const MAX_ASKED_PLACES = 100;
 
+/** The real path, in the letters in which the file system holds each name, also for a path that is typed in other ones. */
 export function realOf(path: string): string | undefined {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return undefined;
   }

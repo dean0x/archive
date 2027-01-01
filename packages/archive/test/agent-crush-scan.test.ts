@@ -1,6 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { NAMES, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -193,6 +195,16 @@ describe('the databases of a project', () => {
     database(own());
     symlinkSync(own(), join(p.root, 'alias'));
     crushList(global, [{ path: p.root, data_dir: join(p.root, 'alias') }]);
+
+    expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
+  });
+
+  it('takes the database of a start folder that is typed in other letters', context => {
+    const typed = join(dirname(p.root), basename(p.root).toUpperCase());
+    // Only a file system that takes both forms can show it.
+    if (!existsSync(typed)) context.skip();
+    database(own());
+    crushList(global, [{ path: typed, data_dir: join(typed, '.crush') }]);
 
     expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
   });
