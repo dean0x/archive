@@ -34,7 +34,7 @@ export interface Place {
 }
 
 /** The sessions of an agent, as the table and its reader list them. */
-export function sessionsIn({ agent, env, project }: Place) {
+export function sessionsIn({ agent, env, project }: Place, key: Buffer = Buffer.alloc(32)) {
   const row = AGENT_TABLE.find(one => one.key === agent) as AgentRow;
   const reader = AGENT_READERS.find(one => one.agent === agent) as AgentReader;
   let places = unwrap(sessionPlaces(row, env)) ?? [];
@@ -42,7 +42,7 @@ export function sessionsIn({ agent, env, project }: Place) {
     if (project === undefined) throw new Error(`${agent} needs the project in which it ran`);
     places = unwrap(reader.projectPlaces(places, { p: project, folders: [] })).places;
   }
-  return { reader, places, database: places[0] ?? '', sessions: unwrap(reader.list(places, LIST_LIMITS)).sessions };
+  return { reader, places, database: places[0] ?? '', sessions: unwrap(reader.list(places, LIST_LIMITS, key)).sessions };
 }
 
 /** What the store holds of one session after an ingest, and what the reader says of its origin. */
@@ -87,7 +87,7 @@ function storedOf(project: ProjectRef, id: SessionId): Pick<Read, 'events' | 'un
 /** Each session of an agent, the oldest first, taken into the store of a project. */
 export async function ingestAll(project: ProjectRef, place: Place): Promise<readonly Read[]> {
   const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-  const { reader, sessions } = sessionsIn(place);
+  const { reader, sessions } = sessionsIn(place, key);
   const headed = sessions.map(session => ({ session, head: unwrap(reader.head(session, key)) }))
     .toSorted((a, b) => a.head.startedAt.localeCompare(b.head.startedAt));
   const reads: Read[] = [];

@@ -201,6 +201,9 @@ export function terminalRelay(folder: string): string {
 /** The text of a screen of a terminal, with each control sequence as a space. */
 export const plainScreen = (screen: string): string => screen.replace(/\x1b\[[0-9;?<>=$ "]*[a-zA-Z~]/gu, ' ');
 
+/** A reader takes a closed database only when its last change is older than 50 ms. The product tries again later. */
+const SETTLE_MS = 200;
+
 export type Started = Exit & { readonly args: readonly string[] };
 
 /** The starts of one suite. Each has the time limit, and `ended` keeps how each one ended. */
@@ -211,9 +214,10 @@ export function startsOf(scratch: Scratch) {
     file: string, args: readonly string[], env: NodeJS.ProcessEnv, cwd: string,
   ): { readonly child: Running['child']; readonly exit: Promise<Started> } => {
     const running = scratch.start(file, args, { env, cwd, timeoutMs: START_LIMIT_MS });
-    const exit = running.exit.then(done => {
+    const exit = running.exit.then(async done => {
       const started = { ...done, args };
       ended.push(started);
+      await new Promise(settled => setTimeout(settled, SETTLE_MS));
       return started;
     });
     return { child: running.child, exit };

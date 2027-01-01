@@ -345,6 +345,8 @@ describe.runIf(ACTIVE)(CLINE_SUITE, () => {
     screenEnd = plainScreen(screen.slice(-3_000)).replace(/\s+/gu, ' ').slice(-600);
     tui.kill();
     await tui.exit;
+    // Cline runs in the session of its own terminal, so the stop of the relay does not reach it.
+    scratch.stopPrograms(programs.folder);
   }
 
   beforeAll(async () => {
