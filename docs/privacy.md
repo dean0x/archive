@@ -18,11 +18,22 @@ The call runs with no tools, no hooks and no MCP servers, and Claude Code stores
 ## Secrets
 
 - The archive replaces a secret with `[REDACTED:<rule>]` before it writes the text of a session to a file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`, also when a tool of a connected server or a background command reads the file. It also drops the output of a background command that it does not know.
-- This rule does not find a file that the call does not name. For example, `git diff` with no file name can show lines of such a file, and Gemini CLI can read a whole folder in one call. Keep such files out of Git and out of folders that an agent reads whole. To remove a session that holds such text, use `archive forget <session id>`.
-- The session files of Aider, Crush and Cline hold text that the archive leaves out. So, in a session of any agent, the archive drops the result of a call that names one of them, and keeps the call. Such a name is an Aider history file (`.aider.chat.history.md`, `.aider.input.history`, `.aider.llm.history`), a glob that starts with `.aider`, a `.crush` folder, `crush.db`, `share/crush`, the folder `.cline` or `.cline/data` with the sessions in it, or a variable that names such a file or folder.
-- Limits of that rule: it reads only names. A command that names such a file to leave it out of a search also loses its result. The result stays for a search of a whole folder that does not name the file, and for a command that prints sessions, such as `crush sessions` or `cline history`, in another agent. The rule does not cover the session files of other agents. A result that is already stored stays until the next update of the rules, when `archive redact --rerun` drops it. A stored command of Claude Code that was cut is judged only by the part that is left.
+- A result can also show lines of a secret file that the call does not name. Examples are `git diff`, a folder search and a folder read. The archive replaces only the part of that file with the marker. The other parts stay.
+- The archive knows a secret file by its name. So a file with a name such as `.env.example` or `credentials.ts` loses its part too.
+- The archive can miss the part of a secret file in these cases:
+  - A diff with no `diff --git` line, such as the output of `diff -ru`.
+  - The forms `git log --graph` and `git diff --word-diff`.
+  - The output of a diff viewer.
+  - A result inside a JSON text.
+  - A result that starts in the middle of a secret file, or that has its middle cut out.
+- The report of a subagent and an answer of the agent can hold a value of a secret file in free text.
+- In these cases, only the rules for known secrets protect the value. Keep secret files out of Git. To remove a session that holds such text, use `archive forget <session id>`.
+- The session files of the agents hold text that the archive leaves out. So, in a session of each agent, the archive drops the result of a call that names one, and keeps the call. In a result that shows several files, only the part of a session file goes.
+- For Aider, Crush and Cline, such a name is an Aider history file (`.aider.chat.history.md`, `.aider.input.history`, `.aider.llm.history`), a glob that starts with `.aider`, a `.crush` folder, `crush.db`, `share/crush`, the folder `.cline` or `.cline/data` with the sessions in it, or a variable that names such a file or folder.
+- For the other agents, such a name is the folder or the database of their sessions, such as `~/.codex/sessions` or a `.jsonl` file below `~/.claude/projects`. The `memory` folder of Claude Code stays readable.
+- Limits of that rule: it reads only names. A command that names such a file to leave it out of a search also loses its result. The result stays for a command that prints sessions, such as `crush sessions` or `cline history`, in another agent. A stored command of Claude Code that was cut is judged only by the part that is left.
 - Redaction cannot find every secret. Do not use it as your only control.
-- The rules come from [Gitleaks](https://github.com/gitleaks/gitleaks) v8.30.1. After an update of the rules, `archive redact --rerun` applies them to the stored text. See [Maintenance](commands.md#maintenance).
+- The rules come from [Gitleaks](https://github.com/gitleaks/gitleaks) v8.30.1. After an update of the rules, `archive redact --rerun` applies them to the stored sessions. `archive doctor` says when a run is necessary. See [Maintenance](commands.md#maintenance).
 
 ## What the archive keeps and does not keep
 

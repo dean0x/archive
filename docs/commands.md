@@ -81,6 +81,8 @@ In a stand-alone project, the field `otherAgents` says for each other agent if i
 
 After an interrupted write of version 0.3.0 or older, two sessions can share a number in the store. `doctor` names these sessions. No text is lost, and the next stored prompt repairs it.
 
+After an update of the rules for secrets, `doctor` gives the count of the sessions that were stored with older rules. It names the command [`archive redact --rerun`](#maintenance).
+
 A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store or a file of its agent was busy, or the write needs more than 2 seconds. The next capture tries it again.
 
 `doctor` also reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
@@ -101,11 +103,25 @@ Run these commands in the project folder, or in a subfolder of it. The project m
   - If the stored sessions of other agents change before the delete, the command makes its list of sessions again, at most 3 times. It prints the names of the last list. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing. Run the command again.
 - `archive forget --match <regex>` lists the sessions and the module items whose stored text still matches. It prints session ids and item ids, never the matched text. A long prompt of another agent can be stored in pieces. The command tests each piece, and also the joined pieces, so a match over a border is found. `^` and `$` then hold at the ends of each piece too. The regex has at most 1,024 characters and runs in a thread with a time limit of 30 seconds for each scan. If a scan does not finish, the command prints `not clean` on stderr and exits 1. It prints `clean` only if nothing matches and every scan finished.
 - Both `forget` commands remind you that the files of the agent keep the text until the agent deletes it. Snapshots and backups are out of scope.
-- `archive redact --rerun` applies the current redaction rules again to every stored string. It uses source transcripts when available. In managed mode it reads a transcript only with current consent. If consent ends, it uses only stored text for the rest of the run. Stored text can miss a secret cut at the text limit. For a session of another agent, it uses only the stored text. If it cannot judge a tool call whose stored text is cut, it prints `session <id>: cut tool calls that could not be judged: <n>. Their results stay.` Such a result can hold a secret. To remove it, run `archive forget <session id>`. In managed mode the command reports which text it can use. If a session has a tool call to drop and its `.src.json` file cannot be read, the command keeps the events of that session, names it and finishes the other sessions. It then exits 1. Repair the file and run the command again. A second run with no such session changes nothing.
+- `archive redact --rerun` applies the current redaction rules again to every stored string. It uses source transcripts when available. In managed mode it reads a transcript only with current consent. If consent ends, it uses only stored text for the rest of the run. Stored text can miss a secret cut at the text limit. If it cannot judge a tool call whose stored text is cut, it prints `session <id>: cut tool calls that could not be judged: <n>. Their results stay.` Such a result can hold a secret. To remove it, run `archive forget <session id>`. In managed mode the command reports which text it can use. If a session has a tool call to drop and its `.src.json` file cannot be read, the command keeps the events of that session, names it and finishes the other sessions. It then exits 1. Repair the file and run the command again. A second run with no such session changes nothing.
+  - In a project that is not managed, the command also reads the session files of other agents, but only where a capture can read them now. The agent must be on, `archive init` must have added its entry, and the file must still exist.
+  - A file that Git tracks is not read. In all other cases, and in a managed project, the command uses only the stored text of these sessions.
+  - After an update of the rules, run the command one time in each project, with no agent at work there.
+  - For a large store the run can take long. An estimate is 3 to 8 minutes for each GB of session files. This time is not measured.
+  - Until the end of the run, a search can still find old text.
 - `archive reindex` builds a new search index from the record. The cursor and every session stay.
 - A maintenance command that finds another one at work stops with `LOCK_BUSY`. Run it again later.
 
 ## Upgrade notes
+
+### From 0.3.x to 0.4.0
+
+The rules for secrets are new. See [Secrets](privacy.md#secrets).
+
+- A store of 0.3.x needs no change.
+- Text that only the new rules drop stays stored until you run `archive redact --rerun` with 0.4.0. See [Maintenance](#maintenance).
+- `archive doctor` says when a run is necessary.
+- Use one version on a project. Version 0.3.x applies its own rules, and it can store a result a second time. Then run the command again.
 
 ### From 0.2.x to 0.3.0
 

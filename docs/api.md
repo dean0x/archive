@@ -25,7 +25,7 @@ Use `projectFolders(root)` to get the root and each linked worktree of a project
 - Use `await appendFeedback(project, input)` to add feedback. The worker checks the note before the archive takes the lock.
 - Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.
 - Use `await matchSessions(project, regex, budgetMs)` to list the sessions whose stored events match a `RegExp` of at most 1,024 characters. The regex runs in a thread that the call ends at `budgetMs` (at most 300,000). The result is `{ sessions, complete }`. `complete: false` means that some text was not scanned. It never holds matched text.
-- Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the Claude Code folder, so the run can read the original text of a session that still exists.
+- Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the home folder and the variables of the agents, so the run can read the original text of a session that still exists.
 - Set `retention_days` in `archive/config.json` inside the store to expire sessions older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
 - If a call returns `LOCK_BUSY`, retry later. The capped error log can omit entries if two hooks write at once.
 
