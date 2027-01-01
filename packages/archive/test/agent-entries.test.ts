@@ -12,6 +12,7 @@ import { OTHER_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { writeCline } from '../../../tests/helpers/agent-cline.js';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -2410,7 +2411,8 @@ describe('crushrc, the script that Crush runs and that wins over crush.json', ()
 });
 
 describe('the release table', () => {
-  it('starts, writes and says nothing for OpenCode, Goose and Crush, which are on the machine', () => {
+  it('starts, writes and says nothing for OpenCode, Goose, Crush and Cline, which are on the machine', () => {
+    writeCline(join(home, '.cline/data/sessions'), { cwd: project.root, messages: [] });
     mkdirSync(ocDir(), { recursive: true });
     mkdirSync(join(home, '.local/share/opencode'), { recursive: true });
     writeFileSync(join(home, '.local/share/opencode/opencode.db'), '');
@@ -2424,8 +2426,8 @@ describe('the release table', () => {
     const outcomes = setUp({ table: AGENT_TABLE });
     const report = entryReport(project, options({ table: AGENT_TABLE }));
 
-    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose|crush):/u.test(name))).toEqual([]);
-    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose|crush/iu);
+    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose|crush|cline):/u.test(name))).toEqual([]);
+    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose|crush|cline/iu);
     expect([existsSync(join(home, '.agents')), readdirSync(ocDir()), readdirSync(crDir()), rows()])
       .toEqual([false, [], ['crushrc'], []]);
     expect(snapshot()).toMatchObject(before);

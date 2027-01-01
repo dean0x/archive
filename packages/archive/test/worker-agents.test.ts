@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLINE_SESSION, clinePrompt, writeCline } from '../../../tests/helpers/agent-cline.js';
 import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { servedProject } from '../../../tests/helpers/agent-server.js';
@@ -1087,15 +1088,19 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with a G
       db.prompt('ses_1', `An invented request to ${db.agent}.`);
       return unwrap(sessionIdFor('reader', db.agent, native));
     });
+    const cline = join(root, 'cline-sessions');
+    writeCline(cline, { cwd: p.root, messages: [clinePrompt('m01', 'An invented request to cline.')] });
+    sessions.push(unwrap(sessionIdFor('reader', unwrap(parseAgentKey('cline')), CLINE_SESSION)));
     const before = snapshot(root);
     unwrap(repairAtStart(p));
     unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
 
-    await run({ table: AGENT_TABLE }, { ...env(), ...databases[0]!.env, ...databases[1]!.env });
+    await run({ table: AGENT_TABLE },
+      { ...env(), ...databases[0]!.env, ...databases[1]!.env, CLINE_SESSION_DATA_DIR: cline });
 
     const decision = Object.keys((JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as { agents: object }).agents);
-    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false]);
-    expect(decision.filter(key => key === 'goose' || key === 'opencode')).toEqual([]);
+    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false, false]);
+    expect(decision.filter(key => key === 'goose' || key === 'opencode' || key === 'cline')).toEqual([]);
     expect(everything()).not.toContain('An invented request');
     expect([errorCodes(p), snapshot(root)]).toEqual([[], before]);
     expect(['.config/goose', '.config/opencode'].filter(folder => existsSync(join(homedir(), folder)))).toEqual([]);
