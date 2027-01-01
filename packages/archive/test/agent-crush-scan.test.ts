@@ -24,6 +24,7 @@ import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import { canScan, scanAgents } from '../src/agents/scan.js';
 import type { ScanReport } from '../src/agents/scan.js';
+import { forgetSessions } from '../src/forget.js';
 import { workFoldersOf } from '../src/git.js';
 import { createAgentWork } from '../src/mcp/work.js';
 import { clearWake, wakeRaised } from '../src/agents/wake.js';
@@ -420,6 +421,27 @@ describe('the scan of the Crush databases', () => {
     await run();
 
     expect([texts(), undone()]).toEqual([['Invented request.', 'Invented later request.'], []]);
+  });
+
+  it('does not bring a forgotten session back from the same session in a second database', async () => {
+    const db = database(own(), SESSION, 'Keep the secret lighthouse plan.');
+    db.message(SESSION, 'assistant', [crushText('The harbor step is kept.'), crushFinish('end_turn')]);
+    await run();
+    expect(texts()).toHaveLength(2);
+    unwrap(forgetSessions(p, [idOf()]));
+    const second = join(p.root, '.copy');
+    mkdirSync(second);
+    writeFileSync(join(second, 'crush.db'), readFileSync(db.file));
+    settle(join(second, 'crush.db'));
+    crushList(global, [{ path: p.root, data_dir: second }]);
+    const both = await run();
+    rmSync(own(), { recursive: true });
+
+    const alone = await run();
+
+    const all = everything();
+    expect([both.added, alone.added, stored(), all.includes('lighthouse'), all.includes('harbor')])
+      .toEqual([0, 0, false, false, false]);
   });
 
   it('keeps the stored session of a database that is gone', async () => {

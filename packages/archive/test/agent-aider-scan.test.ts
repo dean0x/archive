@@ -384,6 +384,31 @@ describe('the work folders of an Aider project', () => {
     expect([ids(), report.agents['aider']?.stored]).toEqual([[idOf()], 1]);
   });
 
+  // With the main file gone, the copy has an id of its own. Then the held list of `forget` stops it, which knows a
+  // session by two prompts in a row, each of 20 characters or more.
+  it.each<readonly [string, () => void]>([
+    ['beside the file of the main checkout', () => undefined],
+    ['with the file of the main checkout gone', () => rmSync(history())],
+  ])('does not bring a forgotten session back from a copy of the file in another work folder, %s', async (_name, then) => {
+    const two = aiderSession([
+      aiderTurn('Invented first long request.', 'Invented first answer.'),
+      aiderTurn('Invented second long request.', 'Invented second answer.'),
+    ]);
+    writeHistory(p.root, two);
+    await run();
+    expect(said()).toHaveLength(4);
+    unwrap(forgetSessions(p, [idOf()]));
+    const tree = join(outside, 'tree');
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    writeHistory(tree, two);
+    then();
+
+    await run();
+
+    expect([ids(), everything().includes('Invented first'), everything().includes('Invented second')])
+      .toEqual([[], false, false]);
+  });
+
   it('adds nothing after the main checkout got a new name', async () => {
     writeHistory(p.root, first);
     await run();
