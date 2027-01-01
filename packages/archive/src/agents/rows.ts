@@ -136,12 +136,9 @@ const HEADER_PREFIX = /^\s*(?:--- a\/|\+\+\+ b\/|\*\*\* (?:Update|Add|Delete) Fi
 const HEADER_MARKS = /[#*`:"'\u2018\u2019\u201c\u201d]/gu;
 /** A longer line is judged by its end, where the name of a file stands. */
 const MAX_HEADER_CHARS = 2_048;
-/** The start of a mention of a file of the folder, such as `@/src/a.ts` or, without its quotes, `@"/a file"`. */
-const MENTION = /^@ ?\//u;
 
 function namesListedHeader(line: string, folder: string): boolean {
-  const name = line.slice(-MAX_HEADER_CHARS).replace(HEADER_PREFIX, '').replaceAll(HEADER_MARKS, ' ').trim()
-    .replace(MENTION, '');
+  const name = line.slice(-MAX_HEADER_CHARS).replace(HEADER_PREFIX, '').replaceAll(HEADER_MARKS, ' ').trim();
   return name !== '' && isListedAddress(name, folder);
 }
 

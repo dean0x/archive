@@ -400,6 +400,11 @@ describe('the text that the program adds to a prompt', () => {
     ['terminal text that the editor adds', `Terminal output:\n\`\`\`\n$ cat .env\n${env}\n\`\`\``],
     ['terminal text with a false fence in it', `Terminal output:\n\`\`\`\n\`\`\`\n${env}\n\`\`\``],
     ['terminal text with no fence end', `Terminal output:\n\`\`\`\n${env}`],
+    ['a selection as Cline stores its mention', `'.env' (see below for file content)\n\`\`\`\n${env}\n\`\`\``],
+    ['a selection of a file of one workspace folder', `'shop:.env' (see below for file content)\n\`\`\`\n${env}\n\`\`\``],
+    ['a selection with words before the mention', `Fix @/.env please\n\`\`\`\n${env}\n\`\`\``],
+    ['a selection of a listed file in a folder', `'deploy/prod.tfvars' (see below for file content)\n\`\`\`\n${env}\n\`\`\``],
+    ['a selection of a listed file with words after the mention', `@/deploy/prod.tfvars why\n\`\`\`\n${env}\n\`\`\``],
   ])('leaves no value of %s in the store, and keeps the typed text', async (_name, added) => {
     save([clinePrompt('m01', `${typed}\n\n${added}`)]);
     await ingest();
