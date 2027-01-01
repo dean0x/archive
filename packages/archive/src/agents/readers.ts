@@ -135,7 +135,10 @@ export interface FileList {
 const isAbsent = (cause: unknown): boolean =>
   cause instanceof Error && 'code' in cause && (cause.code === 'ENOENT' || cause.code === 'ENOTDIR');
 
-/** The list of a reader of files. Its reads are never whole, so a part that is missing marks nothing. */
+/**
+ * The list of a reader of files. It is never `partial`: Cline has one document for a session, and a read of each other
+ * reader never says that it is whole. So a file that is not listed marks nothing.
+ */
 const fileListing = ({ limited, unread }: FileList, sessions: readonly ListedSession[]): Result<Listing> =>
   ok({ sessions, limited, ...(unread === undefined ? {} : { unread }) });
 
