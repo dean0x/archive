@@ -95,15 +95,15 @@ A reader gives `FormSession.parent`, the native id of the direct parent (Codex: 
 
 ## Component Interactions: writing a reader
 
-A reader gives a `FormSource`. `AGENT_READERS` (`agents/readers.ts`) lists, reads the head and makes the source for each agent; Crush takes its databases per project (`projectPlaces`). `agents/rows.ts` owns the row builders.
+A reader gives a `FormSource`. `AGENT_READERS` (`agents/readers.ts`) lists, reads the head and makes the source for each agent; Crush and Aider take files per project (`projectPlaces`). `agents/rows.ts` owns the row builders.
 
-- **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`. Content rows carry `imported`.
+- **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`.
 - **Ids**: `nativeId` or null (equal rows are then counted). `callId` only joins a call and its result, and two calls can have one id, so each reader chooses the row id. Two rows of one type from one source row need their own `part`.
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
 - **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time; with `whole`, stored events with no row get `undone`. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
-- **Memory**: the ingest keeps little for each event, so that a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
+- **Memory**: a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
 - **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code`, `qwen-code`, `goose`, `opencode`, `crush` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
 - **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
@@ -132,7 +132,7 @@ One thread is one session: the first file plus one per revert. `history_mode` pi
 Use it as: `readCodexThread(path, key)` (first row only), test `cwd`, then `codexSource({files, key})` with every file of the thread. Threads live in `sessions/` and `archived_sessions/`. Raise `CODEX_READER` when the rows change. Row id of a call and its result: `call_id`.
 
 ### The readers of Pi, Kimi Code, Qwen Code and Gemini CLI
-No prompt of these four is `typed`: a prompt of a person is `later`, others are `no`. **Run** is what a probe of the real program showed; **Source** comes only from its public source.
+No prompt of these four is `typed`: a prompt of a person is `later`, others are `no`. **Run**: a probe of the real program showed it. **Source**: only its public source.
 
 **Pi** (`agents/pi.ts`)
 - Place: `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl`. `PI_CODING_AGENT_SESSION_DIR` names the session folder; else `PI_CODING_AGENT_DIR` moves the agent folder. A moved `sessionDir` in settings or `--session-dir` is not followed.
@@ -178,6 +178,8 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 **OpenCode 1.19.6, OBSERVED**: `$XDG_DATA_HOME/opencode/opencode.db`, tables `session`, `message`, `part`; a sub-agent session has `parent_id`. Call and result are one `tool` part with `state.input` and `state.output`. Mid-stream a part is `pending` with empty content, or a text part has no `time.end`.
 
 **Cline 3.0.77, OBSERVED** (`agents/cline.ts`, off): `.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`, written in place (`agents/document.ts`, `inPlace`: no read between full scans, a stored one stays counted). `<user_input>` text is at most `claimed`. A `file` block gives only its path. An undo copies a session with no mark.
+
+**Aider** (`agents/aider*.ts`, off): one Markdown history per work folder; a session has a `signal`, as in a database. A file that Git tracks is not read.
 
 ## Constraints
 
@@ -261,8 +263,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/form.ts` - the reader interface
 - `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
 - `packages/archive/src/agents/identity.ts` - ids, keys, digests
-- `packages/archive/src/agents/read-state.ts`, `store/key-table.ts` - what a read keeps in memory
-- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `opencode*.ts`, `crush*.ts`, `cline.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - readers, shared parts
+- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `opencode*.ts`, `crush*.ts`, `cline.ts`, `aider*.ts`, `project-git.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - readers, shared parts
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts`, `install/own-file.ts` - the list of projects and the inserts
