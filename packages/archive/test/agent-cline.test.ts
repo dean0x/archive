@@ -451,6 +451,47 @@ describe('the text that the program adds to a prompt', () => {
   });
 });
 
+describe('the result of a search', () => {
+  const env = `KEY=${VALUE}`;
+  const searched = async (result: string): Promise<void> => {
+    save([
+      clinePrompt('m00', 'Invented prompt.'),
+      clineAnswer('m01', [clineCall('t1', 'search_codebase', { queries: ['KEY'] })]),
+      clineUser('m02', [clineResult('t1', [{ query: 'KEY', result, success: true }])]),
+    ]);
+    await ingest();
+  };
+  const head = 'Found 2 results for pattern: KEY\n';
+
+  it.each<readonly [string, string]>([
+    ['under the name of a listed file', `${head}\ndeploy/prod.tfvars:3:1\n> 3: ${env}\n`],
+    ['in the block above the name, where the lines before a match can stand',
+      `${head}\nsrc/a.ts:1:1\n  2: ${env}\n\ndeploy/prod.tfvars:3:1\n`],
+    ['in a result that was cut in the middle',
+      `${head}\n[... search output truncated: 90000 chars total. Narrow the pattern ...]\n  3: ${env}\n`],
+  ])('is dropped as a whole with text %s', async (_name, result) => {
+    await searched(result);
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toContain(LISTED_FILE_DROP);
+  });
+
+  it('stays when it names no listed file, also with a line that looks like a header', async () => {
+    const result = `${head}\nsrc/a.ts:1:1\n> 1: at .env:3:1\n`;
+    await searched(result);
+
+    expect(texts().join('\n')).toContain('at .env:3:1');
+  });
+
+  it.each([['x'], [':1'], ['a.ts:1:1\n']])('is judged in less than two seconds with a long text of %j', async part => {
+    const start = performance.now();
+
+    await searched(part.repeat(Math.ceil(1_000_000 / part.length)));
+
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+});
+
 describe('a continued old task', () => {
   const warning = 'Warning: this is a legacy conversation, which means tool names may have changed. Invented rest.';
   const messages = [

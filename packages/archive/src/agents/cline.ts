@@ -413,6 +413,34 @@ function givenOf(content: unknown, folder: string): Given | undefined {
   return { text: texts.join('\n'), pictures, encoded };
 }
 
+/**
+ * The name of a file in a result of `search_codebase` (tag cli-v3.0.77, `core/src/extensions/tools/executors/search.ts`):
+ * `<path>:<line>:<column>` on its own line, above lines such as `> 3: text`. With ripgrep, the lines before a match of
+ * one file stand under the file above, and a long result is left out in the middle, with names in it. So a result is
+ * not cut: it stays as a whole or not at all.
+ */
+const SEARCH_HEADER = /^(?![ >])([^\n]*):\d+:\d+\r?$/gmu;
+const SEARCH_CUT = '[... search output truncated: ';
+
+/** True if a text of the result can hold lines of a listed file. */
+function searchedListed(content: unknown, folder: string): boolean {
+  let listed = false;
+  jsonText(content, (_key, value) => {
+    if (typeof value === 'string' && !listed) {
+      listed = value.includes(SEARCH_CUT) || withoutListedFiles(value, folder, SEARCH_HEADER) !== value;
+    }
+    return value;
+  });
+  return listed;
+}
+
+/** The text of a result of `call`, without what it can hold of a listed file. */
+function judgedText(call: Call | undefined, content: unknown, text: string, folder: string): string {
+  // The answer to a question of the agent can hold what Cline adds to a typed text.
+  if (call?.tool === 'ask_question') return withoutAdded(text, folder);
+  return call?.tool === 'search_codebase' && searchedListed(content, folder) ? LISTED_FILE_DROP : text;
+}
+
 /** A result goes to the call of its id that waits. With more than one there, it can not be known, so it has no call. */
 function resultPartRows(reading: Reading, message: Message, part: Fields): readonly FormRow[] {
   const { tool_use_id: id, content } = part;
@@ -424,8 +452,7 @@ function resultPartRows(reading: Reading, message: Message, part: Fields): reado
   const { cwd } = reading.manifest;
   const given = givenOf(content, cwd);
   if (given === undefined) return unknown(message, 'cline.damaged', part);
-  // The answer to a question of the agent can hold what Cline adds to a typed text.
-  const text = call?.tool === 'ask_question' ? withoutAdded(given.text, cwd) : given.text;
+  const text = judgedText(call, content, given.text, cwd);
   return [
     ...resultRows(message.line, key, text, key), ...mediaRows(message.line, key, given.pictures, given.encoded),
   ];
