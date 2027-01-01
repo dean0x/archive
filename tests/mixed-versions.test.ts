@@ -8,17 +8,19 @@ import {
   realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { activeBin } from './helpers/active-bin.js';
+import { inventedDatabase } from './helpers/agent-databases.js';
 import { emptyRoot } from './helpers/archive-project.js';
 import { loggedErrors, recordErrorsUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
 import { installFakeAgents } from './helpers/fake-agent.js';
 import { installFakeClaude } from './helpers/fake-claude.js';
+import { inventedAgent } from './helpers/invented-agents.js';
 import { initialize, line } from './helpers/mcp-wire.js';
 import { OLD_ARCHIVES, OLD_CURATIONS, installReleased } from './helpers/released-package.js';
 import type { OldArchive, Released } from './helpers/released-package.js';
@@ -68,11 +70,10 @@ const claudeId = (n: number): string => `${(0x11110000 + n).toString(16)}-1111-4
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-/**
- * What differs between the old versions. 0.3.0 has the redaction rules of this build and reads the other agents itself.
- * After an interrupted write, and with a second worker, it can give two sessions one number.
- */
+/** What differs between the old versions. */
 interface Differences {
+  /** Its note store can use format 2 during doctor, forget and init. */
+  readonly acceptsFormat2: boolean;
   /** Its worker removes the wake flag of a hook of another agent, and can wait up to 60 s for its scan. */
   readonly usesWakeFlag: boolean;
   /** Its answer to the MCP entry that this build wrote for Codex. */
@@ -82,14 +83,19 @@ interface Differences {
 }
 const EXPECTED: Readonly<Record<OldArchive, Differences>> = {
   '0.2.5': {
-    usesWakeFlag: false,
+    acceptsFormat2: false, usesWakeFlag: false,
     agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, sharesNumbers: false,
   },
   '0.3.0': {
-    usesWakeFlag: true,
+    acceptsFormat2: false, usesWakeFlag: true,
     agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' }, sharesNumbers: true,
   },
+  '0.4.0': {
+    acceptsFormat2: true, usesWakeFlag: true,
+    agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' }, sharesNumbers: false,
+  },
 };
+const FORMAT_1_ARCHIVES = OLD_ARCHIVES.filter(version => !EXPECTED[version].acceptsFormat2);
 
 interface Run {
   readonly status: number | null;
@@ -125,14 +131,16 @@ function makeInstall(released: Released): Install {
 }
 
 /** A git project, a home of its own and the fake programs. No real agent program is on the search path. */
-function createWorld() {
+function createWorld(agentEnv: Readonly<Record<string, string>> = {}, at = AT) {
   const home = realpathSync(mkdtempSync(join(homedir(), 'mixed-home-')));
   const root = emptyRoot(true);
   const claude = installFakeClaude();
   const fakes = installFakeAgents(['codex']);
   const blocked = [BLOCKED_CLAUDE_FOLDER, BLOCKED_AGENTS_FOLDER].map(name => join(homedir(), name));
   const system = [dirname(process.execPath), '/usr/bin', '/bin'];
-  const env: NodeJS.ProcessEnv = { HOME: home, PATH: [fakes.dir, claude.dir, ...blocked, ...system].join(delimiter) };
+  const env: NodeJS.ProcessEnv = {
+    ...agentEnv, HOME: home, PATH: [fakes.dir, claude.dir, ...blocked, ...system].join(delimiter),
+  };
   const store = join(root, NAMES.gitDir, NAMES.gitStoreDir);
   const archive = join(store, NAMES.archiveDir);
   const codexHome = join(home, '.codex');
@@ -169,7 +177,7 @@ function createWorld() {
   const entry = (type: 'user' | 'assistant', content: unknown, more: object = {}): string => {
     entries += 1;
     return `${JSON.stringify({
-      type, uuid: `00000000-0000-4000-8000-${entries.toString(16).padStart(12, '0')}`, parentUuid: null, timestamp: AT,
+      type, uuid: `00000000-0000-4000-8000-${entries.toString(16).padStart(12, '0')}`, parentUuid: null, timestamp: at,
       cwd: root, gitBranch: 'main', version: '2.0.14', message: { role: type, content }, ...more,
     })}\n`;
   };
@@ -234,6 +242,7 @@ interface Side {
   readonly agent: string;
   readonly native_id: string;
   readonly copy_of: string | null;
+  readonly tools?: string;
 }
 
 /** The files of the sessions of the store, by name, with their paths. */
@@ -408,13 +417,19 @@ const LESSON = {
 };
 
 /**
- * Run a note worker with a stand-in for the model, which answers one note that cites the first prompt of two sessions.
- * `init` records the path of `claude`, so the stand-in takes that place for the run of the worker.
+ * Run a note worker with a stand-in for the model and return the text it got. `init` records the path of `claude`,
+ * so the stand-in takes that place for the run of the worker.
  */
-async function noteWorker(w: World, args: readonly string[]): Promise<Run> {
+async function noteWorker(w: World, args: readonly string[], options: {
+  readonly reply?: object; readonly modelRuns?: boolean;
+} = {}): Promise<string | null> {
+  const { modelRuns = true, reply = {
+    deltas: [{ kind: 'add', citations: [`${claudeId(1)}#1`, `${claudeId(3)}#1`], fields: LESSON }],
+  } } = options;
   const program = join(w.claude.dir, 'claude');
   const fake = readFileSync(program, 'utf8');
-  const reply = { deltas: [{ kind: 'add', citations: [`${claudeId(1)}#1`, `${claudeId(3)}#1`], fields: LESSON }] };
+  const dump = join(w.claude.dir, 'dump.json');
+  rmSync(dump, { force: true });
   writeFileSync(join(w.claude.dir, 'mode.json'), JSON.stringify({ mode: 'valid', reply: JSON.stringify(reply) }));
   copyFileSync(FAKE_MODEL, program);
   chmodSync(program, 0o755);
@@ -424,8 +439,8 @@ async function noteWorker(w: World, args: readonly string[]): Promise<Run> {
   await workersEnded();
   writeFileSync(program, fake);
   writeFileSync(join(w.claude.dir, 'mode.json'), '{}');
-  expect([run.status, run.stderr, existsSync(join(w.claude.dir, 'dump.json'))]).toEqual([0, '', true]);
-  return run;
+  expect([run.status, run.stderr, existsSync(dump)]).toEqual([0, '', modelRuns]);
+  return modelRuns ? readJson<{ stdin: string }>(dump).stdin : null;
 }
 
 /** A new note waits for a second look, at least 30 minutes later. Here the person accepts it. Returns the notes before and after. */
@@ -438,6 +453,25 @@ async function acceptNote(w: World, curation: readonly string[]): Promise<{ read
   return { waiting, accepted: await w.start([...curation, 'notes']).done };
 }
 
+const NEW_AGENT_SETTINGS = {
+  opencode: '.config/opencode/opencode.json', crush: '.config/crush/crush.json', goose: '.agents/plugins/archive/.mcp.json',
+} as const;
+
+/** Read the command and arguments from each agent's entry. */
+function newAgentCommands(w: World): [string, readonly string[]][] {
+  type OpenCodeEntry = { command: string[] };
+  type StdioEntry = { command: string; args: string[] };
+  const open = readJson<{ mcp: Record<string, OpenCodeEntry> }>(join(w.home, NEW_AGENT_SETTINGS.opencode));
+  const crush = readJson<{ mcp: Record<string, StdioEntry> }>(join(w.home, NEW_AGENT_SETTINGS.crush));
+  const goose = readJson<{ mcpServers: Record<string, StdioEntry> }>(join(w.home, NEW_AGENT_SETTINGS.goose));
+  const stdio = (entry: StdioEntry): string[] => [entry.command, ...entry.args];
+  return [
+    ['opencode', open.mcp[NAMES.mcpServer]!.command],
+    ['crush', stdio(crush.mcp[NAMES.mcpServer]!)],
+    ['goose', stdio(goose.mcpServers[NAMES.mcpServer]!)],
+  ];
+}
+
 describe('old and new versions on one store', () => {
   let released: Released;
   beforeAll(async () => {
@@ -448,7 +482,7 @@ describe('old and new versions on one store', () => {
   afterEach(({ task }) => (task.result?.state === 'pass' ? workersEnded() : workersEndedWithin(SCAN_WAIT_LIMIT_MS)),
     SCAN_WAIT_LIMIT_MS + 10_000);
 
-  it.each(OLD_ARCHIVES)('reads the archive with %s and refuses forget with a format 2 note store', async version => {
+  async function readNewStore(version: OldArchive): Promise<void> {
     const own = createWorld();
     const ownInstall = makeInstall(released);
     ownInstall.old(version);
@@ -467,15 +501,17 @@ describe('old and new versions on one store', () => {
 
     const runs = await everyCommand(w, install.bin, codex, 'gamma');
 
-    expect(outcomes(runs)).toEqual({ ...outcomes(expected),
+    const { acceptsFormat2 } = EXPECTED[version];
+    expect(outcomes(runs)).toEqual(acceptsFormat2 ? outcomes(expected) : { ...outcomes(expected),
       list: { status: 1, stderr: 'not clean: the search did not finish\n' },
       forget: { status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') },
     });
-    expect(health(runs)).toEqual({ ...health(expected), notes: { state: 'refused', check: 'UNTRUSTED_FILE' } });
+    expect(health(runs)).toEqual(acceptsFormat2 ? health(expected)
+      : { ...health(expected), notes: { state: 'refused', check: 'UNTRUSTED_FILE' } });
     for (const id of stored) expect(runs['list']!.stdout).toContain(id);
     expect(runs['search']!.stdout).toContain(codex.slice(0, 8));
     expect(runs['show']!.stdout).toContain('gamma request');
-    expect(storedEvents(w)).toEqual(before);
+    expect(storedEvents(w)).toEqual(acceptsFormat2 ? without(before, claudeId(1)) : before);
     // The prompts of the forgotten session are too short for a line in this list.
     expect(readFileSync(join(w.archive, NAMES.heldFile), 'utf8')).toBe(held);
     expect(damage(w)).toEqual([]);
@@ -485,9 +521,15 @@ describe('old and new versions on one store', () => {
     for (const id of sessionIds(w)) expect(listed).toContain(id);
     expect(await w.ok(install.bin, 'recall', 'search', 'gamma')).toContain(codex.slice(0, 8));
     await w.ok(install.bin, 'doctor');
-  }, 120_000);
+  }
 
-  it.each(OLD_CURATIONS)('refuses format 2 in curation %s and lets this build write notes', async library => {
+  it.each(FORMAT_1_ARCHIVES)('reads the archive with %s and refuses forget with a format 2 note store',
+    readNewStore, 120_000);
+
+  it('reads the archive and forgets with a format 2 note store in 0.4.0',
+    () => readNewStore('0.4.0'), 120_000);
+
+  it.each(OLD_CURATIONS.filter(version => version !== '0.4.0'))('refuses format 2 in curation %s and lets this build write notes', async library => {
     const w = createWorld();
     const install = makeInstall(released);
     install.update('codex');
@@ -505,6 +547,26 @@ describe('old and new versions on one store', () => {
     const curation = [released.program, THIS_CURATION];
     await noteWorker(w, [...curation, 'worker']);
     await acceptNote(w, curation);
+
+    expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
+    expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
+    expect(storedEvents(w)).toEqual(before);
+    expect(damage(w)).toEqual([]);
+  }, 120_000);
+
+  it('reads format 2 and writes notes with curation 0.4.0', async () => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    await newStore(w, install.bin);
+    const before = storedEvents(w);
+    const old = released.curation['0.4.0'];
+
+    expect(await w.start([...old, 'status']).done).toMatchObject({
+      status: 0, stderr: '', stdout: expect.stringContaining('items: 0'),
+    });
+    await noteWorker(w, [...old, 'worker']);
+    await acceptNote(w, old);
 
     expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
@@ -631,12 +693,14 @@ describe('old and new versions on one store', () => {
     const heldFile = join(w.archive, NAMES.heldFile);
     const held = readFileSync(heldFile, 'utf8');
     install.old(version);
-    const refused = await w.cli(install.bin, 'forget', claudeId(3), forgottenThread);
-    expect(refused).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
-    expect(storedEvents(w)).toEqual(before);
-    install.update('codex');
+    if (!EXPECTED[version].acceptsFormat2) {
+      const refused = await w.cli(install.bin, 'forget', claudeId(3), forgottenThread);
+      expect(refused).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
+      expect(storedEvents(w)).toEqual(before);
+      install.update('codex');
+    }
     await w.ok(install.bin, 'forget', claudeId(3), forgottenThread);
-    install.old(version);
+    if (!EXPECTED[version].acceptsFormat2) install.old(version);
     const heldNow = readFileSync(heldFile, 'utf8');
     expect(heldNow.startsWith(held)).toBe(true);
     // Only the thread has prompts that are long enough for a line.
@@ -837,7 +901,140 @@ describe('old and new versions on one store', () => {
     expect(damage(w)).toEqual([]);
   }, 120_000);
 
-  it.each(OLD_ARCHIVES)('leaves no agent entry after uninstall and refuses init with %s', async version => {
+  it('keeps sessions of new agents through 0.4.0 and back', async () => {
+    const folder = realpathSync(mkdtempSync(join(homedir(), 'mixed-agents-')));
+    const open = inventedAgent('opencode-2', folder);
+    const crush = inventedAgent('crush', folder);
+    const freshAt = new Date((Math.floor(Date.now() / 1_000) - 60) * 1_000).toISOString();
+    const w = createWorld({ ...open.env, ...crush.env }, freshAt);
+    const install = makeInstall(released);
+    install.update('opencode', 'crush', 'goose');
+    for (const agent of ['opencode', 'crush', 'goose']) mkdirSync(join(w.home, '.config', agent), { recursive: true });
+    writeFileSync(join(w.home, '.config/goose/config.yaml'), 'extensions: {}\n');
+    const gooseFolder = join(folder, 'goose/sessions');
+    mkdirSync(gooseFolder, { recursive: true });
+    copyFileSync(inventedDatabase('goose', folder).file, join(gooseFolder, 'sessions.db'));
+    const openText = 'The silver gate needs a new hinge.';
+    const crushText = 'Put the red lantern on the oak shelf.';
+    const freshText = 'Set the new brass latch on the bench.';
+    const addOpen = (name: string, text: string, at = freshAt): void => {
+      open.add(name, { folder: w.root, at });
+      open.prompt(name, text);
+      open.answer(name, `answer to ${text}`);
+    };
+    const yesterday = new Date(Date.parse(freshAt) - 86_400_000).toISOString();
+    addOpen('ses_1', openText, yesterday);
+    crush.add('crush-1', { folder: w.root, at: freshAt });
+    crush.prompt('crush-1', crushText);
+    crush.answer('crush-1', `answer to ${crushText}`);
+    w.write(1, ...PROMPTS.first);
+    const init = await w.ok(install.bin, 'init');
+    const settings = Object.values(NEW_AGENT_SETTINGS).map(name => join(w.home, name));
+    expect(settings.filter(path => !existsSync(path)), init).toEqual([]);
+    await w.capture(install.bin, 1);
+    const commands = newAgentCommands(w);
+    const entryText = settings.map(path => readFileSync(path, 'utf8'));
+    const idOf = (native: string): string => {
+      const ids = sessionIds(w).filter(id => sideOf(w, id)?.native_id === native);
+      expect(ids, native).toHaveLength(1);
+      return ids[0]!;
+    };
+    const openId = idOf('ses_1');
+    const crushId = idOf('crush-1');
+    expect(sessionIds(w)).toEqual([claudeId(1), openId, crushId].sort());
+    expect(storedTexts(w)).toEqual(expect.arrayContaining([openText, crushText]));
+    const before = storedEvents(w);
+
+    install.old('0.4.0');
+    const doctor = await w.ok(install.bin, 'doctor');
+    expect(health({ doctor: { status: 0, stdout: doctor, stderr: '' } })).toMatchObject({
+      hooks: { missing: [], foreign: [], unresolvable: false }, recall: { mcp: 'registered' },
+      notes: { state: 'open', check: 'ok' },
+    });
+    expect(await w.ok(install.bin, 'recall', 'search', 'silver gate')).toContain(openId.slice(0, 8));
+    expect(await w.ok(install.bin, 'recall', 'show', `${openId.slice(0, 8)}#1`)).toContain(openText);
+    expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 0');
+    expect(await w.ok(install.bin, 'curation', 'list')).toBe('There are no curation notes.\n');
+
+    const input = line(initialize('2025-06-18')) + line({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    for (const [agent, [node, ...args]] of commands) {
+      expect([node, ...args]).toEqual([process.execPath, install.bin, 'mcp', '--agent', agent]);
+      const served = await w.start(args, input).done;
+      expect([served.status, served.stderr], agent).toEqual([0, '']);
+      expect(served.stdout.trim().split('\n').map(row => JSON.parse(row) as unknown), agent).toEqual([
+        { jsonrpc: '2.0', id: 1, result: expect.objectContaining({ capabilities: {},
+          serverInfo: expect.objectContaining({ name: NAMES.mcpServer }) }) },
+        { jsonrpc: '2.0', id: 2, result: { tools: [] } },
+      ]);
+    }
+    await workersEnded();
+
+    const sessionFolder = join(w.archive, NAMES.sessionsDir);
+    const sessionBytes = files(sessionFolder);
+    expect(sideOf(w, openId)?.tools).toBe('3');
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 1 session, 2 already current\n');
+    expect(sideOf(w, openId)?.tools).toBe('1');
+    const changes = difference(sessionBytes, files(sessionFolder));
+    expect({ ...changes, changed: changes.changed.map(name => basename(name)) }).toEqual({
+      added: [], removed: [], changed: [`${openId}${NAMES.agentSuffix}`],
+    });
+    expect(storedEvents(w)).toEqual(before);
+
+    const decisionPath = join(w.archive, NAMES.agentsFile);
+    const decision = readFileSync(decisionPath, 'utf8');
+    const curation = join(w.store, NAMES.curationDir);
+    const savedCuration = join(folder, 'curation-copy');
+    cpSync(curation, savedCuration, { recursive: true });
+    const worker = [install.bin, NAMES.curationWorkerCommand];
+    const reply = { deltas: [] };
+    // Only the prompt of OpenCode is old enough for this run. Give both runs the same curation store.
+    writeFileSync(decisionPath, JSON.stringify({ ...readJson<object>(decisionPath), off: ['opencode'] }));
+    await noteWorker(w, worker, { reply, modelRuns: false });
+    writeFileSync(decisionPath, decision);
+    rmSync(curation, { recursive: true });
+    cpSync(savedCuration, curation, { recursive: true });
+    const packed = await noteWorker(w, worker, { reply });
+    expect(packed?.includes(openText), 'The curator gets the prompt while OpenCode is on').toBe(true);
+
+    expect(await w.ok(install.bin, 'forget', openId)).toContain('forgot 1 session');
+    await workersEnded();
+    expect(storedEvents(w)).toEqual(without(before, openId));
+    addOpen('ses_2', freshText);
+    const oldClaudeText = 'Put the chalk in the tray.';
+    w.write(1, oldClaudeText);
+    w.readAgentsAgain();
+    await w.capture(install.bin, 1);
+    const afterOldCapture = storedEvents(w);
+    expect(without(afterOldCapture, claudeId(1))).toEqual(without(before, openId, claudeId(1)));
+    const claudeBefore = before[claudeId(1)]!;
+    expect(afterOldCapture[claudeId(1)]?.slice(0, claudeBefore.length)).toEqual(claudeBefore);
+    expect(afterOldCapture[claudeId(1)]).toHaveLength(claudeBefore.length + 2);
+    expect(storedTexts(w)).toEqual(expect.arrayContaining([oldClaudeText, `answer to ${oldClaudeText}`]));
+
+    expect(await w.ok(install.bin, 'uninstall')).toContain('uninstalled');
+    await workersEnded();
+    expect(settings.map(path => readFileSync(path, 'utf8'))).toEqual(entryText);
+
+    install.update('opencode', 'crush', 'goose');
+    await w.ok(install.bin, 'init');
+    w.readAgentsAgain();
+    await w.capture(install.bin, 1);
+    const freshId = idOf('ses_2');
+    const after = storedEvents(w);
+    expect(without(after, freshId)).toEqual(afterOldCapture);
+    expect(after[freshId]).toHaveLength(2);
+    expect(Object.keys(files(sessionFolder)).filter(name => name.endsWith(NAMES.jsonlSuffix))).toHaveLength(3);
+    expect(storedTexts(w)).toEqual(expect.arrayContaining([freshText, `answer to ${freshText}`]));
+    expect(await w.ok(install.bin, 'recall', 'search', 'silver gate')).toBe('No results.\n');
+    expect(damage(w)).toEqual([]);
+
+    expect(await w.ok(install.bin, 'uninstall')).toContain('uninstalled');
+    await workersEnded();
+    const namesEntry = (path: string): boolean => existsSync(path) && readFileSync(path, 'utf8').includes(install.bin);
+    expect(settings.filter(namesEntry)).toEqual([]);
+  }, 180_000);
+
+  async function uninstallAndInit(version: OldArchive): Promise<void> {
     const w = createWorld();
     const install = makeInstall(released);
     for (const key of EVERY_AGENT) mkdirSync(join(w.home, AGENT_FOLDERS[key]!), { recursive: true });
@@ -863,7 +1060,7 @@ describe('old and new versions on one store', () => {
     install.old(version);
     const answer = EXPECTED[version].agentServer;
     const served = await w.start(args, line(initialize('2025-06-18'))).done;
-    // The server of 0.3.0 asks for a scan at its start and at its end. 0.2.5 starts no worker here.
+    // A server with a wake flag asks for a scan at its start and at its end.
     await (EXPECTED[version].usesWakeFlag ? workersEndedWithin(SCAN_WAIT_LIMIT_MS) : workersEnded());
     expect(served.status).toBe(answer.status);
     expect(served.stdout).toEqual(answer.stdout === '' ? '' : expect.stringContaining(answer.stdout));
@@ -883,8 +1080,13 @@ describe('old and new versions on one store', () => {
     };
     expectNoEntry();
     install.old(version);
-    expect(await w.cli(install.bin, 'init')).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
-    expectNoEntry();
+    if (EXPECTED[version].acceptsFormat2) {
+      await w.ok(install.bin, 'init');
+      expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
+    } else {
+      expect(await w.cli(install.bin, 'init')).toMatchObject({ status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') });
+      expectNoEntry();
+    }
     install.update(...EVERY_AGENT);
     await w.ok(install.bin, 'init');
     w.write(1, 'sigma question after the way back');
@@ -899,5 +1101,11 @@ describe('old and new versions on one store', () => {
       hooks: { missing: [], foreign: [] }, recall: { mcp: 'registered' }, errorLog: { lines: 0 },
     });
     expect(damage(w)).toEqual([]);
-  }, 300_000);
+  }
+
+  it.each(FORMAT_1_ARCHIVES)('leaves no agent entry after uninstall and refuses init with %s',
+    uninstallAndInit, 300_000);
+
+  it('leaves no agent entry after uninstall and lets 0.4.0 set up its entries',
+    () => uninstallAndInit('0.4.0'), 300_000);
 });

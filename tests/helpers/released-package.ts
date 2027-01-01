@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { createScratch } from './agent-scratch.js';
 
 /** The released versions of `@dean0x/archive` that share a store with this build. */
-export const OLD_ARCHIVES = ['0.2.5', '0.3.0'] as const;
+export const OLD_ARCHIVES = ['0.2.5', '0.3.0', '0.4.0'] as const;
 export type OldArchive = (typeof OLD_ARCHIVES)[number];
 /** The released versions of the curation library. */
-export const OLD_CURATIONS = ['0.2.0', '0.3.0'] as const;
+export const OLD_CURATIONS = ['0.2.0', '0.3.0', '0.4.0'] as const;
 export type OldCuration = (typeof OLD_CURATIONS)[number];
 
 // A curation package is a library with no program. This one calls it: `<library> worker` runs the note worker,
@@ -51,8 +51,10 @@ export async function installReleased(): Promise<Released> {
   const curation = async (version: OldCuration): Promise<readonly string[]> =>
     [program, join(await scratch.install(`curation-${version}`, '@dean0x/curation', version), 'dist', 'index.js')];
   // One install at a time: they share the npm cache.
-  const bins = { '0.2.5': await archive('0.2.5'), '0.3.0': await archive('0.3.0') };
-  const libraries = { '0.2.0': await curation('0.2.0'), '0.3.0': await curation('0.3.0') };
+  const bins = { '0.2.5': await archive('0.2.5'), '0.3.0': await archive('0.3.0'), '0.4.0': await archive('0.4.0') };
+  const libraries = {
+    '0.2.0': await curation('0.2.0'), '0.3.0': await curation('0.3.0'), '0.4.0': await curation('0.4.0'),
+  };
   writeFileSync(program, CURATION_PROGRAM);
   return { bins, program, curation: libraries, close: scratch.close };
 }
