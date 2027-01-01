@@ -1,5 +1,5 @@
 import { NAMES, err, ok } from '@internal/contract';
-import { DAILY_USAGE_UNAVAILABLE, FULL_PACK_TOKEN_ESTIMATE, costsNothing } from '../core/daily-budget.js';
+import { DAILY_USAGE_UNAVAILABLE, FULL_PACK_TOKEN_ESTIMATE, costsNoSlot } from '../core/daily-budget.js';
 import type { DailyUsage } from '../core/daily-budget.js';
 import type { ShellResult } from '../core/errors.js';
 import { SLOT_DAY_MS, within } from '../core/schedule.js';
@@ -52,7 +52,7 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
     const stamp = Date.parse(at);
     // A free call is not counted. Its slot is freed, or is still used when the run ended first. So its line takes
     // the slot of its own time only, never the slot of another call.
-    const free = costsNothing(code, { inputTokens, outputTokens });
+    const free = costsNoSlot(code, { inputTokens, outputTokens });
     // New rows match exactly. Match each old row at most once, within the old worker run time.
     const index = unmatched.findIndex(slot => free ? slot === stamp : slot <= stamp && stamp - slot <= LEGACY_START_MS);
     const [matched] = index < 0 ? [] : unmatched.splice(index, 1);

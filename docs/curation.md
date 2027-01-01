@@ -114,7 +114,7 @@ The last reason is not a fault of the answer. Such a change stays out, and the r
 
 The curator asks Claude Code for a text answer in one turn. The answer must contain one JSON object. It can be in a code fence or have text on other lines.
 
-A failed paid try waits one hour, then six hours. After the third paid fault, the curator sets the work aside. A weak extract that gets a bad answer is set aside after the first paid fault. A sign-out or account usage limit does not use a try.
+A failed paid try waits one hour, then six hours. After the third paid fault, the curator sets the work aside. A weak extract that gets a bad answer is set aside after the first paid fault. A sign-out or account usage limit uses no try if both token counts are absent or both are zero.
 
 To see the reason, run one of these commands:
 

@@ -5,7 +5,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCheckOutput, parseCuratorOutput } from '../core/curator-io.js';
 import type { CheckReply, PackedBatch } from '../core/curator-io.js';
-import { costsNothing } from '../core/daily-budget.js';
+import { costsNoSlot, costsNothing } from '../core/daily-budget.js';
 import { UNKNOWN_USAGE } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
@@ -200,8 +200,8 @@ export interface CuratorRequest {
   readonly checkLaunch: () => ShellResult<string | void>;
   /** Check the grant again just before the call log write. */
   readonly canRecord?: () => boolean;
-  /** Free the slot of a call that cost nothing. It runs after the call log line is written. */
-  readonly refund?: () => void;
+  /** Return an unpaid try after the call log write. Free its slot unless `freeSlot` is false. */
+  readonly refund?: (freeSlot?: boolean) => void;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
 }
 
@@ -509,7 +509,8 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
     if (at !== undefined && request.canRecord?.() !== false) {
       logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);
     }
-    if (at === undefined || (!reply.ok && costsNothing(reply.error.code, usage))) request.refund?.();
+    if (at === undefined) request.refund?.();
+    else if (!reply.ok && costsNothing(reply.error.code, usage)) request.refund?.(costsNoSlot(reply.error.code, usage));
     return reply.ok && !removed.ok ? removed : reply;
   });
   return { result, stop: watched.stop };

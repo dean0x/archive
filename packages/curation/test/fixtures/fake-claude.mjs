@@ -77,6 +77,10 @@ function run() {
       process.stdout.write('Claude usage limit reached synthetic-marker');
       process.exitCode = 1;
       break;
+    case 'usage-limit-envelope':
+      process.stdout.write(envelope({ is_error: true, result: 'Claude usage limit reached', usage: config.usage }));
+      process.exitCode = 1;
+      break;
     case 'max-turns':
       process.stdout.write(envelope({ is_error: true, subtype: 'error_max_turns' }));
       process.exitCode = 1;

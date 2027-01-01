@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseAgentId, parseCitation } from '@internal/contract';
 import type { Citation, ErrorCode, SessionId } from '@internal/contract';
+import { costsNoSlot, costsNothing } from '../../src/core/daily-budget.js';
+import { UNKNOWN_USAGE } from '../../src/core/envelope.js';
 import { curationErr } from '../../src/core/errors.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../src/core/install.js';
 import type { CurationErrorCode, ShellResult } from '../../src/core/errors.js';
@@ -60,9 +62,11 @@ const stopped = async (): Promise<ShellResult<void>> => ok(undefined);
 export const answer = (make: (request: CuratorRequest) => readonly CuratorDelta[]): Behaviour =>
   request => ({ result: Promise.resolve(ok(make(request))), stop: stopped });
 
-/** A child that fails with `code`. */
-export const fail = (code: CurationErrorCode): Behaviour =>
-  () => ({ result: Promise.resolve(curationErr(code)), stop: stopped });
+/** A child that fails with `code` and has no token counts. */
+export const fail = (code: CurationErrorCode): Behaviour => request => {
+  if (costsNothing(code, UNKNOWN_USAGE)) request.refund?.(costsNoSlot(code, UNKNOWN_USAGE));
+  return { result: Promise.resolve(curationErr(code)), stop: stopped };
+};
 
 /** A child that fails with a code of the archive contract. */
 export const failArchive = (code: ErrorCode): Behaviour =>

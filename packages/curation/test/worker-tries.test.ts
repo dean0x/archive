@@ -5,7 +5,7 @@ import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { put } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
-import { HOUR, LIMIT, MINUTE, createRig, fail, failArchive, good, hang } from './fixtures/worker-rig.js';
+import { HOUR, LIMIT, MINUTE, createRig, fail, failArchive, good, hang, installFakeModel } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
 
 useHomeTrap();
@@ -49,6 +49,21 @@ it('parks without calling after three workers end between charge and answer', as
   expect(rig.requests).toHaveLength(3);
 });
 
+it.each([
+  ['sign-out-envelope', 'CURATION_SIGNED_OUT', { input_tokens: 3, output_tokens: 2 }],
+  ['usage-limit-envelope', 'CURATION_USAGE_LIMIT', { input_tokens: 0, output_tokens: 2 }],
+  ['usage-limit-envelope', 'CURATION_USAGE_LIMIT', { output_tokens: 0 }],
+] as const)('keeps the paid try for %s with %j and %j', async (mode, reason, usage) => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  const { curator } = installFakeModel(rig, { mode, usage });
+  for (const count of [1, 2, 3]) {
+    expect(await rig.go({ curator })).toMatchObject({ reason, parked: count === 3 });
+    expect(attempts(rig)).toMatchObject([{ mode: 'extract', count }]);
+    rig.advance(6 * HOUR);
+  }
+});
+
 it.each(['CURATION_USAGE_LIMIT', 'CURATION_SIGNED_OUT'] as const)('does not charge a try for %s', async code => {
   const rig = createRig();
   rig.seed(1, 6);
@@ -59,6 +74,18 @@ it.each(['CURATION_USAGE_LIMIT', 'CURATION_SIGNED_OUT'] as const)('does not char
     rig.advance(24 * HOUR);
   }
   expect(rig.requests).toHaveLength(4);
+});
+
+it.each([undefined, { input_tokens: 0, output_tokens: 0 }])('restores side runs but keeps the slot for a free usage limit (%j)', async usage => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  rig.raw(db => db.exec('UPDATE budgets SET side_runs = 2'));
+  const { curator } = installFakeModel(rig, { mode: 'usage-limit-envelope', usage });
+
+  expect(await rig.go({ curator })).toMatchObject({ reason: 'CURATION_USAGE_LIMIT', parked: false });
+  expect(attempts(rig)).toEqual([]);
+  expect(rig.snapshot().budgets.sideRuns).toBe(2);
+  expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'used' }]);
 });
 
 it('clears a paid try when the same work succeeds', async () => {

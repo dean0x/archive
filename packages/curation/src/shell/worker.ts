@@ -338,8 +338,7 @@ function recordRunFailure(
   const prior = failureState(snapshot);
   const part = job?.reviewPart;
   const key = held.charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
-  const unpaid = code === 'CURATION_SIGNED_OUT' || code === 'CURATION_USAGE_LIMIT';
-  const tries = unpaid ? undefined : spent ? PARK_AFTER_FAILURES : held.charge?.count;
+  const tries = spent ? PARK_AFTER_FAILURES : held.charge?.count;
   const next = tries !== undefined && key !== null
     ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent || kind === 'batch')))
     : recordFailure(prior, 'environment', null, nowMs);
@@ -428,7 +427,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const spent = triesSpent(store, run.deadline(), work);
   if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);
   if (spent.value) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, false, true);
-  const refund = (free: boolean): void => {
+  const refund = (free = true): void => {
     if (held.charge === undefined) return;
     const { previousSideRuns } = held.charge;
     const returned = refundTry(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), work, deps.now(), previousSideRuns, free);
@@ -459,7 +458,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
-    refund: () => refund(true),
+    refund,
   }, bound.value);
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
@@ -481,7 +480,6 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
-    if (code === 'CURATION_SIGNED_OUT' || code === 'CURATION_USAGE_LIMIT') refund(false);
     return recordRunFailure(held, snapshot, code, job, true, code === 'CURATION_TRIES_SPENT');
   }
   if (job.mode === 'check' && 'mode' in reply.value) return commitCheckReply(held, snapshot, job, reply.value);
