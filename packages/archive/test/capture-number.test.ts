@@ -612,22 +612,24 @@ describe('the first run of the curation on a store where sessions share a number
 
   /** One run of the curation: the scan, then the positions that it gives are stored. */
   function curator() {
-    const positions = new Map<SessionId, { scanSeq: number; deliverSeq: number; userEvents: number }>();
-    let stored: Omit<ScanInput, 'positionsOf'> = { header: { position: 0, upper: null }, delivery: 0 };
+    const positions = new Map<SessionId, { scanSeq: number; deliverSeq: number; userEvents: number; chars: number; oldestMs: number | null }>();
+    let stored: Omit<ScanInput, 'positionsOf' | 'nowMs'> = { header: { position: 0, upper: null }, delivery: 0 };
     const archive = { listRecentSessions, listSessions, readEvents, sessionOrigins } as Parameters<typeof scanArchive>[1];
     return {
       stored: () => ({ ...stored, positions: positions.size }),
       /** The sessions that wait for the model, or the code of a run that stored nothing. */
       run(): SessionId[] | string {
         const outcome = scanArchive(p, archive, { headerPage: 100, eventPage: 100 }, {
-          ...stored,
+          ...stored, nowMs: Date.UTC(2026, 11, 14),
           positionsOf: ids => ok(new Map(ids.flatMap(id => {
             const at = positions.get(id);
             return at === undefined ? [] : [[id, at] as const];
           }))),
         });
         if (!outcome.ok) return outcome.error.code;
-        for (const { sessionId, ...at } of outcome.value.moves) positions.set(sessionId, at);
+        for (const { sessionId, chars = 0, oldestMs = null, ...at } of outcome.value.moves) {
+          positions.set(sessionId, { ...at, chars, oldestMs });
+        }
         stored = { header: outcome.value.header, delivery: outcome.value.delivery };
         return outcome.value.tracked.filter(one => one.position.deliverSeq < one.eventCount)
           .map(one => one.sessionId).toSorted();

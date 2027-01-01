@@ -4,19 +4,17 @@ import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  MAX_HEADER_PAGES, advanceDelivery, advanceScan, canDeliver, canScan, classOfRun, passedSessions, projectCursor,
+  MAX_EVENT_READS, MAX_HEADER_PAGES, advanceDelivery, advanceScan, canDeliver, canScan, classOfRun, passedSessions, projectCursor,
 } from '../core/schedule.js';
 import type { ReadUse, SessionCursor } from '../core/schedule.js';
-import { promptSpans, sessionEntries } from '../core/session-entries.js';
-import type { OriginFacts, TrustClass } from '../core/session-entries.js';
+import { pendingText, promptSpans, sessionEntries, textEntries } from '../core/session-entries.js';
+import type { OriginFacts, PendingText, TextEntry, TrustClass } from '../core/session-entries.js';
 import type { ArchivePort } from './ports.js';
 import type { HeaderScan, ParkedBatch, SessionMove } from './store.js';
 import { UNREADABLE_ROW } from './worker-facts.js';
 
-// The archive reads of one worker run (AC-7). A run reads at most five header pages and 20 event reads. Ten of the
-// reads belong to delivery, so a scan of pages with no user event can never starve it. Only a session of Claude Code
-// needs a scan read: the origin of another session says what counts. The positions are durable: the header scan
-// position, the position of each session and the project delivery cursor.
+// A run reads at most five header pages and 20 event pages. Ten event reads are reserved for delivery.
+// For other agents, the origin gives the prompt count. The scan reads their text to measure its size and age.
 
 export type ScanArchive = Pick<ArchivePort, 'listRecentSessions' | 'listSessions' | 'readEvents' | 'sessionOrigins'>;
 
@@ -45,23 +43,33 @@ const SCAN_KINDS = ['user'] as const;
 const DELIVERY_KINDS = ['user', 'assistant', 'summary'] as const;
 /** Another agent stores most of its prompts as `system`. */
 const OTHER_AGENT_KINDS = [...DELIVERY_KINDS, 'system'] as const;
-const START: SessionCursor = Object.freeze({ scanSeq: 0, deliverSeq: 0, userEvents: 0 });
+const NO_TEXT: PendingText = Object.freeze({ chars: 0, oldestMs: null });
+const START: MeasuredCursor = Object.freeze({ scanSeq: 0, deliverSeq: 0, userEvents: 0, ...NO_TEXT });
 
 /** One session of the run, in capture order, with the position that the run reached. */
 export interface TrackedSession {
   readonly sessionId: SessionId;
   readonly captureSeq: number;
   readonly eventCount: number;
-  readonly position: SessionCursor;
+  readonly position: MeasuredCursor;
   readonly origin: OriginFacts;
+  readonly text?: TextWindow;
 }
 
+interface TextWindow {
+  readonly entries: readonly TextEntry[];
+  readonly complete: boolean;
+}
+
+type MeasuredCursor = SessionCursor & PendingText;
+
 export interface ScanInput {
+  readonly nowMs: number;
   readonly header: HeaderScan;
   /** The project delivery cursor. Zero before the first run. */
   readonly delivery: number;
   /** The stored positions of the named sessions. A session with no row is left out. */
-  readonly positionsOf: (ids: readonly SessionId[]) => ShellResult<ReadonlyMap<SessionId, SessionCursor>>;
+  readonly positionsOf: (ids: readonly SessionId[]) => ShellResult<ReadonlyMap<SessionId, MeasuredCursor>>;
 }
 
 export interface ScanOutcome {
@@ -81,12 +89,14 @@ export interface ScanOutcome {
   readonly fault: string | null;
 }
 
-function moveOf(sessionId: SessionId, position: SessionCursor): SessionMove {
-  return { sessionId, scanSeq: position.scanSeq, deliverSeq: position.deliverSeq, userEvents: position.userEvents };
+function moveOf(sessionId: SessionId, position: MeasuredCursor): SessionMove {
+  return { sessionId, scanSeq: position.scanSeq, deliverSeq: position.deliverSeq, userEvents: position.userEvents,
+    chars: position.chars, oldestMs: position.oldestMs };
 }
 
-const changed = (before: SessionCursor, after: SessionCursor): boolean =>
-  before.scanSeq !== after.scanSeq || before.deliverSeq !== after.deliverSeq || before.userEvents !== after.userEvents;
+const changed = (before: MeasuredCursor, after: MeasuredCursor): boolean =>
+  before.scanSeq !== after.scanSeq || before.deliverSeq !== after.deliverSeq || before.userEvents !== after.userEvents ||
+  before.chars !== after.chars || before.oldestMs !== after.oldestMs;
 
 interface Start {
   readonly header: { readonly position: number; readonly upper: number };
@@ -125,12 +135,13 @@ interface Listed {
 
 /** A session that the list gave, with its stored position. */
 interface Known extends Listed {
-  readonly stored: SessionCursor;
+  readonly stored: MeasuredCursor;
 }
 
 /** The end of a session that no read is spent on. A stored position never moves back. */
-function passedTo(position: SessionCursor, eventCount: number): SessionCursor {
-  return { scanSeq: Math.max(position.scanSeq, eventCount), deliverSeq: Math.max(position.deliverSeq, eventCount), userEvents: 0 };
+function passedTo(position: SessionCursor, eventCount: number): MeasuredCursor {
+  return { scanSeq: Math.max(position.scanSeq, eventCount), deliverSeq: Math.max(position.deliverSeq, eventCount),
+    userEvents: 0, ...NO_TEXT };
 }
 
 /**
@@ -151,6 +162,36 @@ function passedBy(known: readonly Known[], start: Start, listed: readonly Sessio
 function countedOf({ origin, position, eventCount }: TrackedSession): number {
   if (origin.prompts === null) return position.userEvents;
   return [...promptSpans(origin, eventCount).keys()].filter(first => first > position.deliverSeq).length;
+}
+
+function textWindowOf(
+  p: ProjectRef, archive: ScanArchive, limits: ScanLimits, session: TrackedSession, use: ReadUse, scanReadLimit: number,
+): { readonly text: TextWindow; readonly use: ReadUse } {
+  const { eventCount, origin, position, sessionId } = session;
+  const kinds = origin.prompts === null ? DELIVERY_KINDS : OTHER_AGENT_KINDS;
+  const events: ArchiveEvent[] = [];
+  let afterSeq = position.deliverSeq;
+  let complete = afterSeq >= eventCount;
+  while (!complete && use.scanReads < scanReadLimit && canScan(use)) {
+    const page = archive.readEvents(p, sessionId, { afterSeq, limit: limits.eventPage, kinds: [...kinds] });
+    use = { ...use, scanReads: use.scanReads + 1 };
+    if (!page.ok) break;
+    events.push(...page.value.events.filter(event => event.seq <= eventCount));
+    afterSeq = page.value.lastSeq;
+    complete = page.value.events.length < limits.eventPage || afterSeq >= eventCount;
+  }
+  const entries = textEntries(sessionEntries({ sessionId, origin, events, eventCount, complete }));
+  return { text: { entries, complete }, use };
+}
+
+/** A bounded window measures the text it reads. Use the epoch if an unread user event may be older. */
+function measuredAt(session: TrackedSession, text: TextWindow | undefined, nowMs: number): PendingText {
+  const { position, eventCount } = session;
+  if (position.deliverSeq >= eventCount) return NO_TEXT;
+  const measured = pendingText(text?.entries ?? [], position.deliverSeq, nowMs);
+  if (text?.complete === true) return measured;
+  const mayHaveUser = countedOf(session) > 0 || (session.origin.prompts === null && position.scanSeq < eventCount);
+  return { chars: measured.chars, oldestMs: mayHaveUser || measured.oldestMs !== null ? 0 : null };
 }
 
 /**
@@ -184,7 +225,7 @@ export function scanArchive(
   const stored = input.positionsOf(present.map(session => session.header.session_id));
   if (!stored.ok) return stored;
   const known = present.map((session): Known => ({ ...session, stored: stored.value.get(session.header.session_id) ?? START }));
-  const passed = passedBy(known, first.value, listed.value.sessions);
+  const passed = new Set(passedBy(known, first.value, listed.value.sessions));
   const after = new Map(known.filter(({ header: session }) => passed.has(session.session_id))
     .map(({ header: session, stored: before }) => [session.session_id, passedTo(before, session.event_count)]));
 
@@ -194,6 +235,7 @@ export function scanArchive(
   for (const { header: session, origin, stored: before } of known) {
     if (!named.has(session.session_id)) continue;
     let position = after.get(session.session_id) ?? before;
+    const events: ArchiveEvent[] = [];
     while (fault === null && origin.prompts === null && position.scanSeq < session.event_count && canScan(use)) {
       const page = archive.readEvents(p, session.session_id, {
         afterSeq: position.scanSeq, limit: limits.eventPage, kinds: [...SCAN_KINDS],
@@ -208,12 +250,17 @@ export function scanArchive(
         events: page.value.events, lastSeq: page.value.lastSeq, endSeq: reachedEnd ? session.event_count : null,
       });
       if (!next.ok) return next;
-      position = next.value;
+      position = { ...position, ...next.value };
+      events.push(...page.value.events);
     }
     after.set(session.session_id, position);
-    tracked.push({
-      sessionId: session.session_id, captureSeq: session.capture_seq, eventCount: session.event_count, position, origin,
-    });
+    const { session_id: sessionId, event_count: eventCount } = session;
+    const allRows = before.scanSeq === before.deliverSeq && events.length > 0 &&
+      events.length === eventCount - before.deliverSeq && events.at(-1)?.seq === eventCount;
+    const text = allRows ? {
+      entries: textEntries(sessionEntries({ sessionId, origin, events, eventCount, complete: true })), complete: true,
+    } : undefined;
+    tracked.push({ sessionId, captureSeq: session.capture_seq, eventCount, position, origin, ...(text === undefined ? {} : { text }) });
   }
 
   let reached = header.position;
@@ -223,6 +270,31 @@ export function scanArchive(
   }
   const run = classOfRun(tracked.map(session => ({ trust: session.origin.class, count: countedOf(session) })));
   if (!run.ok) return run;
+  // Text measurements use only reads that the selected class can spare for delivery.
+  const deliveryPages = tracked.reduce((sum, { origin, position, eventCount }) =>
+    origin.class === run.value?.trust && position.deliverSeq < eventCount
+      ? sum + Math.floor((eventCount - position.deliverSeq) / limits.eventPage) + 1 : sum, 0);
+  const scanReadLimit = MAX_EVENT_READS - deliveryPages;
+  // A session can end with a long run of answers. If no earlier user text waits, pass its tail without a call.
+  const waitingClasses = new Set<TrustClass>();
+  const measured = tracked.map(session => {
+    const { sessionId, position, eventCount, origin } = session;
+    const userWaits = countedOf(session) > 0 || (origin.prompts === null && position.scanSeq < eventCount);
+    if (userWaits) waitingClasses.add(origin.class);
+    if (fault === null && run.value === null && position.deliverSeq < eventCount && !waitingClasses.has(origin.class)) {
+      const next = passedTo(position, eventCount);
+      passed.add(sessionId);
+      after.set(sessionId, next);
+      return { ...session, position: next };
+    }
+    if (position.deliverSeq >= eventCount || fault !== null) return session;
+    const window = session.text === undefined
+      ? textWindowOf(p, archive, limits, session, use, scanReadLimit) : { text: session.text, use };
+    use = window.use;
+    const next = { ...position, ...measuredAt(session, window.text, input.nowMs) };
+    after.set(sessionId, next);
+    return { ...session, text: window.text, position: next };
+  });
   const moves = known.flatMap(({ header: session, stored: before }) => {
     const position = after.get(session.session_id) ?? before;
     return changed(before, position) ? [moveOf(session.session_id, position)] : [];
@@ -235,7 +307,7 @@ export function scanArchive(
   })));
   if (!cursor.ok) return cursor;
   return ok({
-    tracked, header: { position: reached, upper: header.upper }, delivery: cursor.value, moves, use,
+    tracked: measured, header: { position: reached, upper: header.upper }, delivery: cursor.value, moves, use,
     trust: run.value?.trust ?? null, eligible: run.value?.count ?? 0, fault,
   });
 }
@@ -259,6 +331,7 @@ export function hasClassOne(p: ProjectRef, archive: ScanArchive, tracked: readon
 }
 
 export interface DeliveryInput {
+  readonly nowMs: number;
   readonly mode: PackedBatch['mode'];
   readonly items: readonly ContextItem[];
   readonly tracked: readonly TrackedSession[];
@@ -375,23 +448,20 @@ export function deliverArchive(
   }
   for (const sessionId of read) {
     const session = byId.get(sessionId);
-    if (session === undefined || unconsumed.has(sessionId)) continue;
+    if (session === undefined || after.has(sessionId)) continue;
     const range = ranges.get(sessionId);
     const end = ends.get(sessionId);
-    const toSeq = Math.max(range?.toSeq ?? 0, end ?? 0);
+    const toSeq = Math.max(range?.toSeq ?? 0, unconsumed.has(sessionId) ? 0 : end ?? 0);
     if (toSeq <= session.position.deliverSeq) continue;
     const next = advanceDelivery(session.position, { toSeq, userEvents: range?.userEvents ?? 0 });
     if (!next.ok) return next;
-    after.set(sessionId, next.value);
-    moves.push(moveOf(sessionId, next.value));
-  }
-  for (const range of batch.ranges.filter(entry => unconsumed.has(entry.sessionId))) {
-    const session = byId.get(range.sessionId);
-    if (session === undefined) continue;
-    const next = advanceDelivery(session.position, { toSeq: range.toSeq, userEvents: range.userEvents });
-    if (!next.ok) return next;
-    after.set(range.sessionId, next.value);
-    moves.push(moveOf(range.sessionId, next.value));
+    const delivered = { ...session, position: { ...next.value, ...NO_TEXT } };
+    const window = end === undefined && session.text?.complete === true ? session.text : {
+      entries: textEntries(entries.filter(entry => entry.sessionId === sessionId)), complete: end !== undefined,
+    };
+    const position = { ...next.value, ...measuredAt(delivered, window, input.nowMs) };
+    after.set(sessionId, position);
+    moves.push(moveOf(sessionId, position));
   }
   const cursor = projectCursor(input.delivery, input.tracked.map(session => ({
     captureSeq: session.captureSeq, eventCount: session.eventCount,

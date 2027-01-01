@@ -16,7 +16,7 @@ import {
   MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
   modelGate, recordFailure, reviewDue,
 } from '../core/schedule.js';
-import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
+import type { FailureKind, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
@@ -42,8 +42,8 @@ import {
   commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
 } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, StoreSnapshot, StoredItem,
-  WriteGuard,
+  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, SessionPosition,
+  StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
@@ -268,11 +268,10 @@ function refreshIndex(run: Run): void {
   if (!done.ok) logCode(run, done.error.code);
 }
 
-function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionCursor>> {
+function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionPosition>> {
   const snapshot = readSnapshot(run.store, { deadline: run.deadline(), states: [], sessions: ids });
   if (!snapshot.ok) return snapshot;
-  return ok(new Map(snapshot.value.sessions.map(({ sessionId, scanSeq, deliverSeq, userEvents }) =>
-    [sessionId, { scanSeq, deliverSeq, userEvents }])));
+  return ok(new Map(snapshot.value.sessions.map(position => [position.sessionId, position])));
 }
 
 /** Everything that a claimed step needs. */
@@ -552,8 +551,9 @@ function scanStep(held: Held, snapshot: StoreSnapshot, storeRevision: number): S
   const { run } = held;
   const { deps, store, p } = run;
   const stored = snapshot.cursors.get(DELIVERY_CURSOR) ?? 0;
+  const nowMs = deps.now();
   const scanned = scanArchive(p, deps.archive, run.limits, {
-    header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
+    nowMs, header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
   });
   if (!scanned.ok) return { failed: scanned.error.code };
   const scan = scanned.value;
@@ -597,7 +597,7 @@ async function sendPack(
   if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
-    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
+    nowMs, mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
     delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
@@ -605,14 +605,14 @@ async function sendPack(
   const kept = passUnreadable(held, moves, passed, revision);
   if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
   const job: Job = { mode: 'extract', batch, moves, delivery, revision: kept.value };
-  if (batch.citations.length > 0) {
+  if (batch.userEvents > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
     const stop = weakPackStop(held, job, scan.tracked);
     if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
     return stop.value === undefined ? dispatch(held, snapshot, job) : notStarted(held, job, stop.value);
   }
-  // Nothing to send: the pack holds only events that are never eligible. The positions move without a model call.
+  // The consumed prefix has no user event. Pass it without a call and leave any later user event in place.
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
   if (!moved.ok) return recordRunFailure(held, snapshot, moved.error.code, undefined);
   return fault === null ? idle('no-events') : recordRunFailure(held, snapshot, fault, undefined);

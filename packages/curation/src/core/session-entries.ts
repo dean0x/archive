@@ -1,6 +1,7 @@
 import { within } from '@internal/contract';
 import type { ArchiveEvent, PromptEntry, ReplacedPair, SeqRange, SessionId } from '@internal/contract';
-import type { PackEntry } from './curator-io.js';
+import { clipEventText, factsOf } from './curator-io.js';
+import type { PackEntry, SentCitation } from './curator-io.js';
 import { isEligible, isEligibleUser } from './rules.js';
 
 // The one owner of what counts in a session and what a pack may hold of it. The scan counts with it, and the delivery
@@ -99,4 +100,48 @@ export function sessionEntries({ sessionId, origin, events, eventCount, complete
     entries.push({ ...facts, event, estimated: within(origin.estimated, event.seq), ...(answer ? {} : { excluded: true }) });
   }
   return entries;
+}
+
+export interface TextEntry {
+  readonly toSeq: number;
+  readonly kind: SentCitation['kind'];
+  readonly chars: number;
+  readonly atMs: number | null;
+}
+
+/** Store sizes and times only. Use the same cut as the pack. */
+export function textEntries(entries: readonly PackEntry[]): readonly TextEntry[] {
+  return entries.flatMap(entry => {
+    const { event } = entry;
+    if (entry.excluded === true || !isEligible(event)) return [];
+    return [{ toSeq: entry.toSeq ?? event.seq, kind: event.kind, chars: clipEventText(event.kind, event.text).length,
+      atMs: factsOf(entry).atMs }];
+  });
+}
+
+export interface PendingText {
+  readonly chars: number;
+  readonly oldestMs: number | null;
+}
+
+/** Count the text of one session after a position. One answer counts for each turn in the window. */
+export function pendingText(entries: readonly TextEntry[], afterSeq: number, nowMs: number): PendingText {
+  let chars = 0;
+  let answer = 0;
+  let oldestMs: number | null = null;
+  for (const entry of entries) {
+    if (entry.toSeq <= afterSeq) continue;
+    if (entry.kind === 'assistant') {
+      answer = entry.chars;
+      continue;
+    }
+    chars += entry.chars;
+    if (entry.kind === 'user') {
+      chars += answer;
+      answer = 0;
+      const time = entry.atMs ?? nowMs;
+      oldestMs = oldestMs === null ? time : Math.min(oldestMs, time);
+    }
+  }
+  return { chars: chars + answer, oldestMs };
 }

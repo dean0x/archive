@@ -19,8 +19,8 @@ export const MAX_SYSTEM_PROMPT_CHARS = 7_000;
 export const MAX_INPUT_CHARS = 40_000;
 /** The serialized notes that the input holds. */
 export const MAX_DEDUP_CHARS = 12_000;
-/** The serialized text of one event. */
-export const MAX_EVENT_CHARS = 9_000;
+/** The limits of event text in a JSON string. */
+const EVENT_CHARS = { user: 4_000, assistant: 1_500, summary: 4_000 } as const;
 export const MAX_STDOUT_BYTES = 65_536;
 export const TRUNCATION_MARK = ' [truncated]';
 
@@ -169,14 +169,15 @@ function jsonLength(text: string): number {
   return JSON.stringify(text).length - 2;
 }
 
-/** Cut the text of one event to its serialized cap and mark the cut. Each loop step costs at least one character. */
-function clip(text: string): string {
-  if (text.length <= MAX_EVENT_CHARS && jsonLength(text) <= MAX_EVENT_CHARS) return text;
+/** Cut event text to its serialized limit. Count at least one character for each step. */
+export function clipEventText(kind: SentCitation['kind'], text: string): string {
+  const limit = EVENT_CHARS[kind];
+  if (text.length <= limit && jsonLength(text) <= limit) return text;
   let used = jsonLength(TRUNCATION_MARK);
   let kept = '';
   for (const point of text) {
     const cost = jsonLength(point);
-    if (used + cost > MAX_EVENT_CHARS) break;
+    if (used + cost > limit) break;
     used += cost;
     kept += point;
   }
@@ -241,10 +242,11 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
 
   const head = `{"mode":${JSON.stringify(mode)},"items":[${notes.join(',')}],"events":[`;
   const tail = ']}';
-  const events: string[] = [];
-  const citations: SentCitation[] = [];
+  const events = new Map<string, { readonly json: string; readonly citation: SentCitation }>();
+  const answers = new Map<SessionId, string>();
+  const seen = new Set<string>();
   const ranges = new Map<SessionId, SessionRange>();
-  let size = head.length + tail.length;
+  let size = head.length + tail.length - 1;
   let userEvents = 0;
   let consumed = 0;
   let trustOfPack: TrustClass | null = null;
@@ -252,22 +254,34 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
     const { sessionId, event, trust, agent } = entry;
     const cite = citeOf(sessionId, event.seq);
     let packedUser = false;
-    if (entry.excluded !== true && isEligible(event) && !gone.has(cite) && !batch.has(cite)) {
+    if (entry.excluded !== true && isEligible(event) && !gone.has(cite) && !seen.has(cite)) {
       if (trustOfPack !== null && trust !== trustOfPack) break;
       const date = entry.estimated ? null : minuteOf(event.ts);
-      const json = JSON.stringify({ cite, kind: event.kind, date, agent, text: clip(event.text) });
-      const next = size + json.length + (events.length > 0 ? 1 : 0);
+      const { kind } = event;
+      const json = JSON.stringify({ cite, kind, date, agent, text: clipEventText(kind, event.text) });
+      const replace = mode === 'extract' && kind === 'assistant' ? answers.get(sessionId) : undefined;
+      const previous = replace === undefined ? undefined : events.get(replace);
+      const next = size + json.length + 1 - (previous === undefined ? 0 : previous.json.length + 1);
       if (next > MAX_INPUT_CHARS) {
-        if (events.length === 0) return curationErr('CURATION_LIMIT');
+        if (events.size === 0) return curationErr('CURATION_LIMIT');
         break;
       }
-      events.push(json);
+      if (replace !== undefined) {
+        events.delete(replace);
+        batch.delete(replace);
+      }
+      events.set(cite, { json, citation: { sessionId, seq: event.seq, kind } });
+      seen.add(cite);
       size = next;
       trustOfPack = trust;
-      citations.push({ sessionId, seq: event.seq, kind: event.kind });
-      batch.set(cite, { kind: event.kind, agent: 'main', ...factsOf(entry) });
+      batch.set(cite, { kind, agent: 'main', ...factsOf(entry) });
       packedUser = isEligibleUser(event);
-      if (packedUser) userEvents += 1;
+      if (packedUser) {
+        userEvents += 1;
+        answers.delete(sessionId);
+      } else if (mode === 'extract' && kind === 'assistant') {
+        answers.set(sessionId, cite);
+      }
     }
     const range = ranges.get(sessionId);
     const last = entry.toSeq ?? event.seq;
@@ -278,9 +292,11 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
     consumed = index + 1;
   }
 
+  const sent = [...events.values()];
+  const citations = sent.map(({ citation }) => citation);
   const first = citations[0];
   return ok({
-    mode, stdin: `${head}${events.join(',')}${tail}`, citations, batch, sentItemIds, droppedItems: candidates.length - notes.length,
+    mode, stdin: `${head}${sent.map(({ json }) => json).join(',')}${tail}`, citations, batch, sentItemIds, droppedItems: candidates.length - notes.length,
     consumed, userEvents, ranges: [...ranges.values()], class: trustOfPack,
     key: first === undefined ? null : citeOf(first.sessionId, first.seq),
   });

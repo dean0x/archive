@@ -532,7 +532,7 @@ describe('TP-63 a scan that is cut off by the read limit resumes without skippin
     expect(cut).toMatchObject({ status: 'idle', reason: 'few-events' });
     expect(readsOf(rig) - before).toBe(10);
     const scanned = Array.from({ length: 10 }, (_, index) => sessionId(index + 2));
-    expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 0, 0]));
+    expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 1, 0]));
     expect(rig.snapshot().header.position).toBe(11);
 
     rig.advance(STAMP_WINDOW);
@@ -571,6 +571,66 @@ describe('TP-64 the header cursor advances across runs on pages that hold no use
   });
 });
 
+describe('extract text and scan totals', () => {
+  it('selects the last answer across scan and delivery pages, and keeps the summary', async () => {
+    const rig = createRig({ limits: { eventPage: 3 } });
+    const id = sessionId(1);
+    rig.writer.capture(id, ['First.', { kind: 'assistant', text: 'Draft.' }, { kind: 'summary', text: 'Summary.' },
+      { kind: 'assistant', text: 'Answer.' }, 'Next.', 'Third.', 'Fourth.', 'Fifth.']);
+
+    await rig.go();
+
+    expect(citesOf(rig, 0)).toEqual([1, 3, 4, 5, 6, 7, 8].map(seq => `${id}#${seq}`));
+    expect(positions(rig, [id])).toEqual([[8, 8, 0]]);
+  });
+
+  it('passes a tail of 200 assistant events without another call', async () => {
+    const rig = createRig();
+    const [id] = rig.seed(1, 5);
+    await rig.go();
+    rig.writer.capture(id!, Array.from({ length: 200 }, () => ({ kind: 'assistant', text: 'A reply.' })));
+    rig.writer.endSession(id!);
+
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot([id!]).sessions).toMatchObject([{ deliverSeq: 205, chars: 0, oldestMs: null }]);
+  });
+
+  it('stores the selected and cut text of a session of each class without a call', async () => {
+    const rig = createRig();
+    const [mine, other] = [sessionId(1), agentId(1)];
+    const at = '2026-12-14T01:00:00Z';
+    rig.writer.capture(mine, [{ kind: 'user', text: 'u'.repeat(4_100), at }, { kind: 'assistant', text: 'Draft.' },
+      { kind: 'assistant', text: 'a'.repeat(1_600) }, { kind: 'summary', text: 'Summary.' }]);
+    rig.writer.capture(other, [{ kind: 'system', text: 'Joined ', at }, { kind: 'system', text: 'prompt.' },
+      { kind: 'assistant', text: 'Old.' }, { kind: 'assistant', text: 'Last.' }]);
+    rig.writer.side(other, { prompts: [[1, 2, 'later']], estimated: [[1, 1]] });
+
+    await rig.go();
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot([mine, other]).sessions).toMatchObject([
+      { sessionId: mine, chars: 5_508, oldestMs: Date.parse(at) },
+      { sessionId: other, chars: 19, oldestMs: rig.time.now },
+    ]);
+  });
+
+  it('does not deliver text that a purge removes between scan and pack', async () => {
+    const id = sessionId(1);
+    const rig = createRig({ archive: { readEvents: (p, session, opts) => {
+      if (session === id && rig.snapshot([id]).sessions.some(row => row.scanSeq > 0)) rig.writer.remove(id, 'forget');
+      return archive.readEvents(p, session, opts);
+    } } });
+    rig.seed(1, 5);
+
+    await rig.go();
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot([id]).sessions[0]?.deliverSeq).toBe(0);
+  });
+});
+
 describe('TP-65 a partial pack eventually advances without skipping an eligible event', () => {
   it('sends every event once over two runs and moves the project cursor past complete headers only', async () => {
     const rig = createRig();
@@ -586,6 +646,11 @@ describe('TP-65 a partial pack eventually advances without skipping an eligible 
     const [one, two] = positions(rig, [sessionId(1), sessionId(2)]);
     expect(one).toEqual([10, 10, 0]);
     expect(two?.[1]).toBe(first.length - 10);
+    const rest = Array.from({ length: 20 - first.length }, (_, at) => longText(first.length - 9 + at));
+    expect(rig.snapshot([sessionId(1), sessionId(2)]).sessions).toMatchObject([
+      { chars: 0, oldestMs: null },
+      { chars: rest.reduce((sum, text) => sum + text.length, 0), oldestMs: Date.parse('2026-12-14T00:00:00Z') },
+    ]);
     expect(deliveryCursor(rig)).toBe(1);
 
     rig.advance(STAMP_WINDOW);
@@ -2403,7 +2468,9 @@ describe('one trust class in each run', () => {
     expect(sentBy(rig, 1)).toEqual(new Set([agentId(1)]));
     expect(deliveryCursor(rig)).toBe(2);
     expect(readOf(rig, sessionId(1)).some(read => read.kinds.includes('system'))).toBe(false);
-    expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual([['user', 'assistant', 'summary', 'system']]);
+    expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual(
+      Array.from({ length: 3 }, () => ['user', 'assistant', 'summary', 'system']),
+    );
   });
 
   it('sends class 2 while class 1 has one message, and that message waits', async () => {
@@ -2415,8 +2482,7 @@ describe('one trust class in each run', () => {
 
     expect(classes(rig)).toEqual([2]);
     expect(sentBy(rig, 0)).toEqual(new Set([agentId(1)]));
-    expect(readOf(rig, sessionId(1)).filter(read => read.kinds.length > 1)).toEqual([]);
-    expect(positions(rig, [sessionId(1)])).toEqual([[1, 0, 1]]);
+    expect(rig.snapshot([sessionId(1)]).sessions).toMatchObject([{ scanSeq: 1, deliverSeq: 0, userEvents: 1, chars: 12 }]);
     expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
   });
 
@@ -2429,7 +2495,7 @@ describe('one trust class in each run', () => {
     expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
 
     expect(rig.requests).toHaveLength(0);
-    expect(positions(rig, [agentId(1), agentId(2)])).toEqual([]);
+    expect(positions(rig, [agentId(1), agentId(2)])).toEqual([[0, 0, 0], [0, 0, 0]]);
   });
 
   it('refuses the note of a class 3 pack that cites a session of class 1', async () => {
@@ -2455,7 +2521,7 @@ describe('one trust class in each run', () => {
 
     expect(classes(rig)).toEqual([1]);
     expect(positions(rig, many(1, 5, agentId))).toEqual(many(1, 5, () => [1, 1, 0]));
-    expect(positions(rig, many(6, 25, agentId))).toEqual([]);
+    expect(positions(rig, many(6, 25, agentId))).toEqual(many(6, 25, () => [0, 0, 0]));
     await runLater(rig);
     expect(sentBy(rig, 1)).toEqual(new Set(many(6, 25, agentId)));
   });
@@ -2531,8 +2597,7 @@ describe('the prompts of another agent', () => {
     expect(first).not.toContain('Bravo');
     expect(second).toContain('Bravo in four parts.');
     const cites = [...citesOf(rig, 0), ...citesOf(rig, 1)];
-    expect(cites).toHaveLength(41);
-    expect(new Set(cites).size).toBe(41);
+    expect(cites).toEqual([1, 5, 6, 7, 8, 38, 39, 43, 44, 45, 46, 47].map(seq => `${agentId(1)}#${seq}`));
   });
 
   it('leaves a session out of the run that the origins do not name, with no fault', async () => {
@@ -2606,7 +2671,7 @@ describe('a review of notes with sources of more than one class', () => {
     // One call for the sources of the review, one of the scan that looks for class 1 first, and one before the start of
     // the model, because the pack holds a session of another agent.
     expect(rig.tap.calls.sessionOrigins).toBe(3);
-    expect(rig.tap.calls.readEvents).toBe(1);
+    expect(rig.tap.calls.readEvents).toBe(2);
   });
 });
 
@@ -2691,7 +2756,7 @@ describe('a pack of class 2 leaves a reserve for class 1', () => {
     otherCalls(rig, 5);
     expect(await rig.go()).toMatchObject(heldBack);
     expectNoTrace(rig);
-    expect(positions(rig, [agentId(1)])).toEqual([]);
+    expect(positions(rig, [agentId(1)])).toEqual([[0, 0, 0]]);
 
     rig.writer.capture(sessionId(2), texts('More', 5));
 
@@ -2838,7 +2903,7 @@ describe('a refused answer for a pack of class 2', () => {
     expect(await rig.go()).toMatchObject({ status: 'failed', parked: false });
 
     expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: rig.time.now + HOUR });
-    expect(positions(rig, [agentId(1)])).toEqual([]);
+    expect(positions(rig, [agentId(1)])).toEqual([[0, 0, 0]]);
   });
 });
 
