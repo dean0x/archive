@@ -485,7 +485,7 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
     for (let round = 0; round < 3; round += 1) await scan(busy);
 
     expect(given().waitingNote).toMatch(new RegExp(
-      `^1 session waits, because the store or the database of its agent was busy, .*: ${id.slice(0, 8)}\\. The next capture tries it again\\.$`, 'u',
+      `^1 session waits, because the store or a file of its agent was busy, .*: ${id.slice(0, 8)}\\. The next capture tries it again\\.$`, 'u',
     ));
   });
 
