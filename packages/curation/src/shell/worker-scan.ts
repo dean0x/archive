@@ -184,14 +184,17 @@ function textWindowOf(
   return { text: { entries, complete }, use };
 }
 
-/** A bounded window measures the text it reads. Use the epoch if an unread user event may be older. */
+/** A partial window keeps the age and the largest known size of its waiting text. */
 function measuredAt(session: TrackedSession, text: TextWindow | undefined, nowMs: number): PendingText {
   const { position, eventCount } = session;
   if (position.deliverSeq >= eventCount) return NO_TEXT;
   const measured = pendingText(text?.entries ?? [], position.deliverSeq, nowMs);
   if (text?.complete === true) return measured;
   const mayHaveUser = countedOf(session) > 0 || (session.origin.prompts === null && position.scanSeq < eventCount);
-  return { chars: measured.chars, oldestMs: mayHaveUser || measured.oldestMs !== null ? 0 : null };
+  return {
+    chars: Math.max(position.chars, measured.chars),
+    oldestMs: position.oldestMs ?? measured.oldestMs ?? (mayHaveUser ? nowMs : null),
+  };
 }
 
 /**
@@ -455,7 +458,7 @@ export function deliverArchive(
     if (toSeq <= session.position.deliverSeq) continue;
     const next = advanceDelivery(session.position, { toSeq, userEvents: range?.userEvents ?? 0 });
     if (!next.ok) return next;
-    const delivered = { ...session, position: { ...next.value, ...NO_TEXT } };
+    const delivered = { ...session, position: { ...next.value, chars: 0, oldestMs: session.position.oldestMs } };
     const window = end === undefined && session.text?.complete === true ? session.text : {
       entries: textEntries(entries.filter(entry => entry.sessionId === sessionId)), complete: end !== undefined,
     };

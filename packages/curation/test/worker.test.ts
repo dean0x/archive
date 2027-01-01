@@ -24,6 +24,7 @@ import { realTimers } from '../src/shell/spawn.js';
 import type { CuratorRequest } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import { DEFAULT_SCAN_LIMITS, deliverArchive, scanArchive } from '../src/shell/worker-scan.js';
 import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
 import { stoppedClock } from './fixtures/busy.js';
@@ -572,6 +573,38 @@ describe('TP-64 the header cursor advances across runs on pages that hold no use
 });
 
 describe('extract text and scan totals', () => {
+  it('keeps the age and measured size when 30 open sessions exhaust the reads', () => {
+    const rig = createRig();
+    const ids = Array.from({ length: 30 }, (_, n) => sessionId(n + 1));
+    for (const id of ids) rig.writer.capture(id, [{ kind: 'user', text: 'Keep the example short.', at: new Date(T0).toISOString() }]);
+    const initial = { nowMs: T0, header: { position: 0, upper: 0 }, delivery: 0, positionsOf: () => ok(new Map()) };
+    const first = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, initial));
+    expect(first.tracked).toHaveLength(30);
+    expect(first.tracked.find(row => row.sessionId === ids[29])?.position.oldestMs).toBe(T0);
+
+    const stored = new Map(first.tracked.map(row => [row.sessionId, row.position]));
+    const second = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, {
+      ...initial, nowMs: T0 + MINUTE, header: first.header, positionsOf: () => ok(stored),
+    }));
+    expect(second.tracked.find(row => row.sessionId === ids[0])?.position).toMatchObject({ chars: 23, oldestMs: T0 });
+    expect(second.tracked.find(row => row.sessionId === ids[29])?.position.oldestMs).toBe(T0);
+  });
+
+  it('keeps the age but not the sent size after a partial delivery', () => {
+    const rig = createRig();
+    const id = sessionId(1);
+    rig.writer.capture(id, ['One.', 'Two.']);
+    const stored = { scanSeq: 2, deliverSeq: 0, userEvents: 2, chars: 8, oldestMs: T0 - HOUR };
+    const scanned = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, {
+      nowMs: T0, header: { position: 1, upper: 1 }, delivery: 0, positionsOf: () => ok(new Map([[id, stored]])),
+    }));
+    const delivery = good(deliverArchive(rig.project.project, rig.tap.archive, { ...DEFAULT_SCAN_LIMITS, eventPage: 1 }, {
+      nowMs: T0, mode: 'extract', items: [], tracked: scanned.tracked.map(({ text: _text, ...row }) => ({ ...row, position: stored })),
+      trust: 1, use: { headerPages: 1, scanReads: 10, deliveryReads: 9 }, delivery: 0,
+    }));
+    expect(delivery.moves).toMatchObject([{ sessionId: id, deliverSeq: 1, chars: 0, oldestMs: stored.oldestMs }]);
+  });
+
   it('selects the last answer across scan and delivery pages, and keeps the summary', async () => {
     const rig = createRig({ limits: { eventPage: 3 } });
     const id = sessionId(1);
