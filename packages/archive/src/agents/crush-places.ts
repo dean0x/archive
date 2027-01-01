@@ -1,12 +1,12 @@
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseJson } from '@internal/contract';
 import type { ErrorCode, Result } from '@internal/contract';
-import { isWithin, sessionFolderOwner } from '../capture/source-root.js';
-import type { SessionFolderOwner } from '../capture/source-root.js';
+import { isWithin } from '../capture/source-root.js';
 import { readUserFile, statPath } from '../fsx.js';
-import { gitTracked } from '../git.js';
 import type { ProjectPlaces, ProjectScope, Refusal } from './form.js';
+import { gitQuestions, realFolders, realOf } from './project-git.js';
+import type { GitQuestions } from './project-git.js';
 import { isHomePath } from './table.js';
 import { fieldsOf } from './tools.js';
 
@@ -24,9 +24,6 @@ export const CRUSH_DATA_FOLDER = '.crush';
 const MAX_LIST_BYTES = 4 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 10_000;
 const MAX_PATH_CHARS = 4_096;
-/** The folders of entries, and the databases, that one call asks Git about. Each question can take seconds. */
-const MAX_ASKED_FOLDERS = 100;
-const MAX_ASKED_DATABASES = 100;
 
 interface Entry {
   /** The start folder, or undefined for one that is no path: it can be of another project. */
@@ -55,14 +52,6 @@ function listEntries(file: string): Result<readonly Entry[]> {
   }));
 }
 
-function realOf(path: string): string | undefined {
-  try {
-    return realpathSync(path);
-  } catch {
-    return undefined;
-  }
-}
-
 /** The file that a path gives, through each link, or undefined for none. */
 function identityOf(path: string): string | undefined {
   try {
@@ -72,36 +61,6 @@ function identityOf(path: string): string | undefined {
     return undefined;
   }
 }
-
-/**
- * The questions to Git of one call, with their limits. After the first one with no answer, none is asked. `undefined`
- * is no answer.
- */
-function gitQuestions({ p, roots = new Map() }: ProjectScope, folders: readonly string[]) {
-  const start = roots.size;
-  let silent = false;
-  let databases = 0;
-  const answer = <T>(ask: () => Result<T>): T | undefined => {
-    if (silent) return undefined;
-    const given = ask();
-    silent = !given.ok;
-    return given.ok ? given.value : undefined;
-  };
-  const owner = (folder: string): SessionFolderOwner | undefined =>
-    answer(() => sessionFolderOwner(p, folder, folders, roots));
-  return {
-    /** The owner of the start folder of an entry. A folder that Git was asked about before costs nothing. */
-    entryOwner: (folder: string): SessionFolderOwner | undefined =>
-      (roots.size - start >= MAX_ASKED_FOLDERS ? undefined : owner(folder)),
-    databaseOwner: (folder: string): SessionFolderOwner | undefined => {
-      databases += 1;
-      return databases > MAX_ASKED_DATABASES ? undefined : owner(folder);
-    },
-    tracked: (folder: string, name: string): boolean | undefined => answer(() => gitTracked(folder, name)),
-  };
-}
-
-type GitQuestions = ReturnType<typeof gitQuestions>;
 
 /**
  * The project of a start folder. Git is asked only about a folder below a work folder of the project: each other one is
@@ -144,7 +103,7 @@ function refusalOf(
 ): Refusal | undefined {
   if (!folders.some(work => isWithin(folder, work))) return 'outside';
   // Another repository or project inside this one has its own root.
-  const owner = git.databaseOwner(folder);
+  const owner = git.placeOwner(folder);
   if (owner === undefined) return 'no-answer';
   if (owner !== 'this-project') return 'outside';
   return taken ?? tracking(git, folder);
@@ -210,7 +169,7 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
   const listed = entriesOf(lists);
   const { entries } = listed;
   let { unread } = listed;
-  const folders = [...new Set([scope.p.root, ...scope.folders].map(folder => realOf(folder) ?? folder))];
+  const folders = realFolders(scope);
   const git = gitQuestions(scope, folders);
   const sides = entries.map(entry => sideOf(git, folders, entry.folder));
   if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
