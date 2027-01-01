@@ -21,7 +21,7 @@ import type { Fields } from './tools.js';
  */
 
 /** The version of this reader. A change of the rows that it gives needs a new one. */
-export const CRUSH_READER = '1';
+export const CRUSH_READER = '2';
 /** A session of the older releases that only makes the title of another one. */
 const TITLE_PREFIX = 'title-';
 const MAX_ROWID = 9_223_372_036_854_775_807n;
@@ -263,11 +263,16 @@ const callsOf = (message: Message): readonly unknown[] =>
 const answers = (message: Message, calls: ReadonlySet<unknown>): boolean => message.role === 'tool' &&
   message.parts.every(part => typeOf(part) !== 'tool_result' || calls.has(dataOf(part)['tool_call_id']));
 
+/** The parts of a row that can be written at any time: a command of the person, a report, and the end of such a row. */
+const ANY_TIME: ReadonlySet<string> = new Set(['shell_command', 'sub_agent_report', 'finish']);
+const meanwhile = (message: Message): boolean => message.role !== 'assistant' && message.parts.length > 0 &&
+  message.parts.every(part => ANY_TIME.has(typeOf(part)));
+
 /** What one read keeps of the messages before the present one. */
 interface ReadState {
   /** For each call id of the agent, the count of the calls with it. */
   readonly calls: Map<string, number>;
-  /** An open answer and the results of its calls. They are given only when a later row is there. */
+  /** An open answer and the rows that wait with it. They are given only when a later row shows that it ended. */
   held: Message[];
   readonly heldCalls: Set<unknown>;
 }
@@ -350,11 +355,12 @@ function partRows(
 }
 
 /**
- * The rows that one message releases. An open answer and the results of its calls wait, as the answer can still
- * change, and the start of a new try empties it. A later row of another kind shows that the answer ended.
+ * The rows that one message releases. An open answer waits, as it can still change, and the start of a new try empties
+ * it. The results of its calls wait with it, and so does a row that can be written while it streams. A later row with a
+ * text, or a later answer, shows that it ended.
  */
 function released(session: CrushSession, state: ReadState, message: Message): readonly FormRow[] {
-  if (state.held.length > 0 && answers(message, state.heldCalls)) {
+  if (state.held.length > 0 && (answers(message, state.heldCalls) || meanwhile(message))) {
     state.held.push(message);
     return [];
   }

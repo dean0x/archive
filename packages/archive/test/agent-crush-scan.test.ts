@@ -537,6 +537,23 @@ describe('the scan of the Crush databases', () => {
     expect([second.added, texts()]).toEqual([0, before]);
   });
 
+  it('stores an answer one time when the person runs a command while it is written', async () => {
+    const db = database(own());
+    const id = db.message(SESSION, 'assistant', [crushText('Invented ans')]);
+    db.message(SESSION, 'user', [
+      { type: 'shell_command', data: { command: 'git status', output: 'clean', exit_code: 0 } }, crushFinish('stop'),
+    ]);
+    await run();
+    expect(texts()).toEqual(['Invented request.']);
+
+    db.change(one => one.prepare('UPDATE messages SET parts = ?, updated_at = updated_at + 9 WHERE id = ?')
+      .run(JSON.stringify([crushText('Invented answer in full.'), crushFinish()]), id));
+    await run();
+
+    expect([texts(), undone()])
+      .toEqual([['Invented request.', 'Invented answer in full.', '{"command":"git status"}', 'clean'], []]);
+  });
+
   it('marks a summary that was taken back as undone, and keeps its text', async () => {
     const db = database(own());
     db.message(SESSION, 'assistant', [crushText('Invented summary.'), crushFinish()], { id: 'sum', summary: true });

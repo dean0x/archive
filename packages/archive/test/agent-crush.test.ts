@@ -296,6 +296,44 @@ describe('the rows of a Crush session', () => {
         .toEqual([['answer', 'tool_call', 'tool_result', 'prompt'], true]);
     });
 
+    const BANG = { type: 'shell_command', data: { command: 'git status', output: 'clean', exit_code: 0 } };
+    const REPORT = { type: 'sub_agent_report', data: { label: 'tests', output: 'All pass', failed: false } };
+
+    it.each<readonly [string, 'user' | 'tool', readonly object[]]>([
+      ['a command of the person', 'user', [BANG, crushFinish('stop')]],
+      ['a command of the person with no finish part', 'user', [BANG]],
+      ['the report of a subagent', 'user', [REPORT]],
+      ['a finish part alone', 'user', [crushFinish('stop')]],
+    ])('waits, with the row of %s that comes while it is written', (_what, role, parts) => {
+      user('Invented request.');
+      db.message(SESSION, 'assistant', [crushText('Invented part.'), crushCall('call_1', 'bash', { command: 'ls' })]);
+      db.message(SESSION, role, parts);
+      db.message(SESSION, 'tool', [crushResult('call_1', 'parser.ts\n'), crushFinish('stop')]);
+
+      const given = read();
+
+      expect([saidBy(given.rows), given.rows.length, given.whole]).toEqual([['Invented request.'], 1, false]);
+    });
+
+    it('gives the rows that waited in their order, when it counts', () => {
+      db.message(SESSION, 'assistant', [crushText('Invented part.')]);
+      db.message(SESSION, 'user', [BANG, crushFinish('stop')]);
+      user('Invented next request.');
+
+      expect(read().rows.map(row => row.type)).toEqual(['answer', 'tool_call', 'tool_result', 'prompt']);
+    });
+
+    it.each<readonly [string, () => void]>([
+      ['a later answer', () => void answer('Invented second answer.')],
+      ['a row of a text and a command', () =>
+        void db.message(SESSION, 'user', [BANG, crushText('Invented next request.')])],
+    ])('counts when %s is there', (_what, later) => {
+      db.message(SESSION, 'assistant', [crushText('Invented part.')]);
+      later();
+
+      expect(saidBy(read().rows)[0]).toBe('Invented part.');
+    });
+
     it('gives nothing of a row that a retry empties, and the answer one time when it is final', () => {
       user('Invented request.');
       const id = db.message(SESSION, 'assistant', [crushText('Invented first try.')]);

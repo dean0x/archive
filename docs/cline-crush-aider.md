@@ -56,7 +56,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - The system prompt, the reasoning and the content of files that you attach in the CLI. What the VS Code extension puts into a prompt after your words (a file or a web page) is a note, not your prompt. The text of a listed file is cut.
 
 **Crush**
-- The last answer, if it never ended. It is stored when it ends or a later message comes.
+- The last answer, if it never ended, and what comes after it. It is stored when it ends, or when a later answer or a message with text comes. A `!` command alone is not enough.
 - A message of more than 8 MiB.
 - Sessions, while `projects.json` has more than 100 start folders with a database in this project, or while the checks take too long. `archive doctor` then says that Git or the disk gave no answer.
 
