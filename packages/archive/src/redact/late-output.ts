@@ -106,6 +106,9 @@ const SESSION_FILES: readonly RegExp[] = [...AIDER_SESSION_FILES, ...CRUSH_SESSI
 const SESSION_PROGRAMS = /aider|crush|cline/iu;
 // Not the backslash, which separates the parts of a Windows path.
 const PLACE_SEPARATORS = /[\s;&|<>()`"'=:]+/u;
+const BRACE_LIST = /\{([^{}]*,[^{}]*)\}/u;
+const MAX_BRACE_WORD = 4_096;
+const MAX_BRACE_STEPS = 64;
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
 // output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
@@ -234,13 +237,37 @@ const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
 
-/** True if a word of a text that names a place is a session file of Aider, Crush or Cline. */
+function isSessionPath(word: string): boolean {
+  const path = normalPath(word);
+  return SESSION_FILES.some(pattern => pattern.test(path));
+}
+
+/** Test brace alternatives with their prefix and suffix. If the list exceeds a limit, drop the result. */
+function braceNamesSessionPath(word: string): boolean {
+  if (!word.includes('{') || !word.includes(',')) return false;
+  if (word.length > MAX_BRACE_WORD) return true;
+  const pending = [word];
+  for (let step = 0; step < MAX_BRACE_STEPS; step += 1) {
+    const candidate = pending.pop();
+    if (candidate === undefined) return false;
+    const list = BRACE_LIST.exec(candidate);
+    if (list?.[1] === undefined) {
+      if (isSessionPath(candidate)) return true;
+      continue;
+    }
+    const options = list[1].split(',', MAX_BRACE_STEPS + 1);
+    if (pending.length + options.length > MAX_BRACE_STEPS) return true;
+    const before = candidate.slice(0, list.index);
+    const after = candidate.slice(list.index + list[0].length);
+    for (const option of options) pending.push(`${before}${option}${after}`);
+  }
+  return pending.length > 0;
+}
+
+/** True if a word names a session file of Aider, Crush or Cline. */
 export function namesSessionFile(text: string): boolean {
-  return SESSION_PROGRAMS.test(text) && text.split(PLACE_SEPARATORS).some(word => {
-    if (!SESSION_PROGRAMS.test(word)) return false;
-    const path = normalPath(word);
-    return SESSION_FILES.some(pattern => pattern.test(path));
-  });
+  return SESSION_PROGRAMS.test(text) && text.split(PLACE_SEPARATORS).some(word =>
+    SESSION_PROGRAMS.test(word) && (isSessionPath(word) || braceNamesSessionPath(word)));
 }
 
 export interface LateOutput {

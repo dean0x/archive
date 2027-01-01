@@ -612,16 +612,31 @@ describe('a capture of a session with background commands', () => {
   const results = () => storedEvents(p, SESSION).filter(event => event.kind === 'tool_result').map(event => event.text);
   const calls = () => storedEvents(p, SESSION).filter(event => event.kind === 'tool_use').map(event => event.text);
 
-  it.each(['.aider.chat.history.md', '.crush/crush.db', '~/.cline/data/sessions/a/a.messages.json'])(
-    'keeps a Claude Code call that prints %s whole, and drops its result', async file => {
-      const input = { command: `cat ${file}` };
-      const path = writeSourceFile(folder, 'a.jsonl', jsonl([call(1, 'tu_a', 'Bash', input), resultEntry(2, 'tu_a', CONTENT, p.root)]));
+  it.each([
+    '.aider.chat.history.md', '.crush/crush.db', '~/.cline/data/sessions/a/a.messages.json',
+    '{README.md,.aider.chat.history.md}', '{a,.crush}', '{.crush,a}', '.aider{.chat.history.md,x}',
+    '{docs,.cline}/data/sessions/a/messages.json', '.cline/data/{notes,sessions}/a/messages.json',
+  ])('keeps a Claude Code call that prints %s whole, and drops its result', async file => {
+    const input = { command: `cat ${file}` };
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([call(1, 'tu_a', 'Bash', input), resultEntry(2, 'tu_a', CONTENT, p.root)]));
 
-      await capture(path);
+    await capture(path);
 
-      expect([calls(), results()]).toEqual([[JSON.stringify(input)], [LISTED_FILE_DROP]]);
-    },
-  );
+    expect([calls(), results()]).toEqual([[JSON.stringify(input)], [LISTED_FILE_DROP]]);
+  });
+
+  it.each([
+    'ls {README.md,docs}', 'ls src/{a,b}.ts', 'cat {crush,aider}-notes.md',
+    `printf '%s' '{"paths":["crush","aider","cline"]}'`,
+  ])('keeps the result of %s', async command => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command }), resultEntry(2, 'tu_a', CONTENT, p.root),
+    ]));
+
+    await capture(path);
+
+    expect(results()).toEqual([CONTENT]);
+  });
 
   it('drops the result of a read and of a search that name a session file, and of a call in such a folder', async () => {
     const inside = assistantEntry(5, [toolUse('tu_c', 'Bash', { command: 'cat logs/a' })], {}, `${p.root}/.crush`);
