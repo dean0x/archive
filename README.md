@@ -29,6 +29,13 @@ Archive works with Claude Code 2.1.286 or later, and with these agents, each tes
 - Kimi Code 2.11.0
 - Qwen Code 0.35.0
 - Gemini CLI 0.74.1
+- OpenCode 1.19.6 and 2.7.0
+- Goose 1.64.0
+- Crush 1.2.1
+- Cline 3.0.77
+- Aider 0.86.2
+
+[OpenCode and Goose](https://github.com/dean0x/archive/blob/main/docs/opencode-goose.md) and [Cline, Crush and Aider](https://github.com/dean0x/archive/blob/main/docs/cline-crush-aider.md) have limits of their own. Cline and Aider have no search inside the agent: run `archive recall search` in the project folder.
 
 A search in one agent finds the work of all of them. The last field of each header line names the agent. Here a search finds what you told Codex:
 
@@ -61,7 +68,7 @@ Always run integration tests against the real database, never a mock.
 
 That's our test project: two Claude Code sessions, one search. Each hit has its date, its branch and a citation. Open the moment around it with `archive recall show 0b7c2f1e#3 --context 5`.
 
-You rarely type this yourself. `init` gives each agent two search tools over MCP, and tells it that the archive is there. With its default settings, a print run of Gemini CLI (`gemini -p`) offers the model no search tool.
+You rarely type this yourself. `init` gives each agent except Cline and Aider two search tools over MCP, and tells it that the archive is there. With its default settings, a print run of Gemini CLI (`gemini -p`) offers the model no search tool.
 
 ## Say it twice, and your agent remembers
 
@@ -74,7 +81,7 @@ pitfall: Run integration tests against the real store, not a mock.
 You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in the background. It sends redacted excerpts to Claude through the Claude Code you already have, and sorts what it learns: **what you decided, what went wrong and how you like to work**. It makes at most ten calls a day for a project, and `archive doctor` shows the tokens of each day.
 
 - **It knows a rule from a one-off.** Say it in one session, and at most it waits as a candidate. Say it in two, and the model decides if it becomes a lesson. A message to another agent [counts for less](https://github.com/dean0x/archive/blob/main/docs/curation.md#sessions-of-other-agents) than one to Claude Code.
-- **It reaches your agents.** Claude Code, Qwen Code and Gemini CLI get the lessons when a session starts. Codex, Pi and Kimi Code get them with their first search. Gemini CLI gets none while an editor controls it.
+- **It reaches your agents.** Claude Code, Qwen Code and Gemini CLI get the lessons when a session starts. OpenCode, Goose and Crush get them then or with their first search. Codex, Pi and Kimi Code get them with their first search. Cline and Aider get none, and Gemini CLI gets none while an editor controls it.
 - **It cleans up after itself.** Once a week it reviews its own notes.
 - **You have the last word.** Pin a lesson, retire it, or turn it into a skill with one command.
 

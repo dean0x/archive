@@ -1,8 +1,18 @@
 # OpenCode and Goose
 
-**This version does not use OpenCode and Goose yet.** The code is there, but it is not tested with the real programs. Until then the archive reads no session of them and adds no entry to them. This page tells you what holds when a later version turns them on.
+The archive reads the sessions of OpenCode and Goose and adds its search to both. This page tells you where that has limits.
 
 What [Your data](privacy.md#other-agents) says about the other agents also holds for these two. This page has only the differences.
+
+## What we tested
+
+We tested with the real programs on macOS: OpenCode 1.19.6, OpenCode 2.7.0 and Goose 1.64.0. The sessions were invented, a model server on the same computer gave the answers, and no run was signed in.
+
+We did not test:
+
+- The desktop app of Goose.
+- An undo for good on the screen of OpenCode or Goose.
+- A database that an older version of the program made, other than OpenCode 1.19.6.
 
 ## Where the sessions are
 

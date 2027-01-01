@@ -63,13 +63,13 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     key: 'opencode', product: 'OpenCode',
     variables: [at('OPENCODE_DB', ''), at('XDG_DATA_HOME', 'opencode/opencode.db')],
     place: ['.local/share/opencode/opencode.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'insert',
-    hook: 'none', active: false,
+    hook: 'none', active: true, proof: '2.7.0',
   },
   {
     key: 'goose', product: 'Goose',
     variables: [at('GOOSE_PATH_ROOT', 'data/sessions/sessions.db'), at('XDG_DATA_HOME', 'goose/sessions/sessions.db')],
     place: ['.local/share/goose/sessions/sessions.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'file',
-    hook: 'none', active: false,
+    hook: 'none', active: true, proof: '1.64.0',
   },
   {
     key: 'pi', product: 'Pi',
@@ -98,17 +98,17 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     key: 'crush', product: 'Crush',
     variables: [at('CRUSH_GLOBAL_DATA', 'projects.json'), at('XDG_DATA_HOME', 'crush/projects.json')],
     place: ['.local/share/crush/projects.json'], emptyIsUnset: true, class: 3, wayOut: 'instructions', mcp: 'insert',
-    hook: 'none', endsHard: true, active: false,
+    hook: 'none', endsHard: true, active: true, proof: '1.2.1',
   },
   {
     key: 'cline', product: 'Cline',
     variables: [at('CLINE_SESSION_DATA_DIR', ''), at('CLINE_DATA_DIR', 'sessions'), at('CLINE_DIR', 'data/sessions')],
     place: ['.cline/data/sessions'], emptyIsUnset: true, class: 2, wayOut: 'first-search', mcp: 'none', hook: 'none',
-    active: false, noSearch: 'it starts one server for all projects',
+    active: true, proof: '3.0.77', noSearch: 'it starts one server for all projects',
   },
   {
     key: 'aider', product: 'Aider', variables: [],
-    place: null, class: 3, wayOut: 'none', mcp: 'none', hook: 'none', active: false,
+    place: null, class: 3, wayOut: 'none', mcp: 'none', hook: 'none', active: true, proof: '0.86.2',
   },
   {
     key: 'copilot-cli', product: 'Copilot CLI', variables: [at('COPILOT_HOME', 'session-state/*/events.jsonl')],

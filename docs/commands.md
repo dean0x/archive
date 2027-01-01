@@ -22,7 +22,7 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 | Command | What it does |
 |---|---|
-| `archive init [--curator <name>] [--curator-model <id>]` | Sets up the archive in this project. A second run changes nothing. See [Init](#init) |
+| `archive init [--curator <name>] [--curator-model <id>] [--add-entry goose]` | Sets up the archive in this project. A second run changes nothing. See [Init](#init) |
 | `archive init --stand-alone` | Returns a managed project to stand-alone capture. See [Managed mode](privacy.md#managed-mode) |
 | `archive doctor` | Reports the state of the install and the capture |
 | `archive uninstall [--purge]` | Removes the archive hooks. `--purge` also removes the store. See [Uninstall](privacy.md#uninstall) |
@@ -44,9 +44,9 @@ If a reader closes the pipe early, as in `archive recall search --help | head`, 
 
 ## Init
 
-`--curator` and `--curator-model` can come in either order, each at most one time. `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
+`--curator`, `--curator-model` and `--add-entry` can come in any order, each at most one time. `--add-entry goose` adds our entry to Goose also if Goose can then lose a part of its settings: see [Our entry in Goose](opencode-goose.md#our-entry-in-goose). `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
 
-`init` also lets other agents join a stand-alone project: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. If one of them is on this machine, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it. If none of them is on this machine, `init` writes nothing outside the project for them. See [Leave out an agent](privacy.md#leave-out-an-agent).
+`init` also lets other agents join a stand-alone project: Codex, OpenCode, Goose, Pi, Kimi Code, Qwen Code, Gemini CLI, Crush, Cline and Aider. If one of them is on this machine, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. Cline and Aider get no entry. Aider alone does not put the project on the list. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it. If none of them is on this machine, `init` writes nothing outside the project for them. See [Leave out an agent](privacy.md#leave-out-an-agent).
 
 `init` does not read the sessions itself. A background worker reads them at the next hook of Claude Code in the project, also in a session that is open now, or when one of these agents starts.
 
@@ -106,6 +106,12 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 - A maintenance command that finds another one at work stops with `LOCK_BUSY`. Run it again later.
 
 ## Upgrade notes
+
+### From 0.4.x to 0.5.0
+
+- This version also reads OpenCode, Goose, Cline, Crush and Aider. To leave one of them out, change `agents.json` before you update. See [Leave out an agent](privacy.md#leave-out-an-agent).
+- The change starts at the next hook of Claude Code in the project, when another agent starts our server or start hook, or when you run `archive init`. Without `archive init`, the archive takes only the sessions of these five agents that start after that moment.
+- With OpenCode or Crush on your machine, the change also writes to the settings of that agent. Goose gets its entry only from `archive init`.
 
 ### From 0.2.x to 0.3.0
 

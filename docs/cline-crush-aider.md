@@ -1,8 +1,18 @@
 # Cline, Crush and Aider
 
-**This version does not use Cline, Crush and Aider yet.** The code is there, but it is not tested with the real programs. Until then the archive reads no session of them and adds no entry to them. This page tells you what holds when a later version turns them on.
+The archive reads the sessions of Cline, Crush and Aider. Only Crush gets our search. This page tells you where that has limits.
 
 What [Your data](privacy.md#other-agents) says about the other agents also holds for these three. This page has only the differences.
+
+## What we tested
+
+We tested with the real programs on macOS: the Cline CLI 3.0.77, Crush 1.2.1 and Aider 0.86.2. The sessions were invented, a model server on the same computer gave the answers, and no run was signed in.
+
+We did not test:
+
+- The VS Code extension and the desktop app of Cline.
+- The architect mode and the browser mode of Aider, and two Aider programs at a time.
+- Crush with a second server that has the name `archive`, and an undo of a compaction in Crush.
 
 ## Where the sessions are
 

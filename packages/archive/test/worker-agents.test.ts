@@ -1333,7 +1333,7 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with ses
   beforeEach(() => { root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-'))); });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it('stores nothing of them, changes nothing beside them, and logs nothing', async () => {
+  it('stores each of them, changes nothing beside them, and logs nothing', async () => {
     const databases = [inventedDatabase('goose', root), inventedDatabase(form, root)];
     const sessions = databases.map(db => {
       const native = db.add('ses_1', { folder: p.root, at: AFTER });
@@ -1362,9 +1362,8 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with ses
     });
 
     const decision = Object.keys((JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as { agents: object }).agents);
-    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false, false, false, false]);
-    expect(decision.filter(key => ['goose', 'opencode', 'crush', 'cline', 'aider'].includes(key))).toEqual([]);
-    expect(everything()).not.toContain('An invented request');
+    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([true, true, true, true, true]);
+    expect(decision).toEqual(expect.arrayContaining(['goose', 'opencode', 'crush', 'cline', 'aider']));
     expect([errorCodes(p), beside()]).toEqual([[], before]);
     expect(['.config/goose', '.config/opencode'].filter(folder => existsSync(join(homedir(), folder)))).toEqual([]);
   });

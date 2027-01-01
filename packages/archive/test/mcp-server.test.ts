@@ -892,7 +892,7 @@ describe.each(['opencode', 'goose', 'crush'])('the server for %s', agent => {
   });
 
   it.each<readonly [string, (served: ServedProject) => Partial<Options>]>([
-    ['that is not active, as in the release table', () => ({ table: AGENT_TABLE })],
+    ['that is not active', () => ({ table: fixedTable() })],
     ['that the project names as off', served => { offInProject(served, agent); return {}; }],
     ['in a managed project', served => { makeManaged(served); return {}; }],
   ])('gives no tool and no text to an agent %s', async (_name, arrange) => {
@@ -909,15 +909,12 @@ describe.each(['opencode', 'goose', 'crush'])('the server for %s', agent => {
 });
 
 // Neither agent gets an entry of ours, so a server with its name can be one that serves more than one project.
-it.each([
-  ['cline', 'the release table', AGENT_TABLE], ['cline', 'an active row', fixedTable('cline')],
-  ['aider', 'the release table', AGENT_TABLE], ['aider', 'an active row', fixedTable('aider')],
-] as const)('gives no tool and no text of the project to %s with %s', async (agent, _name, table) => {
+it.each(['cline', 'aider'] as const)('gives no tool and no text of the project to %s, which is active', async agent => {
   const served = servedHistory();
   const lessons = vi.fn(() => LESSONS);
 
   const replies = await converse(
-    streams => runAgentMcpServer(agent, streams, agentOptions(served, { table, lessons })),
+    streams => runAgentMcpServer(agent, streams, agentOptions(served, { table: fixedTable(agent), lessons })),
     [line(hello), line(listTools(3)), line(search2)],
   );
 

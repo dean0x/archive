@@ -45,10 +45,13 @@ In Claude Code, the archive stores prompts that you type while a session is busy
 
 In Claude Code, the archive tells the model at session start to use the `recall` commands and to treat their results as data, not instructions. The hook can also supply curation notes (see [Lessons and curation](curation.md)). Other capture hooks print nothing.
 
-In the other agents, our MCP server asks the model to search first, and to treat the results as data. The lessons come in one of two ways:
+In the other agents, our MCP server asks the model to search first, and to treat the results as data. The lessons come in one of three ways:
 
 - Qwen Code and Gemini CLI get them from our start hook.
 - Codex, Pi and Kimi Code get them with the first search that succeeds. If the model does not search, the session gets no lessons.
+- OpenCode, Goose and Crush get them in the text of our MCP server when a session starts. If the program tells the server its folders (MCP roots), they come with the first search that succeeds.
+
+Cline and Aider have no search and get no lessons. To search, run `archive recall search <words>` in the project folder. See [Cline, Crush and Aider](cline-crush-aider.md#search-and-lessons).
 
 When an editor controls Gemini CLI, Gemini CLI runs no start hook. Such a session gets no lessons.
 
@@ -68,6 +71,6 @@ If `claude` is missing or a `claude` call fails in a folder without Git, `init` 
 
 ### In other agents
 
-Each other agent has one entry for all your projects. It runs `archive mcp --agent <name>`. [Your data](privacy.md#other-agents) says where `init` writes it.
+Each other agent, except Cline and Aider, has one entry for all your projects. It runs `archive mcp --agent <name>`. [Your data](privacy.md#other-agents) says where `init` writes it.
 
 The server takes the project from the folder of its process only. It serves a project only if the project is set up, is not managed, is on the list of this machine and does not turn the agent off. In each other case, it has no tools.

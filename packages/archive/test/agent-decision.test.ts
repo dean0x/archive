@@ -35,7 +35,9 @@ const rowOf = (key: AgentRow['key']): AgentRow => {
 const tableWith = (...keys: AgentRow['key'][]): readonly AgentRow[] => AGENT_TABLE.map(row => ({ ...row, active: keys.includes(row.key) }));
 const TWO = tableWith('claude-code', 'codex');
 /** The agents that are active in this version. */
-const ACTIVE_AGENTS: readonly AgentRow['key'][] = ['claude-code', 'codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+const ACTIVE_AGENTS: readonly AgentRow['key'][] = [
+  'claude-code', 'codex', 'opencode', 'goose', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'crush', 'cline', 'aider',
+];
 /** An agent with five passes whose row stays inactive, with the reason. */
 const HELD_BACK: Partial<Readonly<Record<AgentRow['key'], string>>> = {};
 
@@ -72,9 +74,11 @@ describe('the agent table', () => {
     expect(readResults().map(one => one.agent)).not.toContain('claude-code');
   });
 
+  // The sessions of Aider are in the project, so its row names no place.
   it('has no missing way, place or folder in an active row', () => {
     for (const row of AGENT_TABLE.filter(entry => entry.active)) {
-      expect([row.key, row.wayOut, row.mcp, row.hook, row.place]).not.toContain(null);
+      expect([row.key, row.wayOut, row.mcp, row.hook]).not.toContain(null);
+      expect([row.key, row.place === null]).toEqual([row.key, row.key === 'aider']);
       expect(row.variables.filter(variable => variable.below === null)).toEqual([]);
     }
   });

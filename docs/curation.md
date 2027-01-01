@@ -58,12 +58,12 @@ The curator also sends messages and answers of other agents to the model. [Your 
 | Class | Sessions | What shows that you typed a message |
 |---|---|---|
 | 1 | Claude Code | The record of the session |
-| 2 | Codex, Pi, Kimi Code, Qwen Code, Gemini CLI | Nothing |
-| 3 | `archive add` | Nothing. The sender proves nothing |
+| 2 | Codex, OpenCode, Goose, Pi, Kimi Code, Qwen Code, Gemini CLI, Cline | Nothing |
+| 3 | Crush, Aider, `archive add` | Nothing. The file is in the project, or the sender proves nothing |
 
 Only a proven mark makes a message `typed`. Only class 1 has one, so no Codex prompt is `typed`, and no prompt of another agent is.
 
-A message is strong if it is `typed`, or if it is a message to an agent of class 2. In Codex, the first message of a session is not strong, and no message of `codex exec` is. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. So a message that a script sends to them counts as yours. A message from `archive add` is never strong.
+A message is strong if it is `typed`, or if it is a message to an agent of class 2. In Codex, the first message of a session is not strong, and no message of `codex exec` is. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. So a message that a script sends to them counts as yours. This is also so for some runs of [OpenCode and Goose](opencode-goose.md#messages-that-a-script-sent). In Cline, no message of a headless run is strong. A message to Crush or Aider, or from `archive add`, is never strong.
 
 A note becomes active in one of two ways:
 

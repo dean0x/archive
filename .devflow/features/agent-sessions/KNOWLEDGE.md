@@ -43,7 +43,7 @@ updated: 2027-01-01
 ## Overview
 The archive stores sessions of agents other than Claude Code. A **reader** (or `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
 
-`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: Claude Code, Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. The other rows are `active: false`. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
+`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: each row except Copilot CLI. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
 
 ## System Context: from a row to the store
 Paths are under `packages/archive/src`.
@@ -177,9 +177,9 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 
 **OpenCode 1.19.6, OBSERVED**: `$XDG_DATA_HOME/opencode/opencode.db`, tables `session`, `message`, `part`; a sub-agent session has `parent_id`. Call and result are one `tool` part with `state.input` and `state.output`. Mid-stream a part is `pending` with empty content, or a text part has no `time.end`.
 
-**Cline 3.0.77, OBSERVED** (`agents/cline.ts`, off): `.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`, written in place (`agents/document.ts`, `inPlace`: no read between full scans, a stored one stays counted). `<user_input>` text is at most `claimed`. A `file` block gives only its path. An undo copies a session with no mark.
+**Cline 3.0.77, OBSERVED** (`agents/cline.ts`): `.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`, written in place (`agents/document.ts`, `inPlace`: no read between full scans, a stored one stays counted). `<user_input>` text is at most `claimed`. A `file` block gives only its path. An undo copies a session with no mark.
 
-**Aider** (`agents/aider*.ts`, off): one Markdown history per work folder; a session has a `signal`, as in a database. A file that Git tracks is not read.
+**Aider** (`agents/aider*.ts`): one Markdown history per work folder; a session has a `signal`, as in a database. A file that Git tracks is not read.
 
 ## Constraints
 
@@ -193,13 +193,13 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 | Folder depth of a listing (`LIST_LIMITS.depth`; Kimi Code is the deepest) | deeper files are not listed (`limited`) |
 
 ### Probes
-They use a local fake model server, outside the normal suite. `opencode-goose` takes its programs from `ARCHIVE_PROOF_DIR`; others install a pinned version.
+They use a local fake model server, outside the normal suite. `opencode-goose` and `cline-crush-aider` take their programs from `ARCHIVE_PROOF_DIR`; others install a pinned version.
 
 ```
 # run `npm run build` first for the server probes
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/test/probe/<name>.probe.ts
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test/probe/<name>-server.probe.ts
-# <name>: codex, pi-kimi, qwen-gemini, opencode-goose
+# <name>: codex, pi-kimi, qwen-gemini, opencode-goose, cline-crush-aider
 ```
 
 **Which rows are active**: `packages/archive/test/probe/results.json` has one entry per agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it. Never edit it by hand. A row is active only with each check passed at its `proof` version (`agent-decision.test.ts`); `wake`, `wayOut` can be not applicable (no entry, no hook). A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all ten files on one day, one by one, with no `-t`: a test not run is a `fail`.
@@ -227,7 +227,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. A list with no root of this project makes the server quiet for good, also late. No answer, an error or an empty list serves.
 - **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds: the last turn of a run can be stored that much later.
 - **Lessons**: one way only, `wayOut` of the row. `null` counts as `first-search`. Codex, Pi and Kimi Code use `first-search`; Qwen Code and Gemini CLI use `start-hook`.
-- **Entry files**: Pi and Kimi Code `mcp.json`, Qwen Code and Gemini CLI `settings.json` (server, hook). `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME`, `GEMINI_CLI_HOME` (`<value>/.gemini`) move the folder. A comment gives `no-way`. Not active: OpenCode `mcp.archive` (`jsonc`); Goose its own file (`own-file.ts`, new only by `init`, `goose-settings.ts`); Crush `crush.json`, not with a `crushrc` that adds `archive` or is unreadable (`crush-script.ts`).
+- **Entry files**: Pi and Kimi Code `mcp.json`, Qwen Code and Gemini CLI `settings.json` (server, hook). `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME`, `GEMINI_CLI_HOME` (`<value>/.gemini`) move the folder. A comment gives `no-way`. OpenCode `mcp.archive` (`jsonc`); Goose its own file (`own-file.ts`, new only by `init`, `goose-settings.ts`); Crush `crush.json`, not with a `crushrc` that adds `archive` or is unreadable (`crush-script.ts`).
 - **Seen with Pi and Kimi Code**: neither sends the model the whole server instructions, so lessons come with a search. Pi reaches the tools through its `codemode` tool, and `pi -p` does not wait for the server: a short run is stored at a later run in the project. A worker keeps the variables of its start.
 - **Seen with Gemini CLI**: print and terminal runs run the start hook, the ACP mode does not. A print run offers the model no MCP tool (Qwen Code does). It asks to trust a new folder; a print run in an untrusted folder ends with exit code 55.
 - **Seen with Codex 0.180.0**: at the start the model sees about 250 characters of the first line of `instructions`; the whole text comes with the result of its tool search. So the first line asks for a search, and the lessons come with the first `search` reply. Codex starts one server for each thread in the folder of the thread, declares no roots, and gives the server only HOME, LANG, PATH and TMPDIR, so not `CODEX_HOME`.

@@ -1943,8 +1943,9 @@ describe('the settings file that Goose writes new when it finds our folder', () 
     expect(addableEntry('goose', env, GOOSE_ONLY)).toEqual({ product: 'Goose', here: false });
     gooseHere();
     expect(addableEntry('goose', env, GOOSE_ONLY)).toEqual({ product: 'Goose', here: true });
+    expect(addableEntry('goose', env)).toEqual({ product: 'Goose', here: true });
     expect([
-      addableEntry('goose', env, AGENT_TABLE), addableEntry('goose', env),
+      addableEntry('goose', env, ALL),
       ...['codex', 'claude-code', 'opencode', 'nothing', 'toString', ''].map(key => addableEntry(key, env, ALL)),
     ].filter(found => found !== undefined)).toEqual([]);
   });
@@ -2413,7 +2414,7 @@ describe('crushrc, the script that Crush runs and that wins over crush.json', ()
 });
 
 describe('the release table', () => {
-  it('starts, writes and says nothing for OpenCode, Goose, Crush and Cline, which are on the machine', () => {
+  it('adds an entry to OpenCode, Goose and Crush, which are on the machine, none to Cline, and starts no program', () => {
     writeCline(join(home, '.cline/data/sessions'), { cwd: project.root, messages: [] });
     mkdirSync(ocDir(), { recursive: true });
     mkdirSync(join(home, '.local/share/opencode'), { recursive: true });
@@ -2422,16 +2423,15 @@ describe('the release table', () => {
     mkdirSync(join(home, '.local/share/crush'), { recursive: true });
     writeFileSync(join(home, '.local/share/crush/projects.json'), '{"projects":[]}');
     crWrite('mcp add other --command x\n', 'crushrc');
-    const before = snapshot();
+    const { '/.archive-machine/machine.json': _, ...before } = snapshot();
 
     const joined = joinAgents(project, { env: options().env, source: { node, entry }, table: AGENT_TABLE });
-    const outcomes = setUp({ table: AGENT_TABLE });
-    const report = entryReport(project, options({ table: AGENT_TABLE }));
 
-    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose|crush|cline):/u.test(name))).toEqual([]);
-    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose|crush|cline/iu);
-    expect([existsSync(join(home, '.agents')), readdirSync(ocDir()), readdirSync(crDir()), rows()])
-      .toEqual([false, [], ['crushrc'], []]);
+    expect(joined).toMatchObject({ found: ['OpenCode', 'Goose', 'Crush', 'Cline'], changed: true });
+    const outcomes = Object.entries(states(joined?.entries ?? [])).filter(([name]) => /^(?:opencode|goose|crush|cline|aider):/u.test(name));
+    expect(Object.fromEntries(outcomes)).toEqual({ 'opencode:mcp': 'added', 'goose:mcp': 'added', 'crush:mcp': 'added' });
+    expect([JSON.parse(ocRead()), readFileSync(gooseFile(), 'utf8'), JSON.parse(crRead())])
+      .toEqual([{ mcp: { archive: ocValue() } }, gooseBytes(), { mcp: { archive: crValue() } }]);
     expect(snapshot()).toMatchObject(before);
     expect(fakes.calls()).toEqual([]);
   });

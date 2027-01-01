@@ -268,7 +268,7 @@ describe('init that gives the other agents nothing', () => {
   });
 });
 
-/** A table in which Goose is active. The release table has it inactive. */
+/** A table with Goose as the one other agent that is active. */
 const GOOSE = fixedTable('goose');
 const gooseEntry = (): string => join(home, '.agents/plugins/archive/.mcp.json');
 const gooseSettings = (): string => join(home, '.config/goose/config.yaml');
@@ -341,15 +341,15 @@ describe('init with Goose, whose settings file is at risk', () => {
     expect([snapshot(home), snapshot(root)]).toEqual(before);
   });
 
-  it('refuses --add-entry in a managed run, and with the release table', async () => {
+  it('refuses --add-entry in a managed run, and for an agent that is not active', async () => {
     gooseHere();
     const root = project();
     const before = [snapshot(home), snapshot(root)];
     const managed = { [NAMES.consentFileEnv]: join(root, 'consent.json') };
 
     expect(await gooseInit(root, ['--add-entry', 'goose'], managed)).toMatchObject({ exitCode: 1, stdout: [] });
-    const { agents: _, ...release } = context(root);
-    expect(await runLifecycleCommand('init', ['--add-entry', 'goose'], release)).toMatchObject({ exitCode: 1, stdout: [] });
+    const withoutGoose = { ...context(root), agents: fixedTable('codex') };
+    expect(await runLifecycleCommand('init', ['--add-entry', 'goose'], withoutGoose)).toMatchObject({ exitCode: 1, stdout: [] });
 
     expect([snapshot(home), snapshot(root)]).toEqual(before);
   });
