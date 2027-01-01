@@ -457,6 +457,17 @@ describe('from the source', () => {
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([call, LISTED_FILE_DROP]);
   });
 
+  it('takes a session that 0.3.x stored at version 4 again, and drops the result of a session file call', async () => {
+    unwrap(repairAtStart(p));
+    const call = '{"command":"cat .aider.chat.history.md"}';
+    storedCall(call, 'Bash', SESSION, 4);
+
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0 });
+
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([call, LISTED_FILE_DROP]);
+    expect(header()).toMatchObject({ redaction: { version: 5 }, redaction_floor: 5 });
+  });
+
   it('drops the later output of a background command that the archive stored before', async () => {
     unwrap(repairAtStart(p));
     const calls = (command: string) => [

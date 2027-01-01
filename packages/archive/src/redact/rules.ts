@@ -17,7 +17,7 @@ export interface GitleaksRule {
 
 export const RULESET_ID = GENERATED_RULESET_ID;
 /** Raise it with each change of a rule, the secret-file rule too. Then `redact --rerun` takes the stored sessions again. */
-export const RULESET_VERSION = 4;
+export const RULESET_VERSION = 5;
 export const GITLEAKS_RULES = GENERATED_RULES;
 export const LINEAR_GITLEAKS_RULES: readonly GitleaksRule[] = GITLEAKS_RULES.filter(rule => rule.disposition === 'linear');
 export const RUNNER_ONLY_RULE_IDS: readonly string[] = GITLEAKS_RULES.filter(rule =>

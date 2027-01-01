@@ -69,8 +69,8 @@ const sha = (text: string): string => createHash('sha256').update(text).digest('
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * What differs between the old versions. 0.3.0 has the redaction rules of this build and reads the other agents itself.
- * After an interrupted write, and with a second worker, it can give two sessions one number.
+ * What differs between the old versions. 0.3.0 reads the other agents itself. Both have older redaction rules than this
+ * build. After an interrupted write, and with a second worker, 0.3.0 can give two sessions one number.
  */
 interface Differences {
   /** Its worker removes the wake flag of a hook of another agent, and can wait up to 60 s for its scan. */
@@ -186,12 +186,14 @@ function createWorld() {
       entry('assistant', [{ type: 'text', text: `answer to ${text}` }]));
     appendFileSync(sourcePath(n), lines.join(''));
   };
-  /** Add one call of a search tool whose `include_pattern` can name a listed file, and its result. */
-  const writeListedCall = (n: number, value: string): void => {
-    appendFileSync(sourcePath(n), entry('assistant', [{
-      type: 'tool_use', id: 'toolu_listed', name: 'Grep', input: { pattern: 'KEY', include_pattern: 'my config/.en?' },
-    }]) + entry('user', [{ type: 'tool_result', tool_use_id: 'toolu_listed', content: value }]));
+  /** Add one tool call of Claude Code, and its result. */
+  const writeCall = (n: number, id: string, name: string, input: object, content: string): void => {
+    appendFileSync(sourcePath(n), entry('assistant', [{ type: 'tool_use', id, name, input }]) +
+      entry('user', [{ type: 'tool_result', tool_use_id: id, content }]));
   };
+  /** Add one call of a search tool whose `include_pattern` can name a listed file, and its result. */
+  const writeListedCall = (n: number, value: string): void =>
+    writeCall(n, 'toolu_listed', 'Grep', { pattern: 'KEY', include_pattern: 'my config/.en?' }, value);
   const hook = async (bin: string, n: number): Promise<void> => {
     const payload = JSON.stringify({
       hook_event_name: 'Stop', session_id: claudeId(n), agent_id: null, transcript_path: sourcePath(n),
@@ -220,8 +222,8 @@ function createWorld() {
   };
 
   return {
-    home, root, store, archive, codexHome, env, claude, start, cli, ok, sourcePath, write, writeListedCall, hook,
-    capture, worker, add, rollout, readAgentsAgain,
+    home, root, store, archive, codexHome, env, claude, start, cli, ok, sourcePath, write, writeCall, writeListedCall,
+    hook, capture, worker, add, rollout, readAgentsAgain,
   };
 }
 
@@ -725,7 +727,7 @@ describe('old and new versions on one store', () => {
     expect(damage(w)).toEqual([]);
   }, 180_000);
 
-  // 0.3.0 has the rules of this build, so only a session of 0.2.5 has older ones.
+  // 0.3.0 drops the result of this call itself, so a session of 0.3.0 has a test of its own below.
   it('judges a session of 0.2.5 again only at `redact --rerun` of this build', async () => {
     const version = '0.2.5';
     const w = createWorld();
@@ -745,12 +747,12 @@ describe('old and new versions on one store', () => {
     await w.capture(install.bin, 1);
     expect([holds('first value of a listed file'), floor()]).toEqual([true, old]);
     expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 1 session, 0 already current\n');
-    expect([holds('first value of a listed file'), floor()]).toEqual([false, 4]);
+    expect([holds('first value of a listed file'), floor()]).toEqual([false, 5]);
     const judged = files(join(w.archive, NAMES.sessionsDir));
 
     install.old(version);
     expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 0 sessions, 1 already current\n');
-    expect([holds('first value of a listed file'), floor()]).toEqual([false, 4]);
+    expect([holds('first value of a listed file'), floor()]).toEqual([false, 5]);
     expect(files(join(w.archive, NAMES.sessionsDir))).toEqual(judged);
 
     // A turn that the old version adds is judged by its rules, and the session counts as judged by them.
@@ -759,7 +761,73 @@ describe('old and new versions on one store', () => {
     expect([holds('second value of a listed file'), floor()]).toEqual([true, old]);
     install.update('codex');
     expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 1 session, 0 already current\n');
-    expect([holds('second value of a listed file'), floor()]).toEqual([false, 4]);
+    expect([holds('second value of a listed file'), floor()]).toEqual([false, 5]);
+    expect(damage(w)).toEqual([]);
+  }, 180_000);
+
+  it('cuts the part of a listed file from sessions of 0.3.0 only at `redact --rerun` of this build', async () => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    const part = (name: string, line: string): string[] =>
+      [`diff --git a/${name} b/${name}`, `--- a/${name}`, `+++ b/${name}`, '@@ -1 +1 @@', `+${line}`];
+    /** A diff with a listed file between two normal files, from a command that names none of them. */
+    const diff = (value: string): string =>
+      [...part('src/before.ts', 'const before = 1'), ...part('.env', value), ...part('src/after.ts', 'const after = 2')]
+        .join('\n');
+    const rolloutPath = w.rollout(1, 'gamma request');
+    const codexDiff = (id: string, value: string): void => appendFileSync(rolloutPath,
+      rolloutLine(AT, 'response_item', {
+        type: 'function_call', call_id: id, name: 'exec_command', arguments: JSON.stringify({ cmd: 'git diff' }),
+      }) + rolloutLine(AT, 'response_item', { type: 'function_call_output', call_id: id, output: diff(value) }));
+    const sessions = (): string[] => [claudeId(1), codexSession(w, 1)];
+    const floors = (): number[] => sessions().map(id => headerOf(w, id).redaction_floor);
+    const lengths = (): number[] => sessions().map(id => storedEvents(w)[id]!.length);
+    /** The sessions that hold the value, and whether both normal files are still in each one. */
+    const holds = (value: string): number => sessions().filter(id =>
+      readLines(sessionFiles(w).get(`${id}${NAMES.jsonlSuffix}`)!).some(line => line.includes(value))).length;
+    const keptFiles = (): number => sessions().filter(id => readLines(sessionFiles(w).get(`${id}${NAMES.jsonlSuffix}`)!)
+      .some(line => line.includes('const before = 1') && line.includes('const after = 2'))).length;
+    const older = '2 sessions were stored with older rules for secrets.';
+
+    install.old('0.3.0');
+    w.write(1, ...PROMPTS.first);
+    w.writeCall(1, 'toolu_diff_1', 'Bash', { command: 'git diff' }, diff('first value of the listed part'));
+    codexDiff('call_1', 'first value of the listed part');
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1);
+    expect([holds('first value of the listed part'), keptFiles(), floors()]).toEqual([2, 2, [4, 4]]);
+    const stored = storedEvents(w);
+    const first = lengths();
+
+    // A new turn in each. No row is stored a second time, and the old rows stay as they are.
+    install.update('codex');
+    w.write(1, 'rho question in the new version');
+    appendFileSync(rolloutPath, rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'sigma request' }));
+    w.readAgentsAgain();
+    await w.capture(install.bin, 1);
+    for (const id of sessions()) expect(storedEvents(w)[id]!.slice(0, stored[id]!.length)).toEqual(stored[id]);
+    expect(lengths()).toEqual([first[0]! + 2, first[1]! + 1]);
+    expect([holds('first value of the listed part'), floors()]).toEqual([2, [4, 4]]);
+    expect(await w.ok(install.bin, 'doctor')).toContain(older);
+
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 2 sessions, 0 already current\n');
+    expect([holds('first value of the listed part'), keptFiles(), floors()]).toEqual([0, 2, [5, 5]]);
+    expect(await w.ok(install.bin, 'doctor')).not.toContain('stored with older rules');
+    const judged = lengths();
+
+    // 0.3.0 adds one more diff to each. Its text is stored, and the session counts as judged by its rules.
+    install.old('0.3.0');
+    w.writeCall(1, 'toolu_diff_2', 'Bash', { command: 'git diff' }, diff('second value of the listed part'));
+    codexDiff('call_2', 'second value of the listed part');
+    w.readAgentsAgain();
+    await w.capture(install.bin, 1);
+    expect([holds('second value of the listed part'), floors()]).toEqual([2, [4, 4]]);
+    expect(lengths()).toEqual(judged.map(length => length + 2));
+
+    install.update('codex');
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 2 sessions, 0 already current\n');
+    expect([holds('second value of the listed part'), keptFiles(), floors()]).toEqual([0, 2, [5, 5]]);
+    expect(lengths()).toEqual(judged.map(length => length + 2));
     expect(damage(w)).toEqual([]);
   }, 180_000);
 
