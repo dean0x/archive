@@ -3,13 +3,14 @@
 // at a write step: the files are the ones that a killed process leaves. `writer-crash.test.ts` and
 // `agent-group.test.ts` kill a real process. A store where sessions share a number, as an earlier version could leave
 // it, is made by hand.
-import { rmSync } from 'node:fs';
+import { chmodSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { consumedEntries, fixtureBatch, sideBatch } from '../../../tests/helpers/capture-batch.js';
 import { scanArchive } from '../../curation/src/shell/worker-scan.js';
 import type { ScanInput } from '../../curation/src/shell/worker-scan.js';
 import { addSession } from '../src/agents/add.js';
@@ -17,6 +18,7 @@ import { sessionOrigins } from '../src/agents/origin.js';
 import { listRecentSessions, listSessions, readEvents } from '../src/api.js';
 import { forgetSessions } from '../src/forget.js';
 import { storePath } from '../src/guards.js';
+import { sampleGenerations } from '../src/index/generation.js';
 import { createIndexer } from '../src/index/writer.js';
 import { reindex } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
@@ -26,7 +28,7 @@ import { rerunRedaction } from '../src/redact/rerun.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader, scanAllHeaders, writeHeader } from '../src/store/headers.js';
 import { readTail } from '../src/store/jsonl.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { STATE_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { clearUnpublished, publishCapture, readState, writeState } from '../src/store/state.js';
 import { appendTombstone } from '../src/store/tombstones.js';
@@ -198,6 +200,135 @@ describe('the number of a header', () => {
 
     expect([S1, S2].map(id => header(id).capture_seq).toSorted((a, b) => a - b)).toEqual([21, 22]);
     expect(state()).toMatchObject({ published: 22, gen_record: 22 });
+  });
+});
+
+describe('a state.json that is gone while sessions are stored', () => {
+  const loseState = (): void => rmSync(storePath(p, STATE_PATH));
+  const numberOf = (id: SessionId): number => header(id).capture_seq;
+
+  it('gives the next write a number of its own under a writer that is alive', () => {
+    write(S1);
+    loseState();
+
+    write(S2);
+
+    expectOwnNumbers();
+    expect(numberOf(S2)).toBeGreaterThan(numberOf(S1));
+  });
+
+  it('gives no number of a group a second time, to a single write or to a later group', () => {
+    unwrap(writeGroup(p, [S1, S2, S3].map(id => ({ batch: batch(id) }))));
+    loseState();
+
+    write(S4);
+    expect(unwrap(writeGroup(p, [S5, S6, S7].map(id => ({ batch: batch(id) })))).failed).toBe(false);
+
+    expectOwnNumbers();
+    expect(Math.min(...[S4, S5, S6, S7].map(numberOf))).toBeGreaterThan(Math.max(...[S1, S2, S3].map(numberOf)));
+  });
+
+  it('gives a batch with side data of another agent a number of its own', () => {
+    write(S1);
+    write(S2);
+    loseState();
+
+    unwrap(writeBatch(p, sideBatch(S3)));
+
+    expectOwnNumbers();
+    expect(numberOf(S3)).toBeGreaterThan(numberOf(S2));
+  });
+
+  it.each([['a reindex', () => reindex(p)], ['a sample of the generations', () => sampleGenerations(p)]] as const)(
+    'gives no number a second time after %s made the new state', (_name, run) => {
+      write(S1);
+      write(S2);
+      loseState();
+
+      expect(run().ok).toBe(true);
+      write(S3);
+
+      expectOwnNumbers();
+      expect(numberOf(S3)).toBeGreaterThan(numberOf(S2));
+    },
+  );
+
+  it('lists each session again after the start repair, and the next write is above them', () => {
+    for (const id of [S1, S2, S3]) write(id);
+    loseState();
+
+    unwrap(repairAtStart(p));
+
+    expect(listedIds()).toEqual([S1, S2, S3]);
+    const highest = Math.max(...[S1, S2, S3].map(numberOf));
+    expect(state().published).toBe(highest);
+    expect(state().gen_record).toBeGreaterThan(highest);
+    write(S4);
+    expectOwnNumbers();
+    expect(numberOf(S4)).toBeGreaterThan(highest);
+  });
+
+  it('gives no number a second time where the start repair stops after it stored the new state', () => {
+    write(S1);
+    write(S2);
+    loseState();
+    disk.renames = 1;
+    expect(repairAtStart(p).ok).toBe(false);
+    disk.renames = Number.POSITIVE_INFINITY;
+
+    write(S3);
+
+    expectOwnNumbers();
+    expect(numberOf(S3)).toBeGreaterThan(numberOf(S2));
+  });
+
+  it('gives the next session to a reader with a cursor from before the loss', () => {
+    for (const id of [S1, S2, S3]) write(id);
+    const { cursor } = unwrap(listSessions(p, {}));
+    loseState();
+
+    write(S4);
+
+    expect(unwrap(listSessions(p, { afterCursor: cursor })).sessions.map(session => session.session_id)).toEqual([S4]);
+  });
+
+  // Each case needs a user that a file mode can stop.
+  describe.skipIf(process.getuid?.() === 0)('and one part of the store can not be read', () => {
+    const headerFile = (id: SessionId): string => storePath(p, unwrap(pathsForHeader(header(id))).header);
+    const closed = {
+      'a session folder': (id: SessionId) => ({ path: dirname(headerFile(id)), mode: 0o700 }),
+      'the header of another session': (id: SessionId) => ({ path: headerFile(id), mode: 0o600 }),
+    };
+    const runs = {
+      'a write': () => writeBatch(p, batch(S3)),
+      'a sample of the generations': () => sampleGenerations(p),
+      'the start repair': () => repairAtStart(p),
+    };
+
+    it.each(Object.keys(closed).flatMap(part => Object.keys(runs).map(run => [run, part])) as
+      [keyof typeof runs, keyof typeof closed][])('gives an error in %s and stores no state, with %s closed', (run, part) => {
+      write(S1);
+      write(S2);
+      loseState();
+      const { path, mode } = closed[part](S2);
+
+      chmodSync(path, 0o000);
+      try {
+        expect(runs[run]().ok).toBe(false);
+        expect(readState(p)).toEqual(err('NOT_FOUND'));
+      } finally {
+        chmodSync(path, mode);
+      }
+    });
+  });
+
+  it('gives the first write of a new project the number 1', () => {
+    const bare = unwrap(checkActiveProject(initializedRoot()));
+
+    unwrap(writeBatch(bare, batch(S1)));
+
+    expect(unwrap(findHeader(bare, S1)).capture_seq).toBe(1);
+    rmSync(bare.root, { recursive: true, force: true });
   });
 });
 

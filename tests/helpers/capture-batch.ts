@@ -54,6 +54,19 @@ export function fixtureBatch(sessionId: SessionId, from: number, to: number, ove
   };
 }
 
+/** A new session of another agent with two prompts: it has a side file too. */
+export function sideBatch(sessionId: SessionId): CaptureBatch {
+  return {
+    ...fixtureBatch(sessionId, 0, 2),
+    side: {
+      knownSeq: 0, agent: 'codex', way: 'reader', native_id: 'rollout-0001', product_version: '1.2.3', reader: '1', tools: '1',
+      copy_of: null, parent: null, notes: 'yes', imported: [], estimated: [], unknown: [], read: 'resume',
+      dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 },
+      prompts: [[0, 1, 'typed'], [1, 1, 'typed']],
+    } as unknown as NonNullable<CaptureBatch['side']>,
+  };
+}
+
 /** The number of entries that the stored offsets cover. A worker reads from here after a restart. */
 export function consumedEntries(p: ProjectRef, sessionId: SessionId): number {
   const header = findHeader(p, sessionId);

@@ -3,6 +3,7 @@ import { err, ok, parseState } from '@internal/contract';
 import type { ArchiveState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
+import { scanAllHeaders } from './headers.js';
 import { readJsonRecord } from './jsonl.js';
 import { STATE_PATH } from './paths.js';
 
@@ -40,13 +41,24 @@ export function newState(): Result<ArchiveState> {
   }
 }
 
-/** Read the stored state, or make a new one that the caller has not stored yet. */
+/**
+ * Call under the main lock. Read the stored state, or make a new one that the caller has not stored yet.
+ *
+ * Sessions can be stored while `state.json` is gone. So the new `gen_record` is the highest `capture_seq` of a header,
+ * and no later raise gives that number or a lower one again. `published` stays 0: readers take each header up to it, and
+ * only a publish or the repair at the start says that. A scan that fails gives its error, never a state with a lower
+ * number.
+ */
 export function readStateOrNew(p: ProjectRef): Result<{ readonly state: ArchiveState; readonly stored: boolean }> {
   const state = readState(p);
   if (state.ok) return ok({ state: state.value, stored: true });
   if (state.error.code !== 'NOT_FOUND') return state;
+  const headers = scanAllHeaders(p);
+  if (!headers.ok) return headers;
   const fresh = newState();
-  return fresh.ok ? ok({ state: fresh.value, stored: false }) : fresh;
+  if (!fresh.ok) return fresh;
+  const gen_record = headers.value.reduce((most, header) => Math.max(most, header.capture_seq), 0);
+  return ok({ state: { ...fresh.value, gen_record }, stored: false });
 }
 
 /**

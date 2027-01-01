@@ -6,7 +6,7 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionHeader, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { consumedEntries, fixtureBatch, sideBatch } from '../../../tests/helpers/capture-batch.js';
 import { listSessions, readEvents } from '../src/api.js';
 import { CAPTURE_HOLD_MS, Deadline } from '../src/deadline.js';
 import { phaseSync } from '../src/fsx.js';
@@ -212,18 +212,8 @@ describe('a group write', () => {
   const STATE = ['open state', 'fsync state', 'rename state'];
   const twice = (calls: readonly string[]) => [...calls, ...calls];
 
-  /** A new session of another agent: it has a side file too. */
-  const withSide = (id: SessionId): CaptureBatch => ({
-    ...fixtureBatch(id, 0, 2),
-    side: {
-      knownSeq: 0, agent: 'codex', way: 'reader', native_id: 'rollout-0001', product_version: '1.2.3', reader: '1', tools: '1',
-      copy_of: null, parent: null, notes: 'yes', imported: [], estimated: [], unknown: [], read: 'resume',
-      dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 },
-      prompts: [[0, 1, 'typed'], [1, 1, 'typed']],
-    } as unknown as NonNullable<CaptureBatch['side']>,
-  });
   const withAndWithoutSide = (platform: NodeJS.Platform) => unwrap(writeGroup(
-    p, [{ batch: fixtureBatch(FIRST, 0, 2) }, { batch: withSide(SECOND) }], { platform, indexer: fakeIndexer() },
+    p, [{ batch: fixtureBatch(FIRST, 0, 2) }, { batch: sideBatch(SECOND) }], { platform, indexer: fakeIndexer() },
   ));
 
   it('writes through and flushes the folder before the renames of a phase and after them on macOS', () => {
