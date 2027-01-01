@@ -178,6 +178,18 @@ it.each([['patch', 'accept'], ['patch', 'keep'], ['supersede', 'accept'], ['supe
   },
 );
 
+it('accepts a patch with a newer typed event when the original has 60 event links', () => {
+  const env = fixture();
+  rawDb(env, db => {
+    const insert = db.prepare('INSERT INTO item_sources (item_id, session_id, seq, gone) VALUES (?, ?, ?, 0)');
+    for (let seq = 2; seq <= 60; seq++) insert.run(original, sessionId(1), seq);
+  });
+  const next = propose(env, 'patch', source);
+
+  expect(exchange(env, next.id, 'accept')).toMatchObject({ ok: true });
+  expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([next.id]);
+});
+
 it('repairs active text in place and lets a person restore its last text', () => {
   const env = fixture();
   const result = store.commitLook(env.store, {

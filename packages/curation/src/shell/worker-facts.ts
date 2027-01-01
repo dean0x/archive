@@ -4,7 +4,7 @@ import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, RunMode } from '../core/curator-io.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { replacementIsOlder } from '../core/rules.js';
+import { isStrong, replacementIsOlder } from '../core/rules.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
@@ -204,26 +204,40 @@ export function readReplacementAge(
   const origins = archive.sessionOrigins(p, ids);
   if (!origins.ok) return origins;
   const read = new Map<string, EventFacts | null>();
-  const dated = new Map<ItemId, readonly SourceLink[]>();
-  for (const [itemId, rows] of links) {
-    const own: SourceLink[] = [];
-    for (const { sessionId, seq } of rows) {
+  const oldRows = links.get(original.id) ?? [];
+  const newRows = links.get(candidate.id) ?? [];
+  const shared = new Set(newRows.map(({ sessionId, seq }) => citeOf(sessionId, seq)));
+  const sides = [
+    { rows: newRows, settled: new Set<SessionId>(), dated: [] as SourceLink[], old: false },
+    { rows: oldRows, settled: new Set(original.contradictionSessions), dated: [] as SourceLink[], old: true },
+  ] as const;
+  let unreadOld = false;
+  // Alternate notes. Each note gives the newest row of each session first.
+  for (let i = 0; i < Math.max(oldRows.length, newRows.length); i++) {
+    for (const { rows, settled, dated, old } of sides) {
+      const row = rows[i];
+      if (row === undefined || settled.has(row.sessionId)) continue;
+      const { sessionId, seq } = row;
       const origin = origins.value.get(sessionId);
       if (origin === undefined || origin.class === 3) continue;
       if (origin.prompts !== null && !promptSpans(origin, Number.MAX_SAFE_INTEGER).has(seq)) continue;
       const key = citeOf(sessionId, seq);
       if (!read.has(key)) {
-        if (read.size >= MAX_SOURCE_READS) return curationErr('CURATION_LIMIT');
+        if (read.size >= MAX_SOURCE_READS) {
+          if (old && !shared.has(key)) unreadOld = true;
+          continue;
+        }
         const facts = rowFacts(p, archive, origin, sessionId, seq);
         if (!facts.ok) return facts;
         read.set(key, facts.value);
       }
-      own.push({ sessionId, seq, facts: read.get(key) ?? null });
+      const facts = read.get(key);
+      if (facts === undefined || facts === null || facts.atMs === null || !isStrong(facts)) continue;
+      settled.add(sessionId);
+      dated.push({ sessionId, seq, facts });
     }
-    dated.set(itemId, own);
   }
-  return ok({ revision, older: replacementIsOlder(dated.get(original.id) ?? [], dated.get(candidate.id) ?? [],
-    original.contradictionSessions) });
+  return ok({ revision, older: unreadOld || replacementIsOlder(sides[1].dated, sides[0].dated, []) });
 }
 
 /** The classes of the sources of a full waiting list. A source with no origin says nothing. */

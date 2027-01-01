@@ -180,7 +180,7 @@ export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'age
 const isTyped = ({ trust, mark }: EventFacts): boolean => trust === 1 && mark === 'typed';
 
 /** A prompt that can speak for the person. A first prompt never does, and nothing of class 3. */
-const isStrong = ({ trust, mark }: EventFacts): boolean => trust !== 3 && (mark === 'typed' || mark === 'later');
+export const isStrong = ({ trust, mark }: EventFacts): boolean => trust !== 3 && (mark === 'typed' || mark === 'later');
 
 /** The cited messages of a main user. The other cited events speak for no one. */
 const citedUsers = (evidence: readonly BoundCitation[]): readonly BoundCitation[] => evidence.filter(isEligibleUser);
