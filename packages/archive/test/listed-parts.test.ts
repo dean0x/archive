@@ -280,6 +280,18 @@ describe('a search with no line numbers', () => {
   });
 });
 
+describe('a line behind the words of a shell result', () => {
+  it.each(['Output: ', 'Output (stdout and stderr combined): '])('is read with no `%s`', prefix => {
+    const head = 'Directory: (root)';
+    expect(cut([`${prefix}${diffLine('.env')}`, '@@ -1 +1 @@', '+words'])).toEqual([`${prefix}${diffLine('.env')}`, DROP]);
+    expect(cut([`${prefix}.env:3:words`])).toEqual([`${prefix}.env:3:${DROP}`]);
+    expect(cut([`${prefix}.env:KEY=words`, '.env-more'])).toEqual([`${prefix}.env:${DROP}`]);
+    expect(cut([head, `${prefix}.env`, '1:words'])).toEqual([head, `${prefix}.env`, DROP]);
+    expect(cut([head, `${prefix}my app/.env`, '1:words'])).toEqual([head, `${prefix}my app/.env`, DROP]);
+    expect(cut([head, `${prefix}--- /w/.env ---`, 'words'])).toEqual([head, `${prefix}--- /w/.env ---`, DROP]);
+  });
+});
+
 describe('a search with the path as a heading', () => {
   const listed = ['.env', '1:KEY=words', '2-context', '--', '9:KEY=more'];
   const other = ['src/a.ts', '3:const a = 1'];

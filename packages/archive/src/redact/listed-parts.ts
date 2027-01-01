@@ -14,6 +14,8 @@ const STEMS = new RegExp(
   [...LISTED_STEMS.map(stem => stem.replaceAll('.', String.raw`\.`)), SESSION_PROGRAMS.source].join('|'), 'iu');
 // Color codes and `ESC[K`. They are out of the copy of a line that is tested.
 const TERMINAL_CODES = /\u001b\[[0-9;]*[mK]/gu;
+// What Gemini CLI and Qwen Code write before the first line of a shell result. It is out of the tested copy too.
+const SHELL_PREFIX = /^Output(?: \(stdout and stderr combined\))?: /u;
 const ABSOLUTE_PATH = /^(?:[\\/]|[A-Za-z]:[\\/])/u;
 
 const DIFF_START = /^diff --(?:git|cc|combined) /u;
@@ -246,7 +248,9 @@ export function withoutListedParts(text: string, folder: string): string {
   if (!SESSION_PROGRAMS.test(folder) && !STEMS.test(text.replaceAll(TERMINAL_CODES, ''))) return text;
   const listed = listedIn(folder);
   const raw = text.split('\n');
-  const lines = raw.map(line => line.replaceAll(TERMINAL_CODES, '').replace(/\r$/u, ''));
+  const shown = raw.map(line => line.replaceAll(TERMINAL_CODES, '').replace(/\r$/u, ''));
+  const prefixes = shown.map(line => SHELL_PREFIX.exec(line)?.[0] ?? '');
+  const lines = shown.map((line, at) => line.slice(prefixes[at]?.length));
   // A line that the cut wrote has no text left: it is the marker, or a place and the marker. The marker alone is no
   // search line, also in a folder where each short path is listed.
   const reads = lines.map(line => line === LISTED_FILE_DROP ? undefined : searchLine(line, listed));
@@ -307,11 +311,11 @@ export function withoutListedParts(text: string, folder: string): string {
     const read = reads[at];
     const near = touched[at];
     const search = near === undefined || near === read?.path ? read : { path: near, place: `${near}:` };
-    const opens = at === 0 || lines[at - 1] === '' || out.at(-1) === LISTED_FILE_DROP;
+    const opens = at === 0 || prefixes[at] !== '' || lines[at - 1] === '' || out.at(-1) === LISTED_FILE_DROP;
     const heading = isHeading(lines, at, opens, listed);
     if (search === undefined || line.slice(search.place.length) === LISTED_FILE_DROP) keep(at);
     else {
-      if (search.path !== cutPath) out.push(`${search.place}${LISTED_FILE_DROP}`);
+      if (search.path !== cutPath || prefixes[at] !== '') out.push(`${prefixes[at]}${search.place}${LISTED_FILE_DROP}`);
       cutPath = search.path;
       key = openKeyLabel(line, undefined);
     }
