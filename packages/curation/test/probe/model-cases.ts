@@ -1,6 +1,6 @@
 import { packCheck } from '../../src/core/check-pack.js';
 import type { CheckNote } from '../../src/core/check-pack.js';
-import { packBatch } from '../../src/core/curator-io.js';
+import { clipEventText, packBatch } from '../../src/core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch } from '../../src/core/curator-io.js';
 import { curationErr } from '../../src/core/errors.js';
 import type { CurationResult } from '../../src/core/errors.js';
@@ -120,28 +120,31 @@ const LOOK_CASES = [
 
 const dateOf = (index: number): string => new Date(T0 + index * 86_400_000).toISOString();
 
-function entries(sessions: ModelCase['sessions']): readonly PackEntry[] {
-  return sessions.flatMap((messages, index) => messages.map(({ kind, text }, i) => ({
+function entries(messages: readonly Message[], index: number): readonly PackEntry[] {
+  return messages.map(({ kind, text }, i) => ({
     sessionId: sessionId(index + 1), trust: 1, agent: 'claude-code', estimated: false,
     ...(kind === 'user' ? { mark: 'typed' as const } : {}),
     event: { seq: i + 1, ts: dateOf(index), kind, agent: 'main', tool: null, tool_use_id: null, head: null, text,
       truncated: false, redactions: 0, source_uid: `h:${'0'.repeat(32)}` },
-  })));
+  }));
 }
 
+const fits = ({ kind, text }: Message): boolean => text.length > 0 && clipEventText(kind, text) === text;
+
 export function packExtraction(entry: ModelCase): CurationResult<PackedBatch> {
-  const source = entries(entry.sessions);
+  const source = entry.sessions.flatMap(entries);
+  if (!entry.sessions.every(messages => messages.every(fits))) return curationErr('CURATION_LIMIT');
   const packed = packBatch({ mode: 'extract', items: entry.items, entries: source });
   if (!packed.ok) return packed;
   const { userEvents, consumed, droppedItems, citations } = packed.value;
-  if (userEvents === 0 || consumed !== source.length || droppedItems !== 0 || citations.length !== source.length ||
-    source.some(({ event }) => event.text === '' || !packed.value.stdin.includes(JSON.stringify(event.text)))) {
+  if (userEvents === 0 || consumed !== source.length || droppedItems !== 0 || citations.length !== source.length) {
     return curationErr('CURATION_LIMIT');
   }
   return packed;
 }
 
 export function packSecondLook(): CurationResult<PackedBatch> {
+  if (!LOOK_CASES.every(([, , , , , source]) => fits(user(source)))) return curationErr('CURATION_LIMIT');
   const active: RuleItem = {
     id: itemId('empty-label'), state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0, sources: [],
     fields: { type: 'lesson', title: 'Label empty lists', line: 'An empty list has a text label.', body: 'The label is text.', why: 'The user asked for it.' },
@@ -149,7 +152,7 @@ export function packSecondLook(): CurationResult<PackedBatch> {
   const notes: readonly CheckNote[] = LOOK_CASES.map(([slug, type, title, line, why, source], index) => ({
     item: { id: itemId(slug), state: 'candidate', look: 'ready', pinned: false, createdAtMs: T0, activeSinceMs: null,
       sources: [], fields: { type, title, line, body: line, why } },
-    sources: entries(Array.from({ length: index + 1 }, (_, i) => i === index ? [user(source)] : [])),
+    sources: entries([user(source)], index),
   }));
   const counts: ItemCounts = { active: { lesson: 1, decision: 0, pitfall: 0, wish: 0 }, candidates: notes.length };
   const packed = packCheck(notes, [active], counts, T0);

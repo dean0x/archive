@@ -41,9 +41,12 @@ function run() {
   switch (config.mode) {
     case 'valid': {
       const reply = config.reply ?? '{"deltas":[]}';
-      process.stdout.write(envelope({ result: reply }));
+      process.stdout.write(envelope({ result: reply, usage: config.usage }));
       break;
     }
+    case 'structured':
+      process.stdout.write(envelope({ structured_output: { deltas: [] } }));
+      break;
     case 'invalid-json':
       process.stdout.write('this is not json');
       break;
