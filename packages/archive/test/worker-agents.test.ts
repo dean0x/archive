@@ -37,6 +37,7 @@ import * as scanModule from '../src/agents/scan.js';
 import { raiseWake, wakeRaised } from '../src/agents/wake.js';
 import { knownSessions } from '../src/capture/catchup.js';
 import { writeConsentMark } from '../src/capture/consent.js';
+import { workerEnv as spawnedEnv } from '../src/capture/spawn.js';
 import type { SpawnFunction } from '../src/capture/spawn.js';
 import type { WorkerOptions } from '../src/capture/worker.js';
 import { archivePath, storePath } from '../src/guards.js';
@@ -982,6 +983,53 @@ describe('the machine list and the entries of other agents', () => {
     init();
     unwrap(await work(reason));
     expect([machine().projects.length === 1, existsSync(settings())]).toEqual([lists, changes]);
+  });
+
+  it.each([
+    ['opencode', 'OPENCODE_CONFIG_DIR', 'moved', 'opencode.json'],
+    ['crush', 'CRUSH_GLOBAL_CONFIG', 'moved', 'crush.json'],
+    ['opencode', 'XDG_CONFIG_HOME', 'moved/opencode', 'opencode.json'],
+    ['crush', 'XDG_CONFIG_HOME', 'moved/crush', 'crush.json'],
+  ] as const)('changes only the settings of %s named by %s', async (agent, variable, moved, name) => {
+    const home = homedir();
+    const other = join(home, '.config', agent);
+    const chosen = join(codexHome, moved);
+    const write = (folder: string) => {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const file = join(folder, name);
+      writeFileSync(file, '{}\n', { mode: 0o600 });
+      utimesSync(file, new Date(BEFORE), new Date(BEFORE));
+      return file;
+    };
+    const unused = write(other);
+    const used = write(chosen);
+    const table = fixedTable(agent);
+    try {
+      const source = { ...environment(), [variable]: join(codexHome, 'moved') };
+      unwrap(await worked({ entry: tool, table, spawn: spawned().spawn }, spawnedEnv(source, p.root, 'hook', table)));
+
+      expect(readFileSync(used, 'utf8')).toContain(JSON.stringify(tool));
+      expect(readFileSync(unused, 'utf8')).toBe('{}\n');
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('writes no OpenCode entry when its settings path is invalid', async () => {
+    const folder = join(homedir(), '.config/opencode');
+    const file = join(folder, 'opencode.json');
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(file, '{}\n', { mode: 0o600 });
+    utimesSync(file, new Date(BEFORE), new Date(BEFORE));
+    const table = fixedTable('opencode');
+    try {
+      const source = { ...environment(), OPENCODE_CONFIG_DIR: 'relative' };
+      unwrap(await worked({ entry: tool, table, spawn: spawned().spawn }, spawnedEnv(source, p.root, 'hook', table)));
+
+      expect(readFileSync(file, 'utf8')).toBe('{}\n');
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   describe('with Goose on the machine, and a settings file that it can write new', () => {

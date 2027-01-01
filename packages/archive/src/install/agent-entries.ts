@@ -6,6 +6,8 @@ import type { ErrorCode, MachineEntry, ProjectRef, Result } from '@internal/cont
 import { readDecision } from '../agents/decision.js';
 import { agentFound } from '../agents/found.js';
 import { homeOf, realFolder } from '../agents/served.js';
+import { GOOSE_PLUGIN, SETTINGS_PATHS } from '../agents/settings-places.js';
+import type { SettingsPaths } from '../agents/settings-places.js';
 import { AGENT_TABLE, isHomePath } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
@@ -83,13 +85,7 @@ const CRUSH: Form = {
   silent: { disabled: false },
 };
 
-interface Way {
-  /** The variable that moves the folder of the settings. An empty value is a bad one. */
-  readonly variable?: string;
-  /** A variable that moves it to a place that is not proven. With it set, there is no entry. */
-  readonly unproven?: string;
-  /** Variables that move the folder to `below` what they name. The first one that is set and not empty wins. */
-  readonly moves?: readonly { readonly variable: string; readonly below: string }[];
+interface Way extends SettingsPaths {
   /** The folder below HOME without a variable. */
   readonly folder: string;
   readonly file: string;
@@ -147,15 +143,13 @@ interface Ours extends HookCommandParts {
 }
 
 const server = NAMES.mcpServer;
-/** A plugin folder of Goose, in a place that other tools share. */
-const GOOSE_PLUGIN = '.agents/plugins/archive';
 /**
  * The ways into each agent. An agent with no row here gets nothing. A test reads the rows, so that the setup of the tests
  * blocks each program and variable that they name.
  */
 export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
   codex: {
-    variable: NAMES.codexHomeEnv, carried: [NAMES.codexHomeEnv], folder: '.codex', file: 'config.toml', store: 'command',
+    ...SETTINGS_PATHS.codex, carried: [NAMES.codexHomeEnv], folder: '.codex', file: 'config.toml', store: 'command',
     form: MCP_SERVERS,
     command: {
       program: 'codex',
@@ -166,26 +160,27 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
     },
   },
   opencode: {
-    moves: [{ variable: 'OPENCODE_CONFIG_DIR', below: '' }, { variable: 'XDG_CONFIG_HOME', below: 'opencode' }],
+    ...SETTINGS_PATHS.opencode,
     folder: '.config/opencode', file: 'opencode.json', otherFile: 'opencode.jsonc', alsoMerged: ['config.json'],
     alsoAt: [['mcp', 'servers']], store: 'insert', form: OPENCODE, syntax: 'jsonc',
     replaces: { text: /\{(?:env|file):/u, named: '{env: or {file:' },
   },
   goose: {
-    moves: [{ variable: 'GOOSE_PATH_ROOT', below: GOOSE_PLUGIN }], folder: GOOSE_PLUGIN, file: '.mcp.json',
+    ...SETTINGS_PATHS.goose, folder: GOOSE_PLUGIN, file: '.mcp.json',
     store: 'file', form: MCP_SERVERS, rewrites: { file: 'config.yaml', check: checkGooseSettings },
   },
-  pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
-  'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
+  pi: { ...SETTINGS_PATHS.pi, folder: '.pi/agent', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
+  'kimi-code': { ...SETTINGS_PATHS['kimi-code'], folder: '.kimi-code', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
   'qwen-code': {
-    variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', store: 'insert', form: MCP_SERVERS, startHook: true,
+    ...SETTINGS_PATHS['qwen-code'], folder: '.qwen', file: 'settings.json',
+    store: 'insert', form: MCP_SERVERS, startHook: true,
   },
   'gemini-cli': {
-    moves: [{ variable: 'GEMINI_CLI_HOME', below: '.gemini' }], folder: '.gemini', file: 'settings.json',
+    ...SETTINGS_PATHS['gemini-cli'], folder: '.gemini', file: 'settings.json',
     store: 'insert', form: MCP_SERVERS, startHook: true,
   },
   crush: {
-    moves: [{ variable: 'CRUSH_GLOBAL_CONFIG', below: '' }, { variable: 'XDG_CONFIG_HOME', below: 'crush' }],
+    ...SETTINGS_PATHS.crush,
     folder: '.config/crush', file: 'crush.json', script: { file: 'crushrc', adds: scriptAddsServer },
     // Crush reads `command` and `args` as a shell does.
     store: 'insert', form: CRUSH, replaces: { text: /[\\$`]/u, named: 'a \\, a $ or a backtick' }, sortsNames: true,
@@ -199,6 +194,8 @@ const UNSAFE_NOTE = 'The machine file is not safe to use, so no entry of another
 export interface EntryOptions {
   /** The environment that finds the programs and holds HOME and the variables of the agents. */
   readonly env: NodeJS.ProcessEnv;
+  /** The worker's environment without variables for settings reads only. */
+  readonly programEnv?: NodeJS.ProcessEnv;
   /** The node binary and the cli entry that our entries name. */
   readonly source: HookCommandSource;
   readonly table?: AgentTable;
@@ -510,10 +507,10 @@ function start(call: Call, way: Way, args: readonly string[], folder?: string): 
   if (command === undefined) return { kind: 'none', missing: true };
   const outsideOf = call.folders();
   if (outsideOf === undefined) return { kind: 'none', missing: false };
-  const { env, timeoutMs, onProgram } = call.options;
+  const { env: settings, programEnv = settings, timeoutMs, onProgram } = call.options;
   onProgram?.();
   return runProgram({ name: command.program, outsideOf, folder: call.home }, args, {
-    env: folder === undefined || variable === undefined ? env : { ...env, [variable]: folder },
+    env: folder === undefined || variable === undefined ? programEnv : { ...programEnv, [variable]: folder },
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
 }

@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { join } from 'node:path';
+import { SETTINGS_PATHS, XDG_CONFIG_HOME } from '../agents/settings-places.js';
 import { isHomePath } from '../agents/table.js';
 import { readGuarded } from './text-insert.js';
 
@@ -204,9 +205,9 @@ export function judgeGooseSettings(bytes: Buffer): SettingsCheck {
 function settingsFiles(env: NodeJS.ProcessEnv, home: string): readonly string[] | undefined {
   // Goose takes an empty value as no value.
   const set = (name: string): string | undefined => env[name] === '' ? undefined : env[name];
-  const moved = set('GOOSE_PATH_ROOT');
+  const moved = set(SETTINGS_PATHS.goose.moves[0].variable);
   if (moved !== undefined) return isHomePath(moved) ? [join(moved, 'config', 'config.yaml')] : undefined;
-  const xdg = set('XDG_CONFIG_HOME');
+  const xdg = set(XDG_CONFIG_HOME);
   if (xdg !== undefined && !isHomePath(xdg)) return undefined;
   const folders = [...xdg === undefined ? [] : [xdg], join(home, '.config')];
   return folders.map(folder => join(folder, 'goose', 'config.yaml'));

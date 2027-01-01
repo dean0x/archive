@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, normalize, relative } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
+import { settingEnvKey, settingsOnlyVariables } from '../agents/settings-places.js';
 import { AGENT_TABLE, activeVariables, isHomePath } from '../agents/table.js';
 import type { AgentTable } from '../agents/table.js';
 import { raiseWake } from '../agents/wake.js';
@@ -79,11 +80,15 @@ export function workerEnv(
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
   // A bad value must not select the default place. Only a real empty value can do that.
+  const pathValue = (value: string): string => value === '' || isHomePath(value) ? value : 'invalid-path';
   for (const name of activeVariables(table)) {
     const value = source[name];
-    if (value !== undefined && !COPIED.some(key => key === name)) {
-      env[name] = value === '' || isHomePath(value) ? value : 'invalid-path';
-    }
+    if (value !== undefined && !COPIED.some(key => key === name)) env[name] = pathValue(value);
+  }
+  for (const name of settingsOnlyVariables(table)) {
+    const key = settingEnvKey(name);
+    const value = source[name] ?? source[key];
+    if (value !== undefined) env[key] = pathValue(value);
   }
   const consentPath = source[NAMES.consentFileEnv];
   if (consentPath !== undefined) env[NAMES.consentFileEnv] = consentPath.includes('\0') ? '' : consentPath;
