@@ -19,6 +19,7 @@ const WORKERS_END_LIMIT_MS = 10_000;
 
 /** One record for each test file, in its test home. */
 const workerRecord = (): string => join(homedir(), 'started-workers');
+const errorRecord = (): string => join(homedir(), 'logged-errors');
 
 /**
  * The URL to load with `--import` in a process that can start a worker, so that `workersEnded` waits for that worker.
@@ -29,6 +30,27 @@ export function recordWorkersUrl(lateMs = 0): string {
   url.searchParams.set('to', workerRecord());
   url.searchParams.set('wait', String(lateMs));
   return url.href;
+}
+
+/** As `recordWorkersUrl`. `loggedErrors` then gives each line that these processes add to an error log. */
+export function recordErrorsUrl(): string {
+  const url = new URL(recordWorkersUrl());
+  url.searchParams.set('errors', errorRecord());
+  return url.href;
+}
+
+/** A line that a process added to the error log at the path `log`. `bin` is the path of its program. */
+export interface LoggedError {
+  readonly bin: string;
+  readonly log: string;
+  readonly code: string;
+}
+
+/** The lines of each process of this test file that ran with `recordErrorsUrl`. */
+export function loggedErrors(): readonly LoggedError[] {
+  const record = errorRecord();
+  return existsSync(record)
+    ? readFileSync(record, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as LoggedError) : [];
 }
 
 /** The URL to load with `--import` in a worker or a server, so that `readMeters` gives what it and its workers used. */

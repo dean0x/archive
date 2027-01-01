@@ -69,6 +69,32 @@ describe('the chunks of a read of files', () => {
     expect([whole.batches.length > 10, whole.batches.flatMap(batch => batch.rows).length]).toEqual([true, 400]);
   });
 
+  it.each([
+    ['in the first chunk', 20, [[2, 20, false, true]]],
+    ['in a later chunk', 50, [[3, 30, true, false], [2, 50, false, true]]],
+    ['at the border of two chunks', 30, [[3, 30, true, false], [0, 30, false, true]]],
+    ['at the border of two batches', 100,
+      [[3, 30, true, false], [3, 60, true, false], [3, 90, true, false], [1, 100, false, false], [0, 100, false, true]]],
+  ])('ends the read at the line that the visitor refuses %s', (_name, end, expected) => {
+    const path = join(folder, 'grown.jsonl');
+    // Lines of 10 bytes, in batches of 100 bytes and slices of 30.
+    writeFileSync(path, Array.from({ length: 30 }, (_, n) => `line-${String(n).padStart(4, '0')}\n`).join(''));
+    const next = fileChunks(unwrap(openFiles([{ path, name: 'main' }], KEY, undefined)).files, 100, (_opened, _first, rows) => line => {
+      if (line.start >= end) return ok(false);
+      rows.push({ nativeId: null, part: 0, time: null, sub: null, replaces: null, type: 'answer', text: '', imported: false });
+      return ok(true);
+    }, 30);
+    /** The rows, the place, `batchGoesOn` and `done` of each chunk. */
+    const chunks: unknown[] = [];
+    for (let n = 0; n < 20; n += 1) {
+      const chunk = unwrap(next());
+      chunks.push([chunk.rows.length, chunk.files['main']?.offset, chunk.batchGoesOn === true, chunk.done]);
+      if (chunk.done) break;
+    }
+
+    expect(chunks).toEqual(expected);
+  });
+
   it('gives a batch of a normal read in one chunk', () => {
     const named = files();
     const lineOf = (rows: FormRow[]) => () => {

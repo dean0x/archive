@@ -230,9 +230,15 @@ it('rejects an invalid lookup id before it checks the record path', () => {
   expect(findHeader(p, ID)).toEqual(err('UNTRUSTED_FILE'));
 });
 
-it('refuses headers that claim the same capture cursor', () => {
+it('reads two sessions that claim the same capture cursor, which the repair sets right', () => {
   placeHeader(header(4));
   placeHeader(header(4, 'e8588138-fbf3-4e74-8876-624274cf6003'));
+  expect(unwrap(scanHeaders(p)).map(found => found.capture_seq)).toEqual([4, 4]);
+});
+
+it('refuses two headers of one session', () => {
+  placeHeader(header(4));
+  placeHeader({ ...header(5), started_at: '2026-02-01T00:00:00Z' }, 2);
   expect(scanHeaders(p)).toEqual(err('IO_ERROR'));
 });
 

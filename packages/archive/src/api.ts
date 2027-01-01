@@ -6,7 +6,7 @@ import type {
 } from '@internal/contract';
 import { originReader } from './agents/origin.js';
 import { recheckProject } from './project.js';
-import { findHeader } from './store/headers.js';
+import { findHeader, sharedNumbers } from './store/headers.js';
 import { scanEvents } from './store/jsonl.js';
 import { stableSessions } from './store/snapshot.js';
 import { readPublished } from './store/state.js';
@@ -38,6 +38,16 @@ function firstForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit:
   return kept;
 }
 
+/**
+ * The sessions, ascending by `capture_seq`, up to the first number that two of them hold. A cursor is one number, so it
+ * could not move past one of the two alone. The repair gives one of them a new number.
+ */
+function beforeSharedNumber(ascending: SessionHeader[]): SessionHeader[] {
+  const shared = sharedNumbers(ascending);
+  const end = ascending.findIndex(header => shared.has(header.capture_seq));
+  return end < 0 ? ascending : ascending.slice(0, end);
+}
+
 /** Use the seam only in tests. It does not cross the package entry point. */
 export function createSessionReaders(afterScan: () => void = () => undefined) {
   return {
@@ -47,12 +57,15 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
       const { afterCursor, limit, forNotes } = options.value;
-      const after = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
-        .sort((a, b) => a.capture_seq - b.capture_seq);
+      const after = beforeSharedNumber(snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
+        .sort((a, b) => a.capture_seq - b.capture_seq));
       const sessions = forNotes === true ? firstForNotes(p, after, limit) : after.slice(0, limit);
       return ok({ sessions, cursor: sessions.at(-1)?.capture_seq ?? afterCursor });
     },
-    listRecentSessions(p: ProjectRef, opts: RecentInput): Result<{ sessions: SessionHeader[]; upperCursor: number }> {
+    /** `sharedNumber` is there if two sessions of the whole snapshot hold one number, also two that are not returned. */
+    listRecentSessions(
+      p: ProjectRef, opts: RecentInput,
+    ): Result<{ sessions: SessionHeader[]; upperCursor: number; sharedNumber?: true }> {
       const options = parseRecentSessionOptions(opts);
       if (!options.ok) return options;
       const snapshot = stableSessions(p, afterScan);
@@ -62,7 +75,8 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const recent = forNotes === true
         ? firstForNotes(p, sessions.toSorted(newestStart), limit)
         : sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, limit);
-      return ok({ sessions: recent, upperCursor: published });
+      const shared = sharedNumbers(sessions).size > 0 ? { sharedNumber: true as const } : {};
+      return ok({ sessions: recent, upperCursor: published, ...shared });
     },
   };
 }

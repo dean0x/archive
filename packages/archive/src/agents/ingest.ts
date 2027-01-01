@@ -33,7 +33,7 @@ import type { KeyTable } from '../store/key-table.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { MAX_BATCH_EVENTS, refuseSession, writeBatch } from '../store/writer.js';
-import type { CaptureBatch, CaptureOptions, NewEvent, SessionMeta } from '../store/writer.js';
+import type { BatchResult, CaptureBatch, CaptureOptions, GroupMember, NewEvent, SessionMeta } from '../store/writer.js';
 import { holdsForgotten } from './copies.js';
 import type { FormChunk, FormRead, FormRow, FormSource } from './form.js';
 import { ENCODED_DROP, eventHash, eventKey, promptDigest, sessionIdFor, stripEncoded } from './identity.js';
@@ -99,6 +99,25 @@ export interface IngestOptions extends CaptureOptions {
   readonly admit?: (send: { readonly newRows: boolean; readonly newSession: boolean }) => Result<boolean>;
   /** Called after each written batch with the count of its rows that had no event. `first` for the first events. */
   readonly wrote?: (rows: number, first: boolean) => void;
+  /** Called before the tests of the store, with this session and the sessions that the tests ask for. */
+  readonly beforeTests?: (sessions: readonly SessionId[]) => Promise<Result<void>>;
+  /** Called before a write of this ingest, so that the caller can write the sessions that it holds first. */
+  readonly beforeWrite?: () => Promise<Result<void>>;
+  /** The reads of this session that found a change already, for a read again after a group write. */
+  readonly conflicts?: number;
+}
+
+/**
+ * A session whose one write waits for a group write of the caller. It holds the redacted batch and the few values
+ * that the tests of the write need: no source, no reader and no text of the source.
+ */
+export interface HeldSession {
+  readonly sessionId: SessionId;
+  readonly member: GroupMember;
+  /** The `conflicts` of the next read, if the write finds that the session changed. */
+  readonly conflicts: number;
+  /** The result of the ingest from the result of the write, or `undefined` where the session has to be read again. */
+  readonly settle: (written: Result<BatchResult>) => Result<IngestResult | undefined>;
 }
 
 export interface IngestResult {
@@ -138,7 +157,18 @@ interface Context {
   readonly digests: Set<string>;
   /** For each id and type name that the runner saw: true if it found nothing in it. */
   readonly clean: Map<string, boolean>;
+  /** The redacted name of each tool that the runner saw. */
+  readonly names: Map<string, string>;
+  /** True if the caller takes a session that can share a write. */
+  readonly share: boolean;
+  /** True from the first write of this ingest. A later batch of it is then written alone. */
+  wrote: boolean;
+  conflicts: number;
+  held: HeldSession | undefined;
 }
+
+/** What the tests of the store need of a session. */
+type Target = Pick<Context, 'p' | 'options' | 'sessionId' | 'parent'>;
 
 /** The facts of the stored side file that a read uses. The whole file grows with the prompts, so it is not held. */
 type ReadSide =
@@ -493,12 +523,26 @@ function encodedIn({ value, fixed }: Draft): ReturnType<typeof stripEncoded> {
   return fixed ? { text, count: 0 } : stripEncoded(text);
 }
 
+/** The redacted name of a tool. `names` keeps each answer but a drop, as the answer depends only on the name. */
+async function toolName(redact: Redact, name: string, names?: Map<string, string>): Promise<Result<string>> {
+  const kept = names?.get(name);
+  if (kept !== undefined) return ok(kept);
+  const redacted = await redact(name, TOOL_CHARS);
+  if (!redacted.ok) return redacted;
+  const { text } = redacted.value;
+  if (names !== undefined && text !== REDACTION_DROP.text) {
+    if (names.size >= MAX_VETTED) names.clear();
+    names.set(name, text);
+  }
+  return ok(text);
+}
+
 /**
  * Strip and redact the text of a row, and the name of its tool. `known` holds the redacted text of prompts that were
  * redacted before.
  */
 async function prepare(
-  redact: Redact, draft: Draft, known?: ReadonlyMap<string, RedactedText>,
+  redact: Redact, draft: Draft, known?: ReadonlyMap<string, RedactedText>, names?: Map<string, string>,
 ): Promise<Result<Prepared>> {
   const clean = encodedIn(draft);
   // A prompt keeps the limit of a typed one, also when it is stored as `system`.
@@ -508,11 +552,11 @@ async function prepare(
     ? ok({ text: clean.text, redactions: 0, truncated: false })
     : tested === undefined ? await redact(clean.text, cap) : ok(tested);
   if (!redacted.ok) return redacted;
-  const tool = draft.tool === undefined ? undefined : await redact(draft.tool, TOOL_CHARS);
+  const tool = draft.tool === undefined ? undefined : await toolName(redact, draft.tool, names);
   if (tool !== undefined && !tool.ok) return tool;
   const whole = redacted.value;
   const texts = draft.rowType === 'prompt' && draft.kind === 'system' ? splitPrompt(whole.text) : [whole.text];
-  return ok({ texts, whole, tool: tool === undefined ? null : tool.value.text, encoded: clean.count });
+  return ok({ texts, whole, tool: tool === undefined ? null : tool.value, encoded: clean.count });
 }
 
 /** The keys of a row, or nothing for a row whose input can not be written. */
@@ -588,7 +632,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
     else if (piece < declared) missing.push([piece, uid.value]);
   }
   if (missing.length > 0 && draft.kind === 'system') {
-    const made = await prepare(run.pending.redact, draft, run.redacted);
+    const made = await prepare(run.pending.redact, draft, run.redacted, context.names);
     if (!made.ok) return made;
     const added = missing.filter(([piece]) => piece < made.value.texts.length)
       .map(([piece, uid]) => addEvent(context, run, keyed, made.value, piece, uid));
@@ -610,7 +654,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
 
 async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<readonly number[]>> {
   const { draft } = keyed;
-  const made = await prepare(run.pending.redact, draft, run.redacted);
+  const made = await prepare(run.pending.redact, draft, run.redacted, context.names);
   if (!made.ok) return made;
   const seqs: number[] = [];
   for (let piece = 0; piece < made.value.texts.length; piece += 1) {
@@ -746,8 +790,61 @@ async function metaOf(context: Context, run: Run): Promise<Result<SessionMeta>> 
   });
 }
 
-/** Write the batch. A result of `undefined` means that the read goes on. */
-async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last'): Promise<Result<Stop | undefined>> {
+/**
+ * The tests of one write. A forget can end after the tests at the start, so each write asks again for the parent, and
+ * the first write of a session also for the hold, under its lock (`allowed`). `stopAfter` then says if they, or the
+ * write, end the ingest.
+ */
+function lockTests(target: Target, knownSeq: number, digests: readonly string[]) {
+  const check: { below?: Result<boolean>; held?: Result<boolean> } = {};
+  const allowed = (): boolean => {
+    if (target.options.consent?.() === false) return false;
+    check.below = isBelowForgotten(target);
+    if (!check.below.ok || check.below.value) return false;
+    if (knownSeq > 0) return true;
+    check.held = isHeld(target, digests);
+    return check.held.ok && !check.held.value;
+  };
+  const stopAfter = ({ outcome }: BatchResult): Result<Stop | undefined> => {
+    if (check.below !== undefined) {
+      if (!check.below.ok) return check.below;
+      if (check.below.value) return refuse(target);
+    }
+    if (check.held !== undefined) {
+      if (!check.held.ok) return check.held;
+      if (check.held.value) return ok('held');
+    }
+    return ok(outcome === 'refused' || outcome === 'tombstoned' ? outcome : undefined);
+  };
+  return { allowed, stopAfter };
+}
+
+/** A function of its own, so that the held session keeps no value of the read. */
+function heldSession(
+  target: Target, batch: CaptureBatch, tests: ReturnType<typeof lockTests>,
+  facts: Pick<IngestResult, 'fromStart' | 'digests'> & { readonly rows: number; readonly conflicts: number },
+): HeldSession {
+  const { sessionId, options } = target;
+  const { rows, conflicts, fromStart, digests } = facts;
+  const result = (outcome: IngestResult['outcome'], added: number) => ok({ outcome, sessionId, added, fromStart, digests });
+  return {
+    sessionId, conflicts: conflicts + 1, member: { batch, consent: tests.allowed },
+    settle: written => {
+      if (!written.ok) return written.error.code === 'CONCURRENT_CHANGE' ? ok(undefined) : written;
+      const stop = tests.stopAfter(written.value);
+      if (!stop.ok) return stop;
+      if (stop.value !== undefined) return result(stop.value, 0);
+      const { appended } = written.value;
+      if (appended > 0) options.wrote?.(rows, true);
+      return result('done', appended);
+    },
+  };
+}
+
+/** Write the batch, or hold it. `done` for the batch of the last chunk. `undefined` means that the read goes on. */
+async function flush(
+  context: Context, run: Run, read: 'resume' | 'part' | 'last', done: boolean,
+): Promise<Result<Stop | undefined>> {
   const { p, options, sessionId } = context;
   const { pending, stored } = run;
   const events = pending.events.length;
@@ -771,29 +868,23 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
     sessionId, meta: run.meta, events: pending.events, source: source.value, sourceBase: run.sourceBase, side,
     redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null, endedAt: null,
   };
-  // A forget can end after the tests at the start. Each write asks again for the parent, and the first write of a
-  // session also for the hold, under the lock of the write.
-  const check: { below?: Result<boolean>; held?: Result<boolean> } = {};
-  const allowed = (): boolean => {
-    if (options.consent?.() === false) return false;
-    check.below = isBelowForgotten(context);
-    if (!check.below.ok || check.below.value) return false;
-    if (run.knownSeq > 0) return true;
-    check.held = isHeld(context, run.tested ?? run.heads);
-    return check.held.ok && !check.held.value;
-  };
-  const written = writeBatch(p, batch, options, allowed);
+  const target: Target = { p, options, sessionId, parent: context.parent };
+  const tests = lockTests(target, run.knownSeq, [...run.tested ?? run.heads]);
+  // Only the one batch of a whole read of a session with no stored event can share a write.
+  if (context.share && done && !context.wrote && stored.known.lastSeq === 0 && events > 0 && read !== 'part'
+    && !readerIsLate(context, run)) {
+    context.held = heldSession(target, batch, tests, {
+      rows: pending.rows, conflicts: context.conflicts, fromStart: context.fromStart, digests: [...context.digests],
+    });
+    return ok(undefined);
+  }
+  const ready = await options.beforeWrite?.();
+  if (ready !== undefined && !ready.ok) return ready;
+  context.wrote = true;
+  const written = writeBatch(p, batch, options, tests.allowed);
   if (!written.ok) return written;
-  if (check.below !== undefined) {
-    if (!check.below.ok) return check.below;
-    if (check.below.value) return refuse(context);
-  }
-  if (check.held !== undefined) {
-    if (!check.held.ok) return check.held;
-    if (check.held.value) return ok('held');
-  }
-  const { outcome } = written.value;
-  if (outcome === 'refused' || outcome === 'tombstoned') return ok(outcome);
+  const stop = tests.stopAfter(written.value);
+  if (!stop.ok || stop.value !== undefined) return stop;
   context.added += written.value.appended;
   if (written.value.appended > 0) options.wrote?.(pending.rows, run.knownSeq === 0);
   run.knownSeq = written.value.eventCount;
@@ -823,7 +914,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     const { events, bytes } = run.pending;
     // The pieces of one prompt stay in one batch.
     if (events.length + PROMPT_PIECES_MAX > MAX_BATCH_EVENTS || (events.length > 0 && bytes + size > MAX_BATCH_BYTES)) {
-      const flushed = await flush(context, run, 'part');
+      const flushed = await flush(context, run, 'part', false);
       if (!flushed.ok || flushed.value !== undefined) return flushed;
     }
     const before = run.pending.events.length;
@@ -833,7 +924,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
   if (chunk.batchGoesOn === true && !chunk.done) return ok(undefined);
-  return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part');
+  return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part', chunk.done);
 }
 
 /**
@@ -866,7 +957,7 @@ function loadStored(context: Context): Result<Stored | 'over'> {
   // The offsets are read before the keys: an event of a later writer is then above them.
   const offsets = readSource(p, paths.value);
   if (!offsets.ok) return offsets;
-  const known = storedSourceKeys(p, paths.value, maxKeys);
+  const known = storedSourceKeys(p, paths.value, maxKeys, header.value.event_count);
   if (!known.ok) return known;
   if (known.value === 'over') return ok('over');
   const side = readSideFile(p, paths.value);
@@ -917,13 +1008,13 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
 }
 
 /** The digests of the forgotten sessions that this session is tested against. A session that was let in has none. */
-function forgottenFor(context: Context): Result<readonly (readonly string[])[]> {
+function forgottenFor(context: Target): Result<readonly (readonly string[])[]> {
   const held = readHeld(context.p);
   if (!held.ok) return held;
   return ok(held.value.letIn.has(context.sessionId) ? [] : held.value.forgotten);
 }
 
-function isHeld(context: Context, digests: readonly string[]): Result<boolean> {
+function isHeld(context: Target, digests: readonly string[]): Result<boolean> {
   const forgotten = forgottenFor(context);
   return forgotten.ok ? ok(holdsForgotten(forgotten.value, digests)) : forgotten;
 }
@@ -1036,7 +1127,7 @@ async function readOnce(context: Context, forced: boolean): Promise<Result<Stop 
 }
 
 /** Check the session at this boundary and derive what each batch needs. */
-function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): Result<Context> {
+function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions, share: boolean): Result<Context> {
   const { session, reader } = source;
   // Claude Code has its own parser.
   const named = session.way === 'add' ? isAddedAgent(session.agent) : isAgentKey(session.agent) && session.agent !== 'claude-code';
@@ -1055,19 +1146,21 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): R
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
     parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
     skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
+    names: new Map(),
+    share, wrote: false, conflicts: options.conflicts ?? 0, held: undefined,
   });
 }
 
 const wasForgotten = (tombstones: readonly Tombstone[], id: SessionId): boolean =>
   tombstones.some(tombstone => tombstone.session_id === id && tombstone.reason === 'forget');
 
-function isNotLetIn(context: Context): Result<boolean> {
+function isNotLetIn(context: Target): Result<boolean> {
   const held = readHeld(context.p);
   return held.ok ? ok(!held.value.letIn.has(context.sessionId)) : held;
 }
 
 /** True if the parent of this session was forgotten and the session is not let in. */
-function isBelowForgotten(context: Context): Result<boolean> {
+function isBelowForgotten(context: Target): Result<boolean> {
   const { p, parent } = context;
   if (parent === null) return ok(false);
   const tombstones = readTombstones(p);
@@ -1076,7 +1169,7 @@ function isBelowForgotten(context: Context): Result<boolean> {
 }
 
 /** The session does not come into the store. Its own tombstone refuses the sessions below it too. */
-function refuse(context: Context): Result<Stop> {
+function refuse(context: Target): Result<Stop> {
   const { p, sessionId, options } = context;
   if (options.consent?.() === false) return ok('refused');
   const written = refuseSession(p, sessionId, new Date().toISOString(), options);
@@ -1107,18 +1200,19 @@ function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Re
   return header.error.code === 'NOT_FOUND' ? ok(false) : header;
 }
 
-/**
- * Read a session of another agent and write its new rows. It needs the HMAC key of `state.json`, which
- * `repairAtStart` stores, and it never makes one. It takes no lock: `writeBatch` takes it for each batch.
- */
-export async function ingestSession(p: ProjectRef, source: FormSource, options: IngestOptions): Promise<Result<IngestResult>> {
-  const made = contextOf(p, source, options);
+async function ingest(
+  p: ProjectRef, source: FormSource, options: IngestOptions, share: boolean,
+): Promise<Result<IngestResult | HeldSession>> {
+  const made = contextOf(p, source, options, share);
   if (!made.ok) return made;
   const context = made.value;
   const result = (outcome: IngestResult['outcome']): Result<IngestResult> => ok({
     outcome, sessionId: context.sessionId, added: context.added, fromStart: context.fromStart,
     digests: [...context.digests],
   });
+  const linked = [context.sessionId, context.copyOf, context.parent].filter(id => id !== null);
+  const waited = await options.beforeTests?.(linked);
+  if (waited !== undefined && !waited.ok) return waited;
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return tombstones;
   if (tombstones.value.some(tombstone => tombstone.session_id === context.sessionId)) return result('tombstoned');
@@ -1133,20 +1227,39 @@ export async function ingestSession(p: ProjectRef, source: FormSource, options: 
   context.skipImported = skip.value;
 
   let forced = false;
-  let conflicts = 0;
   // The first read, the retries and one change to a read from the start.
-  for (let reads = 0; reads < MAX_CONFLICTS + 2 && conflicts <= MAX_CONFLICTS; reads += 1) {
+  for (let reads = 0; reads < MAX_CONFLICTS + 2 && context.conflicts <= MAX_CONFLICTS; reads += 1) {
     const done = await readOnce(context, forced);
     if (!done.ok) {
       if (done.error.code !== 'CONCURRENT_CHANGE') return done;
-      conflicts += 1;
+      context.conflicts += 1;
     } else if (done.value === 'restart') {
       forced = true;
     } else {
-      return result(done.value);
+      return context.held === undefined ? result(done.value) : ok(context.held);
     }
   }
   return result('next-wake');
+}
+
+/**
+ * Read a session of another agent and write its new rows. It needs the HMAC key of `state.json`, which
+ * `repairAtStart` stores, and it never makes one. It takes no lock: `writeBatch` takes it for each batch.
+ */
+export async function ingestSession(p: ProjectRef, source: FormSource, options: IngestOptions): Promise<Result<IngestResult>> {
+  const done = await ingest(p, source, options, false);
+  if (!done.ok) return done;
+  return 'member' in done.value ? err('INTERNAL') : ok(done.value);
+}
+
+/**
+ * As `ingestSession`, but the write of a session with no stored event that is one batch is not done: it is returned,
+ * for `writeGroup`.
+ */
+export function ingestToShare(
+  p: ProjectRef, source: FormSource, options: IngestOptions,
+): Promise<Result<IngestResult | HeldSession>> {
+  return ingest(p, source, options, true);
 }
 
 /** A stored event as a replay of its source gives it again. */

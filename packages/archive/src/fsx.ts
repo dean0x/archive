@@ -14,6 +14,7 @@ const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
+const LOOKS_AGAIN = 3;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
 
 process.umask(0o077);
@@ -22,29 +23,52 @@ export type PathStat = (path: string) => BigIntStats;
 export type PathKind = 'file' | 'directory';
 export type FileAccess = 'read' | 'update' | 'append' | 'exclusive';
 
+/**
+ * How a written file reaches the disk. `flush`: `fsyncSync` on the file. `through`: the file is open with O_SYNC, so
+ * its bytes are at the drive when the write returns, and a later full flush of the drive must cover them.
+ */
+export type FileSync = 'flush' | 'through';
+
+/**
+ * How the files of one phase of a group write reach the disk. Each phase ends with a flush of the folder of its files.
+ * On macOS `fsyncSync` is a full flush of the drive (about 5 ms), and a write with O_SYNC costs about 0.1 ms: there
+ * the files are written through, and the one flush of the folder covers all of them. Each other system flushes each
+ * file, as a flush of its folder does not cover the bytes of the files there.
+ */
+export function phaseSync(platform: NodeJS.Platform): FileSync {
+  return platform === 'darwin' ? 'through' : 'flush';
+}
+
 function errorCode(cause: unknown): unknown {
   return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
 }
 
+/**
+ * The status of a path, never through a link. While a rename puts a new file over an old one, the path can still give
+ * the old file, with a link count of 0. Only then it looks again, a few times. The caller judges what the last look gave.
+ */
 export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigint: true })): Result<BigIntStats | undefined> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   try {
-    return ok(stat(path));
+    let found = stat(path);
+    for (let again = 0; again < LOOKS_AGAIN && found.nlink === 0n && found.isFile(); again += 1) found = stat(path);
+    return ok(found);
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
   }
 }
 
-function isPrivate(stat: BigIntStats, kind?: PathKind): boolean {
+function isPrivate(stat: BigIntStats, kind?: PathKind, links = 1n): boolean {
   if (stat.uid !== BigInt(process.getuid?.() ?? -1)) return false;
   if (stat.isDirectory()) return kind !== 'file' && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return kind !== 'directory' && stat.isFile() && stat.nlink === 1n && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  return kind !== 'directory' && stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
 }
 
 export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): Result<BigIntStats | undefined> {
   const current = statPath(path, stat);
   if (!current.ok || current.value === undefined) return current;
-  return isPrivate(current.value, kind) ? current : err('UNTRUSTED_FILE');
+  if (isPrivate(current.value, kind)) return current;
+  return err(isPrivate(current.value, kind, 0n) ? 'CONCURRENT_CHANGE' : 'UNTRUSTED_FILE');
 }
 
 export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {
@@ -78,8 +102,20 @@ interface OpenPrivate {
   readonly stat: BigIntStats;
 }
 
+/**
+ * Open the leaf. Another process can replace the file while a read opens it: the read then opens the new one, which
+ * passes the full check, and a few changes in a row give `CONCURRENT_CHANGE`. A write never moves on to another file.
+ */
+function openPrivate(path: string, access: FileAccess, through = false): Result<OpenPrivate> {
+  let opened = openOnce(path, access, through);
+  for (let again = 0; again < LOOKS_AGAIN && access === 'read' && !opened.ok && opened.error.code === 'CONCURRENT_CHANGE'; again += 1) {
+    opened = openOnce(path, access, through);
+  }
+  return opened;
+}
+
 /** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
-function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
+function openOnce(path: string, access: FileAccess, through: boolean): Result<OpenPrivate> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   const missing = before.value === undefined;
@@ -89,6 +125,7 @@ function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
   if (access === 'update') flags = constants.O_RDWR;
   if (access === 'append') flags = constants.O_WRONLY | constants.O_APPEND;
   if (access === 'exclusive') flags = constants.O_WRONLY;
+  if (through) flags |= constants.O_SYNC;
   let fd: number;
   try {
     fd = openSync(path, flags | (missing ? CREATE : NO_FOLLOW), FILE_MODE);
@@ -120,9 +157,9 @@ function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
 
 /** The caller checks ancestors. This function checks the leaf again on its open handle. */
 export function withPrivateHandle<T>(
-  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>,
+  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>, through = false,
 ): Result<T> {
-  const opened = openPrivate(path, access);
+  const opened = openPrivate(path, access, through);
   if (!opened.ok) return opened;
   const { fd, stat } = opened.value;
   let result: Result<T>;
@@ -202,9 +239,9 @@ export function readSourceFirstLine(path: string): Result<string> {
   return !line.ok && line.error.code === 'NOT_FOUND' ? err('UNTRUSTED_FILE') : line;
 }
 
-function persist(fd: number, bytes: string | Uint8Array): Result<void> {
+function persist(fd: number, bytes: string | Uint8Array, sync: FileSync = 'flush'): Result<void> {
   writeFileSync(fd, bytes);
-  fsyncSync(fd);
+  if (sync === 'flush') fsyncSync(fd);
   return ok(undefined);
 }
 
@@ -227,8 +264,8 @@ export function syncPrivate(path: string): Result<void> {
   });
 }
 
-export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {
-  return withPrivateHandle(path, 'append', fd => persist(fd, bytes));
+export function appendPrivate(path: string, bytes: string | Uint8Array, sync: FileSync = 'flush'): Result<void> {
+  return withPrivateHandle(path, 'append', fd => persist(fd, bytes, sync), sync === 'through');
 }
 
 /** Set the modification time of a private file to now. A live worker does this to keep its pid file fresh. */
@@ -251,9 +288,19 @@ export function removePrivate(path: string): Result<void> {
   }
 }
 
-export function atomicWrite(
-  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName, sync = true,
-): Result<void> {
+/** A temp file that holds the new bytes of a private file and is not yet in its place. */
+export interface StagedFile {
+  /** Check the target and the temp file, then rename. A refusal removes the temp file. */
+  readonly commit: () => Result<void>;
+  /** Remove the temp file. After a commit it does nothing. */
+  readonly discard: () => void;
+}
+
+/** The first half of `atomicWrite`: the temp file. The caller commits it or discards it. */
+export function stageWrite(
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+  sync: boolean | 'through' = true,
+): Result<StagedFile> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   let temp: string;
@@ -268,35 +315,54 @@ export function atomicWrite(
     return err('IO_ERROR');
   }
   let created: BigIntStats | undefined;
-  try {
-    const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
-      created = stat;
-      writeFileSync(fd, bytes);
-      if (sync) fsyncSync(fd);
-      return ok(undefined);
-    });
-    if (!write.ok) return write;
-    const after = inspectPrivate(path, 'file');
-    if (!after.ok) return after;
-    const old = before.value;
-    const current = after.value;
-    if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
-    const staged = inspectPrivate(temp, 'file');
-    if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
-      return err('UNTRUSTED_FILE');
-    }
-    renameSync(temp, path);
+  // Only the file that this call made is removed. A file of another writer at the temp name stays.
+  const discard = (): void => {
+    if (created === undefined) return;
+    const left = inspectPrivate(temp, 'file');
+    if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
     created = undefined;
-    return ok(undefined);
-  } catch {
-    return err('IO_ERROR');
-  } finally {
-    if (created !== undefined) {
-      const left = inspectPrivate(temp, 'file');
-      if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
+  };
+  const commit = (): Result<void> => {
+    try {
+      const after = inspectPrivate(path, 'file');
+      if (!after.ok) return after;
+      const old = before.value;
+      const current = after.value;
+      if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
+      const staged = inspectPrivate(temp, 'file');
+      if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
+        return err('UNTRUSTED_FILE');
+      }
+      renameSync(temp, path);
+      created = undefined;
+      return ok(undefined);
+    } catch {
+      return err('IO_ERROR');
+    } finally {
+      discard();
     }
-  }
+  };
+  const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
+    created = stat;
+    writeFileSync(fd, bytes);
+    if (sync === true) fsyncSync(fd);
+    return ok(undefined);
+  }, sync === 'through');
+  if (write.ok) return ok({ commit, discard });
+  discard();
+  return write;
 }
+
+export function atomicWrite(
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+  sync: boolean | 'through' = true,
+): Result<void> {
+  const staged = stageWrite(path, bytes, nameFor, sync);
+  return staged.ok ? staged.value.commit() : staged;
+}
+
+/** How the owner of a store file replaces it: at once, or as a temp file that its caller renames later. */
+export type ReplaceFile = typeof atomicWrite;
 
 export interface UserFile {
   readonly bytes: Buffer;

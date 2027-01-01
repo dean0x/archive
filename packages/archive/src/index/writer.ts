@@ -39,61 +39,93 @@ function prepareStatements(db: Database): Result<Statements> {
   return session.ok ? ok({ insert: insert.value, text: text.value, session: session.value }) : session;
 }
 
-function commitRows(db: Database, statements: Statements, header: SessionHeader, rows: readonly ArchiveEvent[]): Result<void> {
-  const first = rows[0]?.seq;
-  const last = rows.at(-1)?.seq;
-  if (first === undefined || last === undefined) return ok(undefined);
+/** The rows of one session that wait for the next commit, in seq order. */
+interface Part {
+  readonly header: SessionHeader;
+  readonly rows: ArchiveEvent[];
+}
+
+function commitRows(db: Database, statements: Statements, parts: readonly Part[]): Result<void> {
+  if (parts.length === 0) return ok(undefined);
   return db.transaction('write', () => {
-    for (const event of rows) {
-      const added = statements.insert.run(
-        header.session_id, event.seq, event.ts, event.kind, event.agent, event.tool, event.head, event.source_uid, event.text,
-      );
-      if (!added.ok) return added;
+    for (const { header, rows } of parts) {
+      for (const event of rows) {
+        const added = statements.insert.run(
+          header.session_id, event.seq, event.ts, event.kind, event.agent, event.tool, event.head, event.source_uid,
+          event.text,
+        );
+        if (!added.ok) return added;
+      }
+      // A part has at least one row.
+      const last = rows.at(-1)?.seq ?? 0;
+      const indexed = statements.text.run(header.session_id, rows[0]?.seq ?? 0, last);
+      if (!indexed.ok) return indexed;
+      const marked = statements.session.run(header.session_id, last, header.started_at, header.git_branch);
+      if (!marked.ok) return marked;
     }
-    const indexed = statements.text.run(header.session_id, first, last);
-    if (!indexed.ok) return indexed;
-    const marked = statements.session.run(header.session_id, last, header.started_at, header.git_branch);
-    return marked.ok ? ok(undefined) : marked;
+    return ok(undefined);
   });
 }
 
 /**
- * Write the events of one session, in order, from the first seq above `after`. Each commit holds at most 1,000
- * rows, moves the watermark of the session and keeps the full text table in step. With a deadline, the sink checks it
- * after each full transaction.
+ * The rows of one or more sessions on their way into the index. Each commit holds at most 1,000 rows, moves the
+ * watermark of each session in it and keeps the full text table in step. With a deadline, the queue checks it after
+ * each full transaction, and takes no row after it.
  */
-export function eventSink(db: Database, header: SessionHeader, after: number, deadline?: Deadline): Result<EventSink> {
+function rowQueue(db: Database, deadline?: Deadline) {
   const statements = prepareStatements(db);
   if (!statements.ok) return statements;
-  let rows: ArchiveEvent[] = [];
-  let indexed = after;
+  let parts: Part[] = [];
+  let count = 0;
   let stopped = false;
   const commit = (): Result<void> => {
-    const last = rows.at(-1)?.seq;
-    const done = commitRows(db, statements.value, header, rows);
+    const done = commitRows(db, statements.value, parts);
     if (!done.ok) return done;
-    indexed = last ?? indexed;
-    rows = [];
+    parts = [];
+    count = 0;
     return ok(undefined);
   };
-  return ok({
+  const add = (header: SessionHeader, event: ArchiveEvent): Result<boolean> => {
+    let part = parts.at(-1);
+    if (part?.header !== header) parts.push(part = { header, rows: [] });
+    part.rows.push(event);
+    count += 1;
+    if (count < MAX_TX_ROWS) return ok(true);
+    const done = commit();
+    if (!done.ok) return done;
+    if (deadline === undefined) return ok(true);
+    const expired = deadline.expired();
+    if (!expired.ok) return expired;
+    stopped = expired.value;
+    return ok(!stopped);
+  };
+  return ok({ add, commit, stopped: () => stopped });
+}
+
+type RowQueue = Extract<ReturnType<typeof rowQueue>, { readonly ok: true }>['value'];
+
+/** The sink of one session on a queue. `short` is true if the deadline left rows of the session out. */
+function queueSink(queue: RowQueue, header: SessionHeader, after: number) {
+  let last = after;
+  const short = (): boolean => queue.stopped() && last < header.event_count;
+  const sink: EventSink = {
     add: event => {
-      if (stopped) return ok(false);
-      rows.push(event);
-      if (rows.length < MAX_TX_ROWS) return ok(true);
-      const done = commit();
-      if (!done.ok) return done;
-      if (deadline === undefined) return ok(true);
-      const expired = deadline.expired();
-      if (!expired.ok) return expired;
-      stopped = expired.value;
-      return ok(!stopped);
+      if (queue.stopped()) return ok(false);
+      last = event.seq;
+      return queue.add(header, event);
     },
     finish: () => {
-      const done = commit();
-      return done.ok ? ok({ indexed, stopped: stopped && indexed < header.event_count }) : done;
+      const done = queue.commit();
+      return done.ok ? ok({ indexed: last, stopped: short() }) : done;
     },
-  });
+  };
+  return { ...sink, short };
+}
+
+/** Write the events of one session, in order, from the first seq above `after`. */
+export function eventSink(db: Database, header: SessionHeader, after: number, deadline?: Deadline): Result<EventSink> {
+  const queue = rowQueue(db, deadline);
+  return queue.ok ? ok(queueSink(queue.value, header, after)) : queue;
 }
 
 function watermark(db: Database, sessionId: string): Result<number> {
@@ -131,19 +163,24 @@ export function feedEvents(p: ProjectRef, header: SessionHeader, after: number, 
   });
 }
 
-function indexRange(p: ProjectRef, db: Database, header: SessionHeader, deadline: Deadline): Result<IndexStep> {
-  const mark = watermark(db, header.session_id);
-  if (!mark.ok) return mark;
-  // An index ahead of the record belongs to another record: only a new generation fixes it.
-  if (mark.value > header.event_count) return ok({ complete: false, rebuild: true });
-  if (mark.value === header.event_count) return ok({ complete: true });
-  const sink = eventSink(db, header, mark.value, deadline);
-  if (!sink.ok) return sink;
-  const fed = feedEvents(p, header, mark.value, sink.value);
-  // A session whose events file is gone has nothing to index. Repair reports the session as damaged.
-  if (!fed.ok) return fed.error.code === 'NOT_FOUND' ? ok({ complete: true }) : fed;
-  const done = sink.value.finish();
-  return done.ok ? ok({ complete: !done.value.stopped }) : done;
+function indexRanges(p: ProjectRef, db: Database, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep> {
+  const queue = rowQueue(db, deadline);
+  if (!queue.ok) return queue;
+  let complete = true;
+  for (const header of headers) {
+    const mark = watermark(db, header.session_id);
+    if (!mark.ok) return mark;
+    // An index ahead of the record belongs to another record: only a new generation fixes it.
+    if (mark.value > header.event_count) return ok({ complete: false, rebuild: true });
+    if (mark.value === header.event_count) continue;
+    const sink = queueSink(queue.value, header, mark.value);
+    const fed = feedEvents(p, header, mark.value, sink);
+    // A session whose events file is gone has nothing to index. Repair reports the session as damaged.
+    if (!fed.ok && fed.error.code !== 'NOT_FOUND') return fed;
+    complete &&= !sink.short();
+  }
+  const done = queue.value.commit();
+  return done.ok ? ok({ complete }) : done;
 }
 
 function hasRows(db: Database, sessionId: string): Result<boolean> {
@@ -195,14 +232,17 @@ export interface IndexerOptions {
  */
 export function createIndexer(options: IndexerOptions = {}): Indexer {
   const wait = options.waitMs === undefined ? {} : { waitMs: options.waitMs };
+  const indexSessions = (p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep> => {
+    const stored = headers.filter(header => header.event_count > 0);
+    if (stored.length === 0) return ok({ complete: true });
+    const opened = openCurrentIndex(p, { create: true, ...wait });
+    return withIndex(opened, (db, state) => (
+      state === 'current' ? indexRanges(p, db, stored, deadline) : ok({ complete: false, rebuild: true })
+    ));
+  };
   return {
-    indexSession: (p, header, deadline) => {
-      if (header.event_count === 0) return ok({ complete: true });
-      const opened = openCurrentIndex(p, { create: true, ...wait });
-      return withIndex(opened, (db, state) => (
-        state === 'current' ? indexRange(p, db, header, deadline) : ok({ complete: false, rebuild: true })
-      ));
-    },
+    indexSession: (p, header, deadline) => indexSessions(p, [header], deadline),
+    indexSessions,
     removeSessions: (p, sessionIds) => {
       if (sessionIds.length === 0) return ok({ complete: true });
       const opened = openCurrentIndex(p, { create: false, ...wait });

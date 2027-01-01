@@ -1,23 +1,30 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { findHeader, writeHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { appendTombstone } from '../src/store/tombstones.js';
+import { writeBatch } from '../src/store/writer.js';
 import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import type { FakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
 import { queue, runWorker, runWorkerOk, testSourceRoot, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
 import { knownSessions } from '../src/capture/catchup.js';
+import type { WorkerOptions } from '../src/capture/worker.js';
+import { CAPTURE_HOLD_MS } from '../src/deadline.js';
+import { logError } from '../src/errlog.js';
 import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
 import { hookCommand, hookSpecs } from '../src/install/hook-command.js';
-import { installHooks, uninstall } from '../src/install/install.js';
+import { installHooks } from '../src/install/install.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { fileURLToPath } from 'node:url';
 import { registerMcp } from '../src/install/mcp-register.js';
@@ -473,41 +480,28 @@ describe('the hook events with no session path', () => {
   });
 });
 
-describe('the starts of the lesson worker that a hook skipped', () => {
-  const TIME = '2026-12-30T10:00:00.000Z';
+describe('the file skipped-starts.json of a store of 0.3.0', () => {
   const path = (): string => join(p.root, archivePath(NAMES.skippedStarts));
-  const seed = (count: number): void => writeFileSync(path(), `{"v":1,"count":${count},"last":"${TIME}"}\n`, { mode: 0o600 });
 
-  it.each([1, 2])('gives no note for %d', count => {
-    seed(count);
+  it.each([
+    ['a count', '{"v":1,"count":7,"last":"2026-12-30T10:00:00.000Z"}\n'],
+    ['damaged bytes', '{"v":1,'],
+  ])('with %s changes nothing in the report, and stays', (_name, bytes) => {
+    const without = report();
+    writeFileSync(path(), bytes, { mode: 0o600 });
 
-    expect(report().skippedStartsNote).toBeUndefined();
+    const found = report();
+
+    expect({ ...found, sizes: without.sizes }).toEqual(without);
+    expect(readFileSync(path(), 'utf8')).toBe(bytes);
   });
 
-  it.each([3, 5])('names %d in one line, and writes nothing', count => {
-    seed(count);
-    const before = snapshot(join(p.root, NAMES.dataDir));
-
-    expect(report().skippedStartsNote).toBe(`The last ${count} starts of the lesson worker were skipped, because the hook ` +
-      `had no time left. The last one was at ${TIME}.`);
-    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
-  });
-
-  it('gives no note for a count that can not be read, and names the link', () => {
+  it('is named with the untrusted ones when it is a link', () => {
     const target = join(p.root, 'elsewhere.json');
-    writeFileSync(target, `{"v":1,"count":7,"last":"${TIME}"}\n`, { mode: 0o600 });
+    writeFileSync(target, '{}\n', { mode: 0o600 });
     symlinkSync(target, path());
 
-    expect(report().skippedStartsNote).toBeUndefined();
     expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.skippedStarts}`]);
-  });
-
-  it('goes with the uninstall of the project', () => {
-    seed(4);
-
-    unwrap(uninstall(p));
-
-    expect(existsSync(path())).toBe(false);
   });
 });
 
@@ -608,5 +602,142 @@ describe('the agents that are off in the project', () => {
     p = unwrap(checkActiveProject(p.root));
 
     expect(report().otherAgentsNotes).toBeUndefined();
+  });
+});
+
+describe('a session that waits because its write does not end in the hold time', () => {
+  const short = (id: SessionId): string => id.slice(0, 8);
+  const one = (id: SessionId): string => '1 session waits, because the store was busy or its write needs more than 2 seconds: ' +
+    `${short(id)}. The next capture tries it again.`;
+  const note = (): string | undefined => report().waitingNote;
+  const busy = (id: SessionId, lines: number): void => {
+    for (let line = 0; line < lines; line += 1) unwrap(logError(p, { code: 'LOCK_BUSY', sessionId: id }));
+  };
+  const cached = (id: SessionId, state: 'next-wake' | 'done'): void => {
+    const entry: CacheEntry = { kind: 'ours', id, start: '', from: [], state, sig: '', cover: '', pass: '' };
+    unwrap(writeCache(p, { sessions: new Map([['f'.repeat(32), entry]]), folders: [], stamp: null, listed: new Set() }));
+  };
+
+  /** A clock on which the plan of the write of one session takes longer than the hold time. */
+  function slowPlan(session: SessionId): WorkerOptions {
+    let now = 0;
+    return {
+      clock: () => now,
+      onStep: (step, id) => { if (step === 'tombstones' && id === session) now += CAPTURE_HOLD_MS + 1; },
+    };
+  }
+
+  it.each([['a single write', [SESSION]], ['a group write', [SESSION, OTHER_SESSION]]])(
+    'names it after three passes of %s, and gives no line after it is stored', async (_name, ids) => {
+      testSourceRoot();
+      for (const id of ids) {
+        writeSession(p.root, id, turn(p.root, 1));
+        queue(p, 'Stop', id);
+      }
+
+      for (let pass = 0; pass < 3; pass += 1) await runWorker(p, slowPlan(SESSION));
+      expect(note()).toBe(one(SESSION));
+
+      await runWorkerOk(p);
+      expect(note()).toBeUndefined();
+    },
+  );
+
+  it('gives no line with two lines of a busy write', () => {
+    queue(p, 'Stop', SESSION);
+    busy(SESSION, 2);
+
+    expect(note()).toBeUndefined();
+
+    busy(SESSION, 1);
+    expect(note()).toBe(one(SESSION));
+  });
+
+  it('gives no line for a session that does not wait', () => {
+    busy(SESSION, 3);
+    queue(p, 'Stop', OTHER_SESSION);
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('names a session of another agent only while it waits for the next wake', () => {
+    busy(SESSION, 3);
+
+    cached(SESSION, 'next-wake');
+    expect(note()).toBe(one(SESSION));
+
+    cached(SESSION, 'done');
+    expect(note()).toBeUndefined();
+  });
+
+  it('names at most ten, and counts the others', () => {
+    const ids = Array.from({ length: 12 }, (_, at) => `${String(at + 10)}000000-0000-4000-8000-000000000000` as SessionId);
+    for (const id of ids) {
+      queue(p, 'Stop', id);
+      busy(id, 3);
+    }
+
+    expect(note()).toBe('12 sessions wait, because the store was busy or their writes need more than 2 seconds: ' +
+      `${ids.slice(0, 10).map(short).join(', ')}, and 2 more. The next capture tries them again.`);
+  });
+
+  it.each([
+    ['a damaged log', () => writeFileSync(archiveFile(NAMES.errorLog), 'invented\n', { flag: 'a' })],
+    ['a queue folder that fails its check', () => chmodSync(archiveFile(NAMES.queueDir), 0o755)],
+  ])('gives no line, and does not fail, with %s', (_name, damage) => {
+    queue(p, 'Stop', SESSION);
+    busy(SESSION, 3);
+
+    damage();
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a cache that fails its check', () => {
+    busy(SESSION, 3);
+    cached(SESSION, 'next-wake');
+
+    chmodSync(archiveFile(NAMES.agentsCache), 0o644);
+
+    expect(note()).toBeUndefined();
+  });
+});
+
+describe('sessions that share a number of the store', () => {
+  const TWIN = 'f7347f14-76b7-40cb-91da-193301d6afea' as SessionId;
+  const note = (): string | undefined => report().sharedNumberNote;
+  /** Three stored sessions. Then the first two get one number by hand, as an earlier version could leave them. */
+  function share(): void {
+    for (const id of [SESSION, OTHER_SESSION, TWIN]) unwrap(writeBatch(p, fixtureBatch(id, 0, 1)));
+    unwrap(writeHeader(p, { ...unwrap(findHeader(p, OTHER_SESSION)), capture_seq: 1 }));
+  }
+
+  it('gives no line for a store where each session has its own', () => {
+    for (const id of [SESSION, OTHER_SESSION]) unwrap(writeBatch(p, fixtureBatch(id, 0, 1)));
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('names them in one line, and writes nothing', () => {
+    share();
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(note()).toBe('These sessions share a number in the store: 0b7c2f1e, f7347f14. ' +
+      'No text is lost. The next stored prompt repairs it.');
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('gives no line for a pair where one session is deleted', () => {
+    share();
+    unwrap(appendTombstone(p, { sessionId: SESSION, reason: 'forget', deletedAt: '2026-12-14T00:00:00Z' }));
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a header that can not be read', () => {
+    share();
+    writeFileSync(join(p.root, unwrap(pathsForHeader(unwrap(findHeader(p, TWIN)))).header), 'invented', { mode: 0o600 });
+
+    expect(note()).toBeUndefined();
   });
 });

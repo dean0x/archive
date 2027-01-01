@@ -1,11 +1,14 @@
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseAgentKey } from '@internal/contract';
+import { err, ok, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import { batchesOf } from '../../../tests/helpers/form-batches.js';
+import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
+import type { SplitStep } from '../../../tests/helpers/split-call.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
@@ -131,6 +134,9 @@ const told = (rows: readonly FormRow[]): string[] => rows.map(value => [
 const idOf = (native = SESSION): SessionId => unwrap(sessionIdFor('reader', PI, native));
 const events = (native = SESSION): readonly ArchiveEvent[] => storedEvents(p, idOf(native));
 const texts = (native = SESSION): string[] => events(native).map(value => value.text);
+/** The texts of all stored events: `events` gives at most 1,000 of them. */
+const allTexts = (): string[] => eventsFileText(p, idOf()).split('\n').slice(0, -1)
+  .map(line => (JSON.parse(line) as ArchiveEvent).text);
 const paths = (native = SESSION) => unwrap(pathsForHeader(unwrap(findHeader(p, idOf(native)))));
 const offsets = (): SourceOffsets => unwrap(readSource(p, paths())) as SourceOffsets;
 
@@ -373,6 +379,80 @@ describe('a session with branches', () => {
   });
 });
 
+describe('a read in slices', () => {
+  /** Two branches that are left, each over several chunks, and a line that is too long. */
+  const branched = (): Raw[] => [
+    ...tree().slice(0, 6), user('x1', 'c1', 'x'.repeat(8 * 1024 * 1024)), answer('c2', 'x1', 'Invented new answer.'),
+    user('d1', 'c2', 'Invented left prompt.'), answer('d2', 'd1', 'Invented left answer.'),
+    user('e1', 'c2', 'Invented last prompt.'), answer('e2', 'e1', 'Invented last answer.'),
+  ];
+  const LEFT = [...OLD, 'Invented left prompt.', 'Invented left answer.'];
+
+  it('gives the same batches of rows and places for each slice size', () => {
+    const path = write(branched());
+    const sliced = (sliceBytes: number) => batchesOf(unwrap(source(path, { maxBytes: 500, sliceBytes }).open(undefined)));
+    const whole = sliced(500);
+
+    for (const slice of [1, 150, 333]) {
+      expect(JSON.stringify(sliced(slice).batches) === JSON.stringify(whole.batches), `slice of ${slice}`).toBe(true);
+    }
+    expect(sliced(1).chunks).toBeGreaterThan(whole.chunks);
+    expect([whole.batches.length > 2, whole.batches.reduce((sum, batch) => sum + batch.oversize, 0)]).toEqual([true, 1]);
+  });
+
+  it('writes no file when a stored session is read again from its start with one line in each chunk', async () => {
+    const path = write(branched());
+    await ingest(path);
+    const before = storedFiles(p, idOf());
+    const made = source(path, { sliceBytes: 1 });
+
+    const again = unwrap(await ingestSession(p, { ...made, open: () => made.open(undefined) }, { runner: linearRunner }));
+
+    expect([again.fromStart, again.added, writtenSince(p, idOf(), before)]).toEqual([true, 0, []]);
+    expect(undone()).toEqual(LEFT);
+  });
+
+  it('gives a normal read in one chunk, so a new branch is seen before the first write', async () => {
+    const path = write(tree().slice(0, 4));
+    await ingest(path);
+    appendFileSync(path, text(tree().slice(4)));
+
+    const chunk = unwrap(unwrap(source(path, { sliceBytes: 1 }).open(offsets())).next());
+
+    expect([chunk.done, chunk.batchGoesOn, chunk.rows.map(row => row.type)])
+      .toEqual([true, undefined, ['answer', 'undone', 'prompt', 'answer']]);
+  });
+
+  it('gets the missing rows after a stop between two chunks, and stores no row two times', async () => {
+    // A chain of prompts. The entry 1,150 goes on from the entry 1,094, so the entries between them are left.
+    const rows = [header(), ...Array.from({ length: 1_200 }, (_, n) =>
+      user(`e${n}`, n === 0 ? null : `e${n === 1_150 ? 1_094 : n - 1}`, `Invented prompt ${n}.`))];
+    const path = write(rows);
+    const prompts = Array.from({ length: 1_200 }, (_, n) => `Invented prompt ${n}.`);
+    // The first chunk ends after 1,100 entries: it has more rows than one write takes.
+    const made = source(path, { sliceBytes: Buffer.byteLength(text(rows.slice(0, 1_101))) });
+    let part = 0;
+    const stopped = await ingestSession(p, {
+      ...made,
+      open: from => {
+        const opened = made.open(from);
+        if (!opened.ok) return opened;
+        return ok({ ...opened.value, next: () => ((part += 1) === 2 ? err('IO_ERROR') : opened.value.next()) });
+      },
+    }, { runner: linearRunner });
+    expect(stopped).toEqual(err('IO_ERROR'));
+    const before = allTexts().length;
+    expect(before > 0 && before < 1_100, 'only rows of the first chunk are stored').toBe(true);
+
+    expect((await ingest(path, { sliceBytes: 1_000 })).added).toBe(1_200 - before);
+
+    expect(allTexts().join() === prompts.join(), 'each row one time, in order').toBe(true);
+    expect(side().undone).toEqual([[1_096, 1_150]]);
+    expect(offsets().files['main']).toMatchObject({ offset: Buffer.byteLength(text(rows)), last_seq: 1_200 });
+    expect((await ingest(path)).added).toBe(0);
+  });
+});
+
 describe('a fork', () => {
   const original = (): Raw[] => [header(), user('a1', null, 'Invented root prompt.'), answer('a2', 'a1', 'Invented root answer.')];
   const fork = (parentSession: unknown): Raw[] => [
@@ -578,5 +658,22 @@ describe('the list of the Pi sessions', () => {
     expect(listed().sessions).toEqual([]);
     expect(piSource({ file: join(places(), '--work--', nameOf(SESSION)), key: key() }))
       .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+});
+
+describe('a call and its result in two slices', () => {
+  /** Each step as one entry of the chain, after the entry before it. */
+  const row = (step: SplitStep, n: number): Raw => {
+    const id = `e${n}`;
+    const parent = `e${n - 1}`;
+    if (step.kind === 'say') return user(id, n === 0 ? null : parent, step.text);
+    if (step.kind === 'call') return assistant(id, parent, [toolCall(step.id, 'read', { path: step.path })]);
+    return result(id, parent, step.id, [say(step.output)]);
+  };
+
+  it.each(SPLIT_CASES)('keeps no listed text and no masked value with %i prompts between and slices of %i bytes', async (between, slice) => {
+    const file = write([header(), ...splitSteps(between).map(row)]);
+
+    expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
   });
 });

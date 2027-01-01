@@ -55,7 +55,7 @@ Paths are under `packages/archive/src`.
 5. **Tool rule** (`draftOf`): runs on every row, stored ones too, so open calls stay right. `judgeAgentUse` judges the call; a hit keeps only paths and commands (class `unknown` keeps a marker); its result becomes a marker.
 6. **Event key** (`agents/identity.ts`): keyed hash over session id, native id, part (and piece), row type and the **source value** (before strip, split or redaction), plus `:occurrence`. A stored key adds no event and costs no redaction. A dropped tool text uses call id, line feed, marker as input.
 7. **Redaction** (`prepare`): encoded runs become markers, then the runner redacts, then the size cap. A long prompt that is not `typed` is split into pieces (`splitPrompt`); all pieces stay in one batch.
-8. **Batch** (`flush`, `writeBatch`). Only this part runs **under the main lock**: tombstone test, `knownSeq` and offsets-digest tests, consent (and for a first write the hold test again), then side file, events, offsets, header, publish, index. The order is `WRITE_STEPS` in `store/writer.ts`: the side file comes before the events that it describes.
+8. **Batch** (`flush`, `writeBatch`). Only this part runs **under the main lock**: tombstone test, `knownSeq` and offsets-digest tests, consent (and for a first write the hold test again), then side file, events, offsets, header, publish, index. The order is `WRITE_STEPS` in `store/writer.ts`: the side file comes before the events that it describes. In a scan, a new session of one batch can share `writeGroup` (`ingestToShare`).
 
 `CONCURRENT_CHANGE` makes the ingest load and read again a bounded number of times, then gives `next-wake`. Outcomes: `done`, `next-wake`, `over-limit`, `tombstoned`, `refused` (consent), `held`. Errors include `BAD_INPUT`, `NOT_FOUND` (no `state.json`), `LOCK_BUSY`, `IO_ERROR`, `INPUT_TOO_LARGE`; a damaged `held.jsonl` errors every session with no stored event.
 
@@ -102,13 +102,13 @@ A reader gives a `FormSource`. `agents/codex.ts` is the first model; `AGENT_READ
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
-- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time. A read from the start of Codex and Kimi Code splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part.
+- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
 - **Memory**: the ingest keeps little for each event, so that a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
 - **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code` and `qwen-code` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
 - **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
 
-For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a session of many files, use `openFiles` and `fileChunks` (`agents/files.ts`: Codex, Kimi Code). For a file that holds a tree of entries, use `openTree` and `firstLine` (`agents/tree.ts`: Pi, Qwen Code). For a database, take only finished records.
+For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a session of many files, use `openFiles` and `fileChunks` (`agents/files.ts`: Codex, Kimi Code). For a file that holds a tree of entries, use `openTree` and `firstLine` (`agents/tree.ts`: Pi, Qwen Code). `openTree` and Gemini CLI call `fileChunks` with the one file `main`. For a database, take only finished records.
 
 `withoutListedFiles(text, folder, header, end)` finds the files that a program put into a prompt. For a file of the secret list, it cuts the text from that file to the last end mark.
 
@@ -200,7 +200,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 # <name>: codex, pi-kimi, qwen-gemini
 ```
 
-**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
+**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
 
 `ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. A folder can be used again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 
@@ -273,7 +273,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
 - `tests/helpers/probe-results.ts`, `packages/archive/test/probe/results.json`, `tests/helpers/agent-table.ts` - the proofs of the active rows, and tables with fixed active rows for tests
-- `tests/mixed-versions.test.ts` - released versions and this build on one store (`ARCHIVE_MIXED=1`)
+- `tests/mixed-versions.test.ts` - released versions and this build on one store (`npm run test:mixed`, its own CI job)
 - `tests/helpers/form-source.ts`, `tests/helpers/agent-session.ts` - form sources and row builders for tests
 - `packages/archive/test/agent-ingest.test.ts`, `agent-<name>.test.ts` (one for each reader), `agent-copies.test.ts`, `rerun.test.ts`
 

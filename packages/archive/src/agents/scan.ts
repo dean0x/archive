@@ -18,15 +18,16 @@ import { readHeld } from '../store/held.js';
 import { sideOf } from '../store/side-file.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
-import { isFatal } from '../store/writer.js';
-import type { CaptureOptions } from '../store/writer.js';
+import { MAX_GROUP_BYTES, MAX_GROUP_EVENTS, MAX_GROUP_SESSIONS, isFatal, writeGroup } from '../store/writer.js';
+import type { BatchResult, CaptureOptions } from '../store/writer.js';
 import { MAX_CACHE_FOLDERS, readCache, writeCache } from './cache.js';
 import type { CacheEntry, KeptCounts } from './cache.js';
 import { coverText } from './decision-read.js';
 import { coveredAgent, decide, readDecision } from './decision.js';
 import type { FormSource } from './form.js';
 import { cacheDigest, sessionIdFor } from './identity.js';
-import { ingestSession } from './ingest.js';
+import { ingestSession, ingestToShare } from './ingest.js';
+import type { HeldSession, IngestOptions, IngestResult } from './ingest.js';
 import { AGENT_READERS, LIST_LIMITS } from './readers.js';
 import type { AgentReader, ListLimits, ListedSession, SessionHead } from './readers.js';
 import { MAX_FORGET_DEPTH } from './subagents.js';
@@ -545,6 +546,40 @@ interface Read {
   readonly faulty?: boolean;
 }
 
+/** A read whose write waits for a group write of the round. */
+interface Waiting {
+  readonly found: Found;
+  readonly entry: Ours;
+  readonly notes: 'yes' | 'skip';
+  readonly held: HeldSession;
+  /** The plain bytes that the read took from its source. */
+  readonly bytes: number;
+  /** The bytes of the text of the events that wait. */
+  readonly textBytes: number;
+  /** What the read gives after its write, or `undefined` where the session is read again. */
+  readonly settle: (written: Result<BatchResult>) => Result<Read | undefined>;
+}
+
+/** How one read is made. With `share`, it can leave its write to a group write. */
+type How = Pick<IngestOptions, 'conflicts' | 'beforeTests' | 'beforeWrite'> & { readonly share: boolean };
+
+/** True if one group write can take all of them. */
+function fitsOneWrite(reads: readonly Waiting[]): boolean {
+  const total = (size: (read: Waiting) => number): number => reads.reduce((sum, read) => sum + size(read), 0);
+  return reads.length <= MAX_GROUP_SESSIONS && total(read => read.held.member.batch.events.length) <= MAX_GROUP_EVENTS
+    && total(read => read.textBytes) <= MAX_GROUP_BYTES;
+}
+
+/** The options of the writes of a round. */
+function writeOptions({ options }: Round): CaptureOptions {
+  const { waitMs, clock, indexer, onStep, pause } = options;
+  return {
+    ...(waitMs === undefined ? {} : { waitMs }), ...(clock === undefined ? {} : { clock }),
+    ...(indexer === undefined ? {} : { indexer }), ...(onStep === undefined ? {} : { onStep }),
+    ...(pause === undefined ? {} : { pause }),
+  };
+}
+
 /** The entry of a session of this project after a read that failed. With `again`, a later pass reads it with no change. */
 function failed(
   round: Round, found: Found, entry: Ours, code: ErrorCode, again: boolean = PASSING.has(code),
@@ -557,9 +592,37 @@ function failed(
   return without.kind === 'large' ? without : { ...entry, state: 'failed', sig: found.sig, pass: round.pass };
 }
 
+/** What a read gives, from the outcome of its ingest, after a write of its own or after a group write. */
+function readOf(
+  round: Round, found: Found, entry: Ours, result: Result<IngestResult>,
+  { bytes, uncovered, failure }: { readonly bytes: number; readonly uncovered: boolean; readonly failure?: ErrorCode | undefined },
+): Result<Read> {
+  if (!result.ok) {
+    const { code } = result.error;
+    if (code === 'NOT_ACTIVE') return result;
+    // From the source, this code is a bad file of the agent, which a change of it can repair. From the store, it is a
+    // stored file of this session, which the person repairs.
+    const stored = code === 'UNTRUSTED_FILE' && failure !== code;
+    const again = stored || PASSING.has(code);
+    return ok({ entry: failed(round, found, entry, code, again), added: 0, bytes, faulty: stored });
+  }
+  const { outcome, added } = result.value;
+  // A change of the decision ends the sessions of that agent only. Each other refusal ends the worker.
+  if (outcome === 'refused') return uncovered ? ok({ added, bytes }) : err('NOT_ACTIVE');
+  // Only a send of `add` gives these two, so a reader never does.
+  const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
+  const { unknownRows: kept, ...rest } = entry;
+  // With no side file to read, such as for a held session, the count of the last read stays.
+  const unknown = unknownRowsOf(round.p, entry.id) ?? kept ?? 0;
+  return ok({
+    entry: { ...rest, state, sig: found.sig, pass: round.pass, ...(unknown > 0 ? { unknownRows: unknown } : {}) },
+    added, bytes,
+  });
+}
+
 async function readSession(
-  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
-): Promise<Result<Read>> {
+  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner, { share, ...hooks }: How,
+): Promise<Result<Read | Waiting>> {
   const { p, options } = round;
   const tried = trySig(round, found);
   const source = found.agent.reader.source(found.session, round.hmac);
@@ -578,7 +641,7 @@ async function readSession(
     return ok({ entry: notOurs(round, found.key, owner, tried), added: 0, bytes: 0 });
   }
   const read = counted(withoutOtherProjects(round, found.agent, source.value));
-  const { waitMs, clock, indexer, onStep, pause, maxKeys } = options;
+  const { maxKeys } = options;
   let uncovered = false;
   const consent = (): boolean => {
     if (options.consent?.() === false) return false;
@@ -586,32 +649,26 @@ async function readSession(
     uncovered ||= covered === 'no';
     return covered === 'yes';
   };
-  const result = await ingestSession(p, read.source, {
-    runner, notes, consent,
-    ...(waitMs === undefined ? {} : { waitMs }), ...(clock === undefined ? {} : { clock }),
-    ...(indexer === undefined ? {} : { indexer }), ...(onStep === undefined ? {} : { onStep }),
-    ...(pause === undefined ? {} : { pause }), ...(maxKeys === undefined ? {} : { maxKeys }),
-  });
-  if (!result.ok) {
-    const { code } = result.error;
-    if (code === 'NOT_ACTIVE') return result;
-    // From the source, this code is a bad file of the agent, which a change of it can repair. From the store, it is a
-    // stored file of this session, which the person repairs.
-    const stored = code === 'UNTRUSTED_FILE' && read.failure() !== code;
-    const again = stored || PASSING.has(code);
-    return ok({ entry: failed(round, found, entry, code, again), added: 0, bytes: read.bytes(), faulty: stored });
+  const given: IngestOptions = {
+    ...writeOptions(round), ...hooks, runner, notes, consent, ...(maxKeys === undefined ? {} : { maxKeys }),
+  };
+  const result = share ? await ingestToShare(p, read.source, given) : await ingestSession(p, read.source, given);
+  const bytes = read.bytes();
+  if (!result.ok || !('member' in result.value)) {
+    const done = result.ok ? ok(result.value as IngestResult) : result;
+    return readOf(round, found, entry, done, { bytes, uncovered, failure: read.failure() });
   }
-  const { outcome, added } = result.value;
-  // A change of the decision ends the sessions of that agent only. Each other refusal ends the worker.
-  if (outcome === 'refused') return uncovered ? ok({ added, bytes: read.bytes() }) : err('NOT_ACTIVE');
-  // Only a send of `add` gives these two, so a reader never does.
-  const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
-  const { unknownRows: kept, ...rest } = entry;
-  // With no side file to read, such as for a held session, the count of the last read stays.
-  const unknown = unknownRowsOf(p, entry.id) ?? kept ?? 0;
+  // What waits keeps no source and no reader, so `settle` uses neither.
+  const held = result.value;
   return ok({
-    entry: { ...rest, state, sig: found.sig, pass: round.pass, ...(unknown > 0 ? { unknownRows: unknown } : {}) },
-    added, bytes: read.bytes(),
+    found, entry, notes, held, bytes,
+    textBytes: held.member.batch.events.reduce((sum, event) => sum + Buffer.byteLength(event.text), 0),
+    settle: written => {
+      const settled = held.settle(written);
+      if (!settled.ok) return readOf(round, found, entry, settled, { bytes, uncovered });
+      return settled.value === undefined ? ok(undefined)
+        : readOf(round, found, entry, ok(settled.value), { bytes, uncovered });
+    },
   });
 }
 
@@ -625,10 +682,10 @@ function unknownRowsOf(p: ProjectRef, id: SessionId): number | undefined {
 
 /** `readSession`, where a throw is a fault of that session. */
 async function readOne(
-  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
-): Promise<Result<Read>> {
+  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner, how: How,
+): Promise<Result<Read | Waiting>> {
   try {
-    return await readSession(round, found, entry, notes, runner);
+    return await readSession(round, found, entry, notes, runner, how);
   } catch {
     return ok({ entry: failed(round, found, entry, 'INTERNAL'), added: 0, bytes: 0, faulty: true });
   }
@@ -723,10 +780,12 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (work.value.limited) reached.add('folders');
 
   const knownOnly = options.knownOnly === true;
+  /** The reads whose writes wait for a group write. */
+  let waiting: Waiting[] = [];
   // Asked each time. A round that keeps nothing yet goes on, so each round has progress.
   const stopped = (): boolean => {
     const asked = options.interrupted?.() === true;
-    return asked && round.changed.size > 0;
+    return asked && (round.changed.size > 0 || waiting.length > 0);
   };
   let checks = 0;
   let faulty = 0;
@@ -780,6 +839,74 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   let files = 0;
   let bytes = 0;
   let added = 0;
+  /** Set once a group write failed. The round ends then, as a header can be above `published`. */
+  let broken: ErrorCode | undefined;
+  /** Keep what a read gave, after its write. */
+  const keepRead = (found: Found, read: Read): void => {
+    const after = read.entry;
+    if (after !== undefined) {
+      set(round, found.key, after);
+      if (after.kind !== 'ours' || (after.state !== 'todo' && after.state !== 'next-wake')) settled.add(found.key);
+    }
+    if (read.faulty === true) faulty += 1;
+    added += read.added;
+  };
+  /** The session changed between its read and the group write: it is read again, alone. */
+  const readAgain = async ({ found, entry, notes: noted, held }: Waiting): Promise<Result<void>> => {
+    const runner = options.runner();
+    // The session still waits, so the round says that more is left.
+    if (runner === undefined) {
+      reached.add('round');
+      return ok(undefined);
+    }
+    const read = await readOne(round, found, entry, noted, runner, { share: false, conflicts: held.conflicts });
+    if (!read.ok) return read;
+    if (!('settle' in read.value)) {
+      bytes += read.value.bytes;
+      keepRead(found, read.value);
+    }
+    return ok(undefined);
+  };
+  /** Write what waits. A session that does not fit in the hold time of a write goes into the next one. */
+  const writeWaiting = async (): Promise<Result<void>> => {
+    // Each write settles at least one session.
+    for (let writes = waiting.length; writes > 0 && waiting.length > 0 && broken === undefined; writes -= 1) {
+      const sent = waiting;
+      waiting = [];
+      let written: ReturnType<typeof writeGroup>;
+      try {
+        written = writeGroup(round.p, sent.map(({ held }) => held.member), writeOptions(round));
+      } catch {
+        broken = 'INTERNAL';
+        break;
+      }
+      if (written.ok ? written.value.failed : written.error.code === 'IO_ERROR') broken = 'IO_ERROR';
+      for (const [at, one] of sent.entries()) {
+        const result = written.ok ? written.value.results[at] : written;
+        if (result === undefined) {
+          waiting.push(one);
+          continue;
+        }
+        const read = one.settle(result);
+        if (!read.ok) return read;
+        if (read.value !== undefined) keepRead(one.found, read.value);
+        else {
+          const again = await readAgain(one);
+          if (!again.ok) return again;
+        }
+      }
+    }
+    return ok(undefined);
+  };
+  // What a read asks for before it tests the store or writes: what it needs is written first.
+  const hooks: Omit<How, 'share'> = {
+    beforeTests: async sessions =>
+      waiting.some(({ held }) => sessions.includes(held.sessionId)) ? writeWaiting() : ok(undefined),
+    beforeWrite: async () => {
+      const written = await writeWaiting();
+      return written.ok && broken !== undefined ? err(broken) : written;
+    },
+  };
   for (const { found, entry } of queue) {
     if (tooFaulty()) break;
     if (!current()) return err('NOT_ACTIVE');
@@ -790,6 +917,12 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       set(round, found.key, { ...entry, state: 'tombstoned', sig: found.sig });
       continue;
     }
+    // What a session comes from is written before it is decided.
+    if (waiting.some(one => entry.from.includes(one.found.key))) {
+      const written = await writeWaiting();
+      if (!written.ok) return written;
+    }
+    if (broken !== undefined) break;
     // A session that comes from a held one is not read before that one is let in.
     if (entry.from.some(isHeld)) {
       blocked.add(found.key);
@@ -806,18 +939,27 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       reached.add('round');
       break;
     }
-    const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip', runner);
+    // The first read of a round writes alone: its session is stored before the next one is read.
+    const how = { ...hooks, share: files > 0 };
+    const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip', runner, how);
     if (!read.ok) return read;
-    const after = read.value.entry;
-    if (after !== undefined) {
-      set(round, found.key, after);
-      if (after.kind !== 'ours' || (after.state !== 'todo' && after.state !== 'next-wake')) settled.add(found.key);
-    }
-    if (read.value.faulty === true) faulty += 1;
+    // The session is not written then, so it counts as not read.
+    if (broken !== undefined) break;
     files += found.session.files.length;
     bytes += read.value.bytes;
-    added += read.value.added;
+    if (!('settle' in read.value)) {
+      keepRead(found, read.value);
+      continue;
+    }
+    if (!fitsOneWrite([...waiting, read.value])) {
+      const written = await writeWaiting();
+      if (!written.ok) return written;
+    }
+    waiting.push(read.value);
   }
+  const rest = await writeWaiting();
+  if (!rest.ok) return rest;
+  if (broken !== undefined) reached.add('round');
 
   if (!current()) return err('NOT_ACTIVE');
   const more = reached.has('checks') || reached.has('round');
@@ -831,6 +973,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (!written.ok) return written;
   // The marks are kept first, so that the next worker goes past these sessions.
   if (tooFaulty()) return err('UNTRUSTED_FILE');
+  if (broken !== undefined) return err(broken);
   if (written.value.limited) reached.add('cache');
   if (totals.some(one => one.limited)) reached.add('names');
   return ok({

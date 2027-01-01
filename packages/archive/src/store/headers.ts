@@ -2,6 +2,7 @@ import { dirname } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { atomicWrite, listPrivateDir, makePrivateDir } from '../fsx.js';
+import type { FileSync, ReplaceFile } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord } from './jsonl.js';
 import { SESSIONS_PATH, pathsForHeader, sessionMonthPath, sessionPaths, sessionYearPath } from './paths.js';
@@ -70,21 +71,27 @@ function collectHeaders(p: ProjectRef, target?: SessionId, initial = target !== 
   const children = childLister(p);
   const headers: SessionHeader[] = [];
   const ids = new Set<SessionId>();
-  const cursors = new Set<number>();
+  // Two sessions can hold one `capture_seq`, as an earlier version could leave them. The repair moves one of them.
   const scan = visitMonths(children, (year, month, file) => {
     if (!file.endsWith(NAMES.jsonSuffix)) return ok(undefined);
     const id = parseSessionId(file.slice(0, -NAMES.jsonSuffix.length));
     if (!id.ok || (target !== undefined && target !== id.value)) return ok(undefined);
     const header = readHeader(p, id.value, year, month);
     if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(undefined) : header;
-    const { capture_seq } = header.value;
-    if (ids.has(id.value) || (capture_seq > 0 && cursors.has(capture_seq))) return err('IO_ERROR');
+    if (ids.has(id.value)) return err('IO_ERROR');
     ids.add(id.value);
-    if (capture_seq > 0) cursors.add(capture_seq);
-    if (initial || capture_seq > 0) headers.push(header.value);
+    if (initial || header.value.capture_seq > 0) headers.push(header.value);
     return ok(undefined);
   });
   return scan.ok ? ok(headers) : scan;
+}
+
+/** The numbers that two or more of these headers hold, as a version that did not reserve the numbers could leave. */
+export function sharedNumbers(headers: readonly SessionHeader[]): ReadonlySet<number> {
+  const held = new Set<number>();
+  const shared = new Set<number>();
+  for (const { capture_seq } of headers) (held.has(capture_seq) ? shared : held).add(capture_seq);
+  return shared;
 }
 
 /** Return non-initial headers in filesystem order. Callers apply the published cursor. */
@@ -138,7 +145,9 @@ function ensureSessionDir(p: ProjectRef, paths: SessionPaths): Result<void> {
 }
 
 /** Replace a header by a temp file and a rename, under the main lock. The month folder is made when it is absent. */
-export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
+export function writeHeader(
+  p: ProjectRef, input: SessionHeader, sync: FileSync = 'flush', replace: ReplaceFile = atomicWrite,
+): Result<void> {
   const header = parseHeader(input);
   if (!header.ok) return header;
   if (header.value.project_id !== p.projectId) return err('BAD_INPUT');
@@ -150,5 +159,5 @@ export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
   if (!dir.ok) return dir;
   const guard = guardPath(p, paths.value.header, 'write');
   if (!guard.ok) return guard;
-  return atomicWrite(storePath(p, paths.value.header), bytes);
+  return replace(storePath(p, paths.value.header), bytes, undefined, sync === 'flush' ? true : sync);
 }

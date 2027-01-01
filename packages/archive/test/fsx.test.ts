@@ -1,12 +1,12 @@
-import fs, { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { err, NAMES, ok, parseStagingName } from '@internal/contract';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
-  readPrivateHead, renamePrivate, stagingName,
+  appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, inspectPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
+  readPrivateHead, renamePrivate, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
 
@@ -72,6 +72,116 @@ it('refuses a linked or non-private file on read, append and replace', () => {
     expect(atomicWrite(path, 'new')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
   }
   expect(readFileSync(file, 'utf8')).toBe('old');
+});
+
+describe('a look at a file in the moment of its replacement', () => {
+  /** A `stat` that gives these link counts one after the other, then the last one again. */
+  const links = (...counts: bigint[]) => vi.fn((path: string) => {
+    const real = lstatSync(path, { bigint: true });
+    const nlink = (counts.length > 1 ? counts.shift() : counts[0]) ?? 0n;
+    return Object.assign(Object.create(Object.getPrototypeOf(real)) as typeof real, real, { nlink });
+  });
+  const plant = (mode = 0o600): string => {
+    const file = join(root, NAMES.state);
+    writeFileSync(file, 'new');
+    chmodSync(file, mode);
+    return file;
+  };
+
+  it('looks again and takes the new file', () => {
+    const file = plant();
+    for (const counts of [[0n, 1n], [0n, 0n, 0n, 1n]]) {
+      const stat = links(...counts);
+      expect(inspectPrivate(file, 'file', stat)).toMatchObject({ ok: true, value: { nlink: 1n } });
+      expect(stat).toHaveBeenCalledTimes(counts.length);
+    }
+  });
+
+  it('takes a file that is gone at the second look as absent', () => {
+    const file = plant();
+    const stat = links(0n);
+    const gone = vi.fn((path: string) => {
+      if (gone.mock.calls.length > 1) throw Object.assign(new Error('fixture'), { code: 'ENOENT' });
+      return stat(path);
+    });
+    expect(inspectPrivate(file, 'file', gone)).toEqual(ok(undefined));
+  });
+
+  it('stops after three more looks with the code of a change', () => {
+    const file = plant();
+    const stat = links(0n);
+    expect(inspectPrivate(file, 'file', stat)).toEqual(err('CONCURRENT_CHANGE'));
+    expect(stat).toHaveBeenCalledTimes(4);
+    expect(statPath(file, links(0n))).toMatchObject({ ok: true, value: { nlink: 0n } });
+  });
+
+  it('holds each new look to the full check', () => {
+    const file = plant(0o644);
+    expect(inspectPrivate(file, 'file', links(0n, 1n))).toEqual(err('UNTRUSTED_FILE'));
+    expect(inspectPrivate(file, 'file', links(0n))).toEqual(err('UNTRUSTED_FILE'));
+  });
+
+  it('looks one time at a file that is refused for another reason', () => {
+    const file = plant();
+    const two = links(2n);
+    expect(inspectPrivate(file, 'file', two)).toEqual(err('UNTRUSTED_FILE'));
+    expect(two).toHaveBeenCalledTimes(1);
+    const folder = links(1n);
+    expect(inspectPrivate(root, 'file', folder)).toEqual(err('UNTRUSTED_FILE'));
+    expect(folder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a file that is replaced while a process opens it', () => {
+  const plant = (): string => {
+    const file = join(root, NAMES.state);
+    writeFileSync(file, 'old', { mode: 0o600 });
+    return file;
+  };
+  /** Another writer replaces the file directly after this call on it, this many times. */
+  const replaceAfter = (call: 'lstatSync' | 'openSync', file: string, times: number, mode = 0o600) => {
+    const real = fs[call] as (...args: unknown[]) => unknown;
+    let left = times;
+    const spy = vi.spyOn(fs, call as 'openSync').mockImplementation(((...args: unknown[]) => {
+      const result = real(...args);
+      if (args[0] === file && left > 0) {
+        left -= 1;
+        writeFileSync(`${file}.next`, `new ${times - left}`);
+        chmodSync(`${file}.next`, mode);
+        fs.renameSync(`${file}.next`, file);
+      }
+      return result;
+    }) as typeof openSync);
+    syncBuiltinESMExports();
+    return () => spy.mock.calls.filter(([path]) => path === file).length;
+  };
+
+  it.each(['lstatSync', 'openSync'] as const)('reads the new file after a change behind %s', call => {
+    const file = plant();
+    replaceAfter(call, file, 3);
+    expect(readPrivate(file, 10)).toEqual(ok(Buffer.from('new 3')));
+  });
+
+  it('stops after three more tries with the code of a change', () => {
+    const file = plant();
+    const opens = replaceAfter('openSync', file, 100);
+    expect(readPrivate(file, 10)).toEqual(err('CONCURRENT_CHANGE'));
+    expect(opens()).toBe(4);
+  });
+
+  it('holds the new file to the full check', () => {
+    const file = plant();
+    replaceAfter('openSync', file, 1, 0o644);
+    expect(readPrivate(file, 10)).toEqual(err('UNTRUSTED_FILE'));
+  });
+
+  it('writes nothing to a file that took the place of the checked one', () => {
+    const file = plant();
+    const opens = replaceAfter('openSync', file, 1);
+    expect(appendPrivate(file, 'more').ok).toBe(false);
+    expect(opens()).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe('new 1');
+  });
 });
 
 it('keeps only complete lines and bounds reads', () => {

@@ -103,4 +103,53 @@ describe('the key table', () => {
 
     expect([table.get(numbered(2)), table.has(numbered(2))]).toEqual([0, true]);
   });
+
+  it('reads a key with a hash and an occurrence from bytes, as the same entry as its text', () => {
+    const table = createKeyTable();
+    const keys = [`${hash('f000000a', 'b')}:0`, `${hash('0000000a', '9')}:9007199254740991`];
+    const read = (key: string, value: number): boolean => {
+      const bytes = Buffer.from(`before${key}after`);
+      return table.setBytes(bytes, 6, 6 + key.length, value);
+    };
+
+    expect(keys.map((key, at) => read(key, at + 1))).toEqual([true, true]);
+    expect([...keys.map(key => table.get(key)), table.size]).toEqual([1, 2, 2]);
+
+    // A key that is present gets the new value, from bytes and from text.
+    table.set(keys[0] as string, 7);
+    expect(read(keys[0] as string, 8)).toBe(true);
+    expect([table.get(keys[0] as string), table.size]).toEqual([8, 2]);
+  });
+
+  it('sets nothing from bytes that are no key with a hash and an occurrence', () => {
+    const table = createKeyTable();
+    const digits = 'a'.repeat(32);
+    const others = [
+      '', `h:${digits}`, `h:${digits}:`, `h:${digits}:01`, `h:${digits}:00`, `h:${digits}:-1`, `h:${digits}:1a`,
+      `h:${digits}:9007199254740992`, `h:${digits}:9999999999999999`, `h:${digits}:10000000000000000`,
+      `h:${digits.slice(1)}:1`, `h:${digits}a:1`, `h:${'A'.repeat(32)}:1`, `h:${'a'.repeat(31)}g:1`,
+      `x:${digits}:1`, `h;${digits}:1`, `h:${digits};1`, '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1',
+    ];
+
+    const taken = others.filter(key => table.setBytes(Buffer.from(key), 0, Buffer.byteLength(key), 1));
+    // A range that is not inside the bytes holds no key.
+    const short = Buffer.from(`h:${digits}:1`);
+    const outside = [table.setBytes(short, 0, short.length + 1, 1), table.setBytes(short, -1, short.length, 1)];
+
+    expect([taken, outside, table.size]).toEqual([[], [false, false], 0]);
+  });
+
+  it('keeps each entry when the count that is known at the start is wrong', () => {
+    const count = 1_000;
+    const known = [0, 1, count, 20 * count, -5, Number.NaN, 1.5, Number.MAX_SAFE_INTEGER, Number.POSITIVE_INFINITY];
+
+    const wrong = known.filter(expected => {
+      const table = createKeyTable(expected);
+      for (let n = 0; n < count; n += 1) table.set(`${numbered(n)}:0`, n + 1);
+      return table.size !== count ||
+        Array.from({ length: count }, (_, n) => n).some(n => table.get(`${numbered(n)}:0`) !== n + 1);
+    });
+
+    expect(wrong).toEqual([]);
+  });
 });

@@ -1,5 +1,5 @@
-// The released versions and this build share one store. Run `npm run build` first. These tests run only with
-// `ARCHIVE_MIXED=1`, because they download the released packages. All sessions hold invented text.
+// The released versions and this build share one store. Run `npm run build` first, then `npm run test:mixed`. These
+// tests have a CI job of their own, because they download the released packages. All sessions hold invented text.
 import { execFile } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -15,17 +15,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { activeBin } from './helpers/active-bin.js';
 import { emptyRoot } from './helpers/archive-project.js';
-import { recordWorkersUrl, workersEnded } from './helpers/built-bin.js';
+import { loggedErrors, recordErrorsUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
 import { installFakeAgents } from './helpers/fake-agent.js';
 import { installFakeClaude } from './helpers/fake-claude.js';
 import { initialize, line } from './helpers/mcp-wire.js';
-import { MIXED, OLD_ARCHIVES, installReleased } from './helpers/released-package.js';
+import { OLD_ARCHIVES, OLD_CURATIONS, installReleased } from './helpers/released-package.js';
 import type { OldArchive, Released } from './helpers/released-package.js';
 import { BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER } from './setup/inherited-env.js';
 
 const INSTALL_LIMIT_MS = 600_000;
 const CHILD_LIMIT_MS = 30_000;
+/** A worker with the wake flag waits up to 60 s for the next scan of the other agents. */
+const SCAN_WAIT_LIMIT_MS = 90_000;
 const ROUNDS = 5;
 /** The turns of the long session of each round, so that the first worker still runs when the second one starts. */
 const LONG_TURNS = 200;
@@ -52,9 +54,6 @@ const OWN_SETTINGS: Readonly<Record<string, string>> = {
   '.pi/agent/mcp.json': '{\n  "mcpServers": {\n    "lantern": {\n      "command": "lantern",\n      "args": []\n    }\n  }\n}\n',
 };
 
-/** The version of the redaction rules of each old version. */
-const OLD_RULES: Readonly<Record<OldArchive, number>> = { '0.2.3': 1, '0.2.5': 3 };
-
 /** The copies of this build that meet a store of an old version, and the files that they make for their entries. */
 const NEW_COPIES: readonly (readonly [string, readonly AgentRow['key'][], readonly string[]])[] = [
   ['Codex', ['codex'], ['.codex/config.toml']],
@@ -68,6 +67,36 @@ const NEW_COPIES: readonly (readonly [string, readonly AgentRow['key'][], readon
 const claudeId = (n: number): string => `${(0x11110000 + n).toString(16)}-1111-4111-8111-111111111111`;
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * What differs between the old versions. 0.3.0 has the redaction rules of this build and reads the other agents itself.
+ * After an interrupted write, and with a second worker, it can give two sessions one number.
+ */
+interface Differences {
+  /** Its worker removes the wake flag of a hook of another agent, and can wait up to 60 s for its scan. */
+  readonly usesWakeFlag: boolean;
+  /** Its `forget` adds a line to `held.jsonl` for a session with long prompts. */
+  readonly writesHeld: boolean;
+  /** The side file of a thread of Codex stays when it forgets the thread. */
+  readonly keepsSideFile: boolean;
+  /** Its answer to the MCP entry that this build wrote for Codex. */
+  readonly agentServer: { readonly status: number; readonly stdout: string; readonly stderr: string };
+  /** Its `init` writes its own entries in the files of other agents. */
+  readonly setsUpAgents: boolean;
+  /** Two sessions can share a number while one of its workers runs next to a new one. */
+  readonly sharesNumbers: boolean;
+}
+const EXPECTED: Readonly<Record<OldArchive, Differences>> = {
+  '0.2.5': {
+    usesWakeFlag: false, writesHeld: false, keepsSideFile: true,
+    agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, setsUpAgents: false, sharesNumbers: false,
+  },
+  '0.3.0': {
+    usesWakeFlag: true, writesHeld: true,
+    keepsSideFile: false, agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' },
+    setsUpAgents: true, sharesNumbers: true,
+  },
+};
 
 interface Run {
   readonly status: number | null;
@@ -121,7 +150,7 @@ function createWorld() {
   const start = (args: readonly string[], input = '', more: NodeJS.ProcessEnv = {}, cwd = root): Started => {
     let child!: ChildProcess;
     const done = new Promise<Run>(resolve => {
-      child = execFile(process.execPath, ['--import', recordWorkersUrl(), ...args],
+      child = execFile(process.execPath, ['--import', recordErrorsUrl(), ...args],
         { cwd, env: { ...env, ...more }, timeout: CHILD_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 1 << 22 },
         (failure, stdout, stderr) => resolve({
           status: failure === null ? 0 : typeof failure.code === 'number' ? failure.code : null, stdout,
@@ -184,8 +213,11 @@ function createWorld() {
     [{ archive: 1, agent: 'my-agent', session: id, folder: root }, ...prompts.map(text => ({ kind: 'prompt', text }))]
       .map(row => `${JSON.stringify(row)}\n`).join('')).done;
   const rollout = (n: number, ...prompts: string[]): string => writeRollout(codexHome, thread(n), { cwd: root, prompts });
-  /** Without its cache, the next worker of this build reads the files of the other agents at once, not after 60 s. */
-  const readAgentsAgain = (): void => rmSync(join(archive, NAMES.agentsCache), { force: true });
+  /** The next worker scans the other agents at once, not after 60 s. The rest of the cache stays, for the other version. */
+  const readAgentsAgain = (): void => {
+    const cache = join(archive, NAMES.agentsCache);
+    if (existsSync(cache)) writeFileSync(cache, JSON.stringify({ ...readJson<object>(cache), stamp: null }));
+  };
 
   return {
     home, root, store, archive, codexHome, env, claude, start, cli, ok, sourcePath, write, writeListedCall, hook,
@@ -403,14 +435,15 @@ async function noteWorker(w: World, args: readonly string[]): Promise<Run> {
   return run;
 }
 
-describe.skipIf(!MIXED)('old and new versions on one store', () => {
+describe('old and new versions on one store', () => {
   let released: Released;
   beforeAll(async () => {
     released = await installReleased();
   }, INSTALL_LIMIT_MS);
   afterAll(() => released?.close());
-  // Also after a test that failed, no worker may still write when the next test starts.
-  afterEach(() => workersEnded());
+  // Also after a test that failed, no worker may still write when the next test starts. Only then can one still wait.
+  afterEach(({ task }) => (task.result?.state === 'pass' ? workersEnded() : workersEndedWithin(SCAN_WAIT_LIMIT_MS)),
+    SCAN_WAIT_LIMIT_MS + 10_000);
 
   it.each(OLD_ARCHIVES)('runs each command of %s on a store that this build wrote', async version => {
     const own = createWorld();
@@ -437,6 +470,7 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(runs['search']!.stdout).toContain(codex.slice(0, 8));
     expect(runs['show']!.stdout).toContain('gamma request');
     expect(storedEvents(w)).toEqual(without(before, claudeId(1)));
+    // The prompts of the forgotten session are too short for a line in this list.
     expect(readFileSync(join(w.archive, NAMES.heldFile), 'utf8')).toBe(held);
     expect(damage(w)).toEqual([]);
 
@@ -447,16 +481,16 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     await w.ok(install.bin, 'doctor');
   }, 120_000);
 
-  it('runs status and the note worker of curation 0.2.0 on a store that this build wrote', async () => {
+  it.each(OLD_CURATIONS)('runs status and the note worker of curation %s on a store that this build wrote', async library => {
     const w = createWorld();
     const install = makeInstall(released);
     install.update('codex');
     await newStore(w, install.bin);
     const before = storedEvents(w);
-    const status = () => w.start([...released.curation, 'status']).done;
+    const status = () => w.start([...released.curation[library], 'status']).done;
     const first = await status();
 
-    await noteWorker(w, [...released.curation, 'worker']);
+    await noteWorker(w, [...released.curation[library], 'worker']);
 
     const after = await status();
     expect([first.status, first.stderr, after.status, after.stderr]).toEqual([0, '', 0, '']);
@@ -475,8 +509,8 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     w.write(3, ...PROMPTS.third);
     await w.ok(install.bin, 'init');
     await w.capture(install.bin, 1, 3);
-    // The same program as for the old library, with the library of this build.
-    const curation = [released.curation[0]!, THIS_CURATION];
+    // The same program as for an old library, with the library of this build.
+    const curation = [released.program, THIS_CURATION];
     const status = () => w.start([...curation, 'status']).done;
     const first = await status();
 
@@ -539,8 +573,15 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
         expect([run.status, run.stderr]).toEqual([0, '']);
       }
       await workersEnded();
-      expect(damage(w)).toEqual([]);
+      const shared = (one: string): boolean => EXPECTED[version].sharesNumbers && one.endsWith(': capture_seq');
+      expect(damage(w).filter(one => !shared(one))).toEqual([]);
     }
+
+    // One more capture of this build leaves each session with a number of its own.
+    w.write(1, 'question after the rounds');
+    prompts.push('question after the rounds');
+    await w.capture(install.bin, 1);
+    expect(damage(w)).toEqual([]);
 
     const texts = storedTexts(w);
     const times = new Map<string, number>();
@@ -552,7 +593,9 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     // A worker that finds the writes of the other one gives way and keeps its item. No other error happens.
     const errorLog = join(w.archive, NAMES.errorLog);
     const codes = existsSync(errorLog) ? readLines(errorLog).map(line => (JSON.parse(line) as { code: string }).code) : [];
-    expect(codes.filter(code => code !== 'CONCURRENT_CHANGE' && code !== 'LOCK_BUSY')).toEqual([]);
+    // The old version alone also refuses a file that another process replaces at that moment, and keeps its item.
+    const refusedByOld = loggedErrors().filter(one => one.log === errorLog && one.bin === bins[0] && one.code === 'UNTRUSTED_FILE');
+    expect(codes.filter(code => code !== 'CONCURRENT_CHANGE' && code !== 'LOCK_BUSY')).toEqual(refusedByOld.map(one => one.code));
     expect(report(await w.ok(install.bin, 'doctor'), NAMES.archiveDir)['queue']).toEqual({ backlog: 0, overflow: false });
   }, 300_000);
 
@@ -573,21 +616,30 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     const before = storedEvents(w);
     const forgottenThread = codexSession(w, 4);
 
+    const heldFile = join(w.archive, NAMES.heldFile);
+    const held = readFileSync(heldFile, 'utf8');
     install.old(version);
     await w.ok(install.bin, 'forget', claudeId(3), forgottenThread);
+    const heldNow = readFileSync(heldFile, 'utf8');
+    expect(heldNow.startsWith(held)).toBe(true);
+    // Only the thread has prompts that are long enough for a line.
+    expect(heldNow.slice(held.length).split('\n').filter(line => line !== '')
+      .map(line => (JSON.parse(line) as { session_id: string }).session_id))
+      .toEqual(EXPECTED[version].writesHeld ? [forgottenThread] : []);
     // The source files of the forgotten sessions are still there, and they grow.
     w.write(1, 'sigma question in the old version');
     w.write(3, 'tau question after the forget');
     appendFileSync(forgottenRollout, rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'upsilon request after the forget' }));
     // A hook of another agent asks the next worker of this build for a read with this flag.
     const wake = join(w.archive, NAMES.wakeFlag);
+    w.readAgentsAgain();
     writeFileSync(wake, '', { mode: 0o600 });
     await w.capture(install.bin, 1, 3);
-    expect(existsSync(wake)).toBe(true);
+    expect(existsSync(wake)).toBe(!EXPECTED[version].usesWakeFlag);
     await w.ok(install.bin, 'redact', '--rerun');
     await w.ok(install.bin, 'reindex');
     const sideFile = `${forgottenThread}${NAMES.agentSuffix}`;
-    expect(sessionFiles(w).has(sideFile)).toBe(true);
+    expect(sessionFiles(w).has(sideFile)).toBe(EXPECTED[version].keepsSideFile);
 
     install.update('codex');
     w.write(1, 'phi question in the new version');
@@ -673,7 +725,9 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(damage(w)).toEqual([]);
   }, 180_000);
 
-  it.each(OLD_ARCHIVES)('judges a session of %s again only at `redact --rerun` of this build', async version => {
+  // 0.3.0 has the rules of this build, so only a session of 0.2.5 has older ones.
+  it('judges a session of 0.2.5 again only at `redact --rerun` of this build', async () => {
+    const version = '0.2.5';
     const w = createWorld();
     const install = makeInstall(released);
     install.old(version);
@@ -683,7 +737,7 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     await w.capture(install.bin, 1);
     const holds = (value: string): boolean => storedTexts(w).includes(value);
     const floor = (): number => headerOf(w, claudeId(1)).redaction_floor;
-    const old = OLD_RULES[version];
+    const old = 3;
     // The rules of the old version keep the result of this call.
     expect([holds('first value of a listed file'), floor()]).toEqual([true, old]);
 
@@ -728,6 +782,42 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(files(join(w.archive, NAMES.sessionsDir))).toEqual(sessions);
   }, 120_000);
 
+  it('repairs the shared number that an interrupted write of 0.3.0 leaves, and 0.3.0 works on the store again', async () => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.old('0.3.0');
+    w.write(1, ...PROMPTS.first);
+    w.write(3, ...PROMPTS.third);
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1, 3);
+    // As the next write after an interrupted one leaves it: the header of session 1 has the number of session 3.
+    const header = sessionFiles(w).get(`${claudeId(1)}${NAMES.jsonSuffix}`)!;
+    writeFileSync(header, `${JSON.stringify({ ...headerOf(w, claudeId(1)), capture_seq: headerOf(w, claudeId(3)).capture_seq })}\n`);
+    expect(damage(w)).toEqual([`${claudeId(3)}: capture_seq`]);
+    const refused = await w.add(install.bin, 'run-50', 'refused added request');
+    expect(refused.stdout + refused.stderr).toContain('IO_ERROR');
+    const before = storedEvents(w);
+
+    install.update('codex');
+    w.write(1, 'rho question after the repair');
+    await w.capture(install.bin, 1);
+
+    expect(damage(w)).toEqual([]);
+    const after = storedEvents(w);
+    for (const [id, events] of Object.entries(before)) expect(after[id]?.slice(0, events.length)).toEqual(events);
+    expect(storedTexts(w)).toContain('rho question after the repair');
+
+    install.old('0.3.0');
+    const listed = await w.ok(install.bin, 'forget', '--match', '.');
+    for (const id of sessionIds(w)) expect(listed).toContain(id);
+    expect(await w.add(install.bin, 'run-51', 'added request after the repair')).toMatchObject({ status: 0, stderr: '' });
+    await w.ok(install.bin, 'forget', claudeId(3));
+    await workersEnded();
+    expect(storedTexts(w)).toContain('added request after the repair');
+    expect(sessionIds(w)).not.toContain(claudeId(3));
+    expect(damage(w)).toEqual([]);
+  }, 120_000);
+
   it.each(OLD_ARCHIVES)('works again with %s after `uninstall` of this build, with no entry in another agent', async version => {
     const w = createWorld();
     const install = makeInstall(released);
@@ -738,6 +828,7 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     await w.ok(install.bin, 'init');
     await w.capture(install.bin, 1);
     install.update(...EVERY_AGENT);
+    w.readAgentsAgain();
     w.rollout(1, 'gamma request');
     await w.ok(install.bin, 'init');
     await w.capture(install.bin, 1);
@@ -748,27 +839,37 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
       !name.startsWith(NAMES.claudeDir) && !name.startsWith(NAMES.machineDir) && read(name).includes(install.bin));
     expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
 
-    // With no `uninstall`, the entry of another agent starts a server that the old version does not know.
+    // With no `uninstall`, the entry of another agent starts the old program. 0.2.5 does not know its form.
     const args = JSON.parse(/^args = (.*)$/mu.exec(read('.codex/config.toml'))![1]!) as string[];
     install.old(version);
-    expect(await w.start(args, line(initialize('2025-06-18'))).done).toEqual(
-      { status: 1, stdout: '', stderr: expect.stringContaining('BAD_INPUT') });
+    const answer = EXPECTED[version].agentServer;
+    const served = await w.start(args, line(initialize('2025-06-18'))).done;
+    // The server of 0.3.0 asks for a scan at its start and at its end. 0.2.5 starts no worker here.
+    await (EXPECTED[version].usesWakeFlag ? workersEndedWithin(SCAN_WAIT_LIMIT_MS) : workersEnded());
+    expect(served.status).toBe(answer.status);
+    expect(served.stdout).toEqual(answer.stdout === '' ? '' : expect.stringContaining(answer.stdout));
+    expect(served.stderr).toEqual(answer.stderr === '' ? '' : expect.stringContaining(answer.stderr));
 
     install.update(...EVERY_AGENT);
     expect(await w.ok(install.bin, 'uninstall')).toBe('uninstalled\n');
     await workersEnded();
+    /** No file of another agent names our program, and no settings file holds an entry. Empty lists can stay. */
+    const expectNoEntry = (): void => {
+      expect(ours()).toEqual([]);
+      for (const name of ENTRY_FILES) expect([name, read(name).includes(NAMES.mcpServer)]).toEqual([name, false]);
+      expect([read('.codex/config.toml'), read('.pi/agent/mcp.json')])
+        .toEqual([OWN_SETTINGS['.codex/config.toml'], OWN_SETTINGS['.pi/agent/mcp.json']]);
+      expect(JSON.parse(read('.gemini/settings.json'))).toEqual(
+        { theme: 'invented', mcpServers: {}, hooks: { SessionStart: [] } });
+    };
+    expectNoEntry();
     install.old(version);
     await w.ok(install.bin, 'init');
     w.write(1, 'sigma question after the way back');
     await w.capture(install.bin, 1);
 
-    // No file of another agent names our program, and no settings file holds an entry. Empty lists can stay.
-    expect(ours()).toEqual([]);
-    for (const name of ENTRY_FILES) expect([name, read(name).includes(NAMES.mcpServer)]).toEqual([name, false]);
-    expect([read('.codex/config.toml'), read('.pi/agent/mcp.json')])
-      .toEqual([OWN_SETTINGS['.codex/config.toml'], OWN_SETTINGS['.pi/agent/mcp.json']]);
-    expect(JSON.parse(read('.gemini/settings.json'))).toEqual(
-      { theme: 'invented', mcpServers: {}, hooks: { SessionStart: [] } });
+    if (EXPECTED[version].setsUpAgents) expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
+    else expectNoEntry();
     expect(await w.ok(install.bin, 'recall', 'search', 'sigma')).toContain('sigma question after the way back');
     // The session of the other agent stays readable, and its side file stays.
     expect(await w.ok(install.bin, 'recall', 'search', 'gamma')).toContain(codex.slice(0, 8));
@@ -777,5 +878,5 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
       hooks: { missing: [], foreign: [] }, recall: { mcp: 'registered' }, errorLog: { lines: 0 },
     });
     expect(damage(w)).toEqual([]);
-  }, 180_000);
+  }, 300_000);
 });

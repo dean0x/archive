@@ -14,7 +14,7 @@ import { itemId, sessionId } from './curation-store.js';
 import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 
-// A project, a launcher spy and two clocks for the tests of the loader and the hook handler. The archive is the real
+// A project, a launcher spy and a clock for the tests of the loader and the hook handler. The archive is the real
 // one, so the guard, the anchor read and the cursor read are the real ones.
 
 export const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
@@ -22,10 +22,9 @@ export const DELEGATION = 'When you delegate a task, copy the notes that touch i
 export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nlesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
-/** The four archive functions that the hook path may call, and no more. */
+/** The three archive functions that the hook path may call, and no more. */
 export const hookArchive: HookArchive = {
-  countSkippedStart: archive.countSkippedStart, currentCursor: archive.currentCursor, guardPath: archive.guardPath,
-  readAnchorSibling: archive.readAnchorSibling,
+  currentCursor: archive.currentCursor, guardPath: archive.guardPath, readAnchorSibling: archive.readAnchorSibling,
 };
 
 export type Outcome = Result<{ additionalContext?: string }>;
@@ -62,8 +61,8 @@ export interface CallOptions {
 export interface Rig {
   readonly project: TestProject;
   readonly launches: LaunchRequest[];
-  /** The two clocks of the handler. A test moves them. */
-  readonly time: { wallMs: number; monoMs: number };
+  /** The wall clock of the handler. A test moves it. */
+  readonly time: { wallMs: number };
   readonly deps: HookDeps;
   call(event: HookEvent, options?: CallOptions): Outcome;
 }
@@ -91,7 +90,7 @@ export function makeRig(options: RigOptions = {}): Rig {
   if (options.installed !== false) writeInstallRecord(project);
   if (options.store !== false) mkdirSync(project.curationDir, { recursive: true, mode: 0o700 });
   const launches: LaunchRequest[] = [];
-  const time = { wallMs: T0, monoMs: 1_000 };
+  const time = { wallMs: T0 };
   let suffix = 0;
   const deps: HookDeps = {
     archive: options.archive ?? hookArchive,
@@ -103,7 +102,6 @@ export function makeRig(options: RigOptions = {}): Rig {
     outside: options.outside ?? [homedir()],
     env: () => options.env ?? { PATH: '/usr/bin', HOME: homedir() },
     now: () => time.wallMs,
-    clock: () => time.monoMs,
     nameSuffix: () => (suffix += 1).toString(16).padStart(16, '0'),
   };
   const [handler] = createCurationHandlers(deps);

@@ -306,10 +306,11 @@ it('sets published to the highest header value before it gives a new value to an
   expect([header(SESSION).capture_seq, header(OTHER_SESSION).capture_seq]).toEqual([1, 2]);
   leaveOrphans(SESSION, 1, 2);
   expect(repair()).toMatchObject({ repaired: 1 });
-  expect(state().published).toBe(3);
-  expect(header(SESSION).capture_seq).toBe(3);
+  // The repaired header takes the number of a raise of its own, after the raise for the header above published.
+  expect(state().published).toBe(4);
+  expect(header(SESSION).capture_seq).toBe(4);
   expect(header(OTHER_SESSION).capture_seq).toBe(2);
-  expect(unwrap(listSessions(p, {})).sessions.map(s => s.capture_seq)).toEqual([2, 3]);
+  expect(unwrap(listSessions(p, {})).sessions.map(s => s.capture_seq)).toEqual([2, 4]);
 });
 
 it('keeps published when no header holds a higher value', () => {

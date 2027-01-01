@@ -430,6 +430,36 @@ describe('TP-69 the bootstrap takes the ten newest live sessions and freezes the
   });
 });
 
+describe('the first run while two sessions of the archive share a number', () => {
+  it('ends as busy, stores no position and sets no back-off, and the next run bootstraps', async () => {
+    let shared = true;
+    const rig = createRig({ archive: {
+      listRecentSessions: (p, options) => {
+        const recent = archive.listRecentSessions(p, options);
+        return recent.ok && shared ? ok({ ...recent.value, sharedNumber: true as const }) : recent;
+      },
+    } });
+    const ids = rig.seed(12, 1);
+    rig.script(answer(() => []));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'failed', reason: 'LOCK_BUSY', parked: false });
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot(ids).header).toEqual({ position: 0, upper: null });
+    expect(rows(rig, 'SELECT * FROM cursors')).toEqual([]);
+    expect(rows(rig, 'SELECT * FROM session_scan')).toEqual([]);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+
+    shared = false;
+    rig.advance(STAMP_WINDOW);
+    await rig.go();
+
+    expect(new Set(sentSessions(rig.requests[0]!))).toEqual(new Set(ids.slice(2)));
+    expect(rig.snapshot().header).toEqual({ position: 12, upper: 12 });
+  });
+});
+
 describe('TP-72 a stale claim is taken over after 900 seconds and a zero-delta reply commits valid positions', () => {
   it('leaves a live claim alone and takes the claim over when its heartbeat is 900 seconds old', async () => {
     const rig = createRig();
@@ -3165,8 +3195,7 @@ describe('a project with only Claude Code', () => {
     await oneRun();
 
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract', 'review']);
-    // Each run also ends the count of the starts that hooks dropped.
-    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, removeSkippedStarts: 1, sessionOrigins: 1 };
+    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, sessionOrigins: 1 };
     expect(runs).toEqual([
       // A run reads the two records before the model step, and a run with a call reads them again for it.
       { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },

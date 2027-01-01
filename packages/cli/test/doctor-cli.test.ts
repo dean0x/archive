@@ -41,10 +41,18 @@ it('prints the note about hook events as a line', async () => {
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
 });
 
-it('prints the note about skipped starts as a line', async () => {
-  const note = 'Invented line about skipped starts.';
+it('prints the note about sessions that share a number as a line', async () => {
+  const note = 'Invented line about two sessions with one number.';
 
-  const result = await doctorWith({ setup: 'ok', skippedStartsNote: note });
+  const result = await doctorWith({ setup: 'ok', sharedNumberNote: note });
+
+  expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
+});
+
+it('prints the note about a session that waits as a line', async () => {
+  const note = 'Invented line about a session that waits.';
+
+  const result = await doctorWith({ setup: 'ok', waitingNote: note });
 
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
 });

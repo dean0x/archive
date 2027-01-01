@@ -10,6 +10,7 @@ import type {
   AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInOptions, LetInReport, MatchReport, RerunReport,
   ReindexReport,
 } from './maintenance.js';
+import { quietImport } from './quiet-load.js';
 import type { ReaderWaitChoice } from './recall/reader-wait.js';
 
 type Engine = typeof import('./recall/engine.js');
@@ -17,27 +18,7 @@ type Maintenance = typeof import('./maintenance.js');
 type Feedback = typeof import('./store/feedback.js');
 type SecretScan = (text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>;
 
-/** Node prints this one notice when `node:sqlite` loads. The notice is no news to the user of a recall command. */
-function isSqliteNotice(warning: unknown, rest: readonly unknown[]): boolean {
-  return typeof warning === 'string' && warning.startsWith('SQLite ') && rest[0] === 'ExperimentalWarning';
-}
-
-/** Run an import that loads SQLite, with that one notice hidden. A failed load is a result, never a throw. */
-async function quietImport<T>(load: () => Promise<T>): Promise<Result<T>> {
-  const emit = process.emitWarning;
-  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
-    if (!isSqliteNotice(warning, rest)) Reflect.apply(emit, process, [warning, ...rest]);
-  }) as typeof process.emitWarning;
-  try {
-    return ok(await load());
-  } catch {
-    return err('INTERNAL');
-  } finally {
-    process.emitWarning = emit;
-  }
-}
-
-// One load per process, so that the notice filter is set once and put back once.
+// One load per process.
 let engine: Promise<Result<Engine>> | undefined;
 let maintenance: Promise<Result<Maintenance>> | undefined;
 

@@ -57,8 +57,6 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
       listDeletions: scripted('listDeletions', script.listDeletions),
       resolveCitation: scripted('resolveCitation', script.resolveCitation),
       appendFeedback: async (p, e) => appendFeedback(p, e),
-      countSkippedStart: scripted('countSkippedStart', script.countSkippedStart),
-      removeSkippedStarts: scripted('removeSkippedStarts', script.removeSkippedStarts),
       scanSecrets: scripted('scanSecrets', script.scanSecrets),
       writeAnchorSibling: scripted('writeAnchorSibling', script.writeAnchorSibling),
       readAnchorSibling: scripted('readAnchorSibling', script.readAnchorSibling),

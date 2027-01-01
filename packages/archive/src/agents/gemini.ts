@@ -5,12 +5,12 @@ import type { AgentKey, Result } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
-import { readSideJson } from './files.js';
+import { fileChunks, readSideJson } from './files.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
 import {
-  baseRow, callRows, isListedAddress, mediaRows, parsedLine, placeOf, resultRows, textOf, undoneRow, unknownRow,
+  baseRow, callRows, isListedAddress, mediaRows, parsedLine, resultRows, textOf, undoneRow, unknownRow,
   withoutBlock, withoutListedFiles,
 } from './rows.js';
 import type { RowLine } from './rows.js';
@@ -57,8 +57,10 @@ export interface GeminiOptions {
   readonly file: string;
   /** The HMAC key from `state.json`, as bytes. */
   readonly key: Buffer;
-  /** The most source bytes of one chunk. A test passes less. */
+  /** The most source bytes of one batch. A test passes less. */
   readonly maxBytes?: number;
+  /** The most source bytes of one chunk. A test passes less. */
+  readonly sliceBytes?: number;
 }
 
 /** What the header of a file and the project map say. */
@@ -444,10 +446,9 @@ const timeOf = (record: Fields | undefined): RowLine['time'] => {
   return at === undefined ? null : { at, exact: true };
 };
 
-function reader(session: GeminiSession, file: LineFile, plan: Plan, maxBytes: number): FormRead {
+function reader(session: GeminiSession, lines: LineFile, plan: Plan, options: GeminiOptions): FormRead {
   const replay = createReplay(session);
   const given = new Set<string>();
-  let place: ReturnType<typeof placeOf> | undefined;
   let count = 0;
   let rows = 0;
   /** The position of the first row of the messages that are taken back and still go on. */
@@ -480,24 +481,23 @@ function reader(session: GeminiSession, file: LineFile, plan: Plan, maxBytes: nu
     }
   };
 
-  const next = (): Result<FormChunk> => {
-    const out: FormRow[] = [];
-    let ended = false;
-    const read = file.read(place, maxBytes, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok((line: SourceLine) => {
+  const chunks = fileChunks(
+    [{ file: { path: options.file, name: 'main' }, lines, previous: undefined }], options.maxBytes ?? MAX_BATCH_BYTES,
+    (_opened, _first, out) => line => {
       // Lines that were added after the first pass wait for the next read.
-      if (line.start >= plan.end) {
-        ended = true;
-        return ok(false);
-      }
+      if (line.start >= plan.end) return ok(false);
       take(line, out);
       return ok(true);
-    })));
-    if (!read.ok) return read;
-    const { offsets, oversize, complete } = read.value;
-    place = placeOf(offsets);
-    const done = complete || ended;
-    if (done) close(out);
-    return ok({ rows: out, files: { main: place }, oversize, done });
+    },
+    options.sliceBytes,
+  );
+  /** The last chunk also gives the mark of the messages that are still taken back. */
+  const next = (): Result<FormChunk> => {
+    const chunk = chunks();
+    if (!chunk.ok || !chunk.value.done) return chunk;
+    const last: FormRow[] = [];
+    close(last);
+    return ok({ ...chunk.value, rows: [...chunk.value.rows, ...last] });
   };
   return { fromStart: true, next };
 }
@@ -517,7 +517,7 @@ export function geminiSource(options: GeminiOptions): Result<FormSource> {
   const open = (): Result<FormRead> => {
     const file = openLineFile(options.file, options.key, 'main');
     const plan = planOf(header.value, file);
-    return plan.ok ? ok(reader(header.value, file, plan.value, options.maxBytes ?? MAX_BATCH_BYTES)) : plan;
+    return plan.ok ? ok(reader(header.value, file, plan.value, options)) : plan;
   };
   return ok({ session, reader: GEMINI_READER, open });
 }

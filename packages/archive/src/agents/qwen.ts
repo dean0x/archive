@@ -56,8 +56,10 @@ export interface QwenOptions {
   readonly file: string;
   /** The HMAC key from `state.json`, as bytes. */
   readonly key: Buffer;
-  /** The most source bytes of one chunk. A test passes less. */
+  /** The most source bytes of one batch. A test passes less. */
   readonly maxBytes?: number;
+  /** The most source bytes of one chunk of a read from the start. A test passes less. */
+  readonly sliceBytes?: number;
 }
 
 /** What the first record of a file says. */

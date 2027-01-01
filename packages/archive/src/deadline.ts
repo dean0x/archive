@@ -28,9 +28,14 @@ export class Deadline {
   }
 
   expired(): Result<boolean> {
+    return this.past(this.durationMs);
+  }
+
+  /** True once `ms` of the duration are over. */
+  past(ms: number): Result<boolean> {
     try {
       const elapsed = this.clock() - this.startMs;
-      return Number.isFinite(elapsed) && elapsed >= 0 ? ok(elapsed >= this.durationMs) : err('IO_ERROR');
+      return Number.isFinite(elapsed) && elapsed >= 0 ? ok(elapsed >= ms) : err('IO_ERROR');
     } catch {
       return err('IO_ERROR');
     }

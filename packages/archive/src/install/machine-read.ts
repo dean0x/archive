@@ -42,7 +42,7 @@ const ABSENT: Result<MachineRead> = ok(Object.freeze({ state: 'absent' }));
 export function readAt({ folder, path }: MachinePlace, stat?: PathStat): Result<MachineRead> {
   for (const [target, kind] of [[folder, 'directory'], [path, 'file']] as const) {
     const found = inspectPrivate(target, kind, stat);
-    if (!found.ok) return UNSAFE;
+    if (!found.ok) return found.error.code === 'CONCURRENT_CHANGE' ? found : UNSAFE;
     if (found.value === undefined) return ABSENT;
   }
   const bytes = readPrivate(path, MACHINE_FILE_MAX_BYTES);

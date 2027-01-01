@@ -143,6 +143,18 @@ it('raises the record generation by one and creates the state when it is absent'
   expect(unwrap(readState(p))).toEqual({ ...created, gen_record: 2 });
 });
 
+it('raises the record generation by the count, above published too, and gives the new value', () => {
+  unwrap(writeFixtureState(p, fixtureState({ published: 7, gen_record: 3 })));
+  expect(raiseRecordGeneration(p, 2)).toEqual(ok(9));
+  expect(raiseRecordGeneration(p)).toEqual(ok(10));
+  expect(unwrap(readState(p))).toEqual(fixtureState({ published: 7, gen_record: 10 }));
+});
+
+it('refuses a count of raises that is not a whole number of at least 1', () => {
+  for (const count of [0, -1, 1.5, Number.NaN]) expect(raiseRecordGeneration(p, count)).toEqual(err('BAD_INPUT'));
+  expect(readState(p)).toEqual(err('NOT_FOUND'));
+});
+
 it('never lowers published and keeps the other fields', () => {
   unwrap(writeFixtureState(p, fixtureState({ published: 7, gen_record: 3 })));
   unwrap(publishCapture(p, 5));

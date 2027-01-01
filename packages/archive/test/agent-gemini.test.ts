@@ -3,12 +3,15 @@ import {
   appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { parseAgentKey } from '@internal/contract';
+import { err, ok, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import { batchesOf } from '../../../tests/helpers/form-batches.js';
+import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
+import type { SplitStep } from '../../../tests/helpers/split-call.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
 import { geminiSource, readGeminiSession } from '../src/agents/gemini.js';
@@ -24,6 +27,7 @@ import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
+import { readSource } from '../src/store/sources.js';
 import { readState } from '../src/store/state.js';
 
 const GEMINI = unwrap(parseAgentKey('gemini-cli'));
@@ -132,6 +136,9 @@ const told = (rows: readonly FormRow[]): string[] => rows.map(value => [
 const idOf = (native = SESSION): SessionId => unwrap(sessionIdFor('reader', GEMINI, native));
 const events = (native = SESSION): readonly ArchiveEvent[] => storedEvents(p, idOf(native));
 const texts = (native = SESSION): string[] => events(native).map(value => value.text);
+/** The texts of all stored events: `events` gives at most 1,000 of them. */
+const allTexts = (): string[] => eventsFileText(p, idOf()).split('\n').slice(0, -1)
+  .map(line => (JSON.parse(line) as ArchiveEvent).text);
 const paths = (native = SESSION) => unwrap(pathsForHeader(unwrap(findHeader(p, idOf(native)))));
 
 function side(native = SESSION): SideFile {
@@ -369,16 +376,82 @@ describe('the changes of a message', () => {
     expect(texts()).toEqual(['Invented one.', 'Invented two.']);
   });
 
-  it('leaves the lines that are added during a read to the next read', () => {
-    const rows = [header(), user('m1', 'Invented one.')];
-    const path = write(rows);
-    const opened = unwrap(source(path).open(undefined));
-    appendFileSync(path, text([user('m2', 'Invented two.')]));
-    const chunk = unwrap(opened.next());
+  it.each([['one chunk', {}], ['one line in each chunk', { sliceBytes: 1 }]])(
+    'leaves the lines that are added during a read to the next read, with %s', (_name, over) => {
+      const rows = [header(), user('m1', 'Invented one.')];
+      const path = write(rows);
+      const opened = unwrap(source(path, over).open(undefined));
+      appendFileSync(path, text([user('m2', 'Invented two.')]));
 
-    // The stored place ends where the first pass ended, not at the end of the file.
-    expect([chunk.done, chunk.rows.length, chunk.files['main']?.offset]).toEqual([true, 1, Buffer.byteLength(text(rows))]);
-    expect(read(source(path)).rows).toHaveLength(2);
+      const { batches } = batchesOf(opened);
+
+      // The stored place ends where the first pass ended, not at the end of the file.
+      expect([batches.flatMap(batch => batch.rows).length, batches.at(-1)?.files['main']?.offset])
+        .toEqual([1, Buffer.byteLength(text(rows))]);
+      expect(read(source(path)).rows).toHaveLength(2);
+    });
+
+  /** Two rewinds, the second one at the end of the file, and a line that is too long. */
+  const rewoundTwice = (): Raw[] => [
+    header(), user('m1', 'Invented one.'), gemini('m2', 'Invented answer one.'), user('m3', 'Invented two.'),
+    gemini('m4', 'Invented answer two.'), rewind('m3'), user('m5', 'x'.repeat(8 * 1024 * 1024)), user('m6', 'Invented three.'),
+    gemini('m7', 'Invented answer three.'), user('m8', 'Invented four.'), gemini('m9', 'Invented answer four.'), rewind('m8'),
+  ];
+
+  it('gives the same batches of rows and places for each slice size', () => {
+    const path = write(rewoundTwice());
+    const sliced = (sliceBytes: number) => batchesOf(unwrap(source(path, { maxBytes: 300, sliceBytes }).open(undefined)));
+    const whole = sliced(300);
+
+    for (const slice of [1, 100, 200]) {
+      expect(JSON.stringify(sliced(slice).batches) === JSON.stringify(whole.batches), `slice of ${slice}`).toBe(true);
+    }
+    expect(sliced(1).chunks).toBeGreaterThan(whole.chunks);
+    expect([whole.batches.length > 2, whole.batches.reduce((sum, batch) => sum + batch.oversize, 0)]).toEqual([true, 1]);
+    // The last mark of a taken back message comes with the last chunk.
+    expect(sliced(1).batches.flatMap(batch => batch.rows).map(row => row.type)).toEqual(
+      ['prompt', 'answer', 'prompt', 'answer', 'undone', 'prompt', 'answer', 'prompt', 'answer', 'undone'],
+    );
+  });
+
+  it('writes no file when a stored session is read again with one line in each chunk', async () => {
+    const path = write(rewoundTwice());
+    await ingest(path);
+    const before = storedFiles(p, idOf());
+
+    const again = await ingest(path, { sliceBytes: 1 });
+
+    expect([again.added, writtenSince(p, idOf(), before)]).toEqual([0, []]);
+    expect(marked().undone).toEqual(['Invented two.', 'Invented answer two.', 'Invented four.', 'Invented answer four.']);
+  });
+
+  it('gets the missing rows after a stop between two chunks, and stores no row two times', async () => {
+    const prompts = Array.from({ length: 1_200 }, (_, n) => `Invented prompt ${n}.`);
+    const messages = prompts.map((said, n) => user(`m${n}`, said));
+    // The messages 1,095 to 1,149 are taken back.
+    const rows = [header(), ...messages.slice(0, 1_150), rewind('m1095'), ...messages.slice(1_150)];
+    const path = write(rows);
+    // The first chunk ends after 1,100 messages: it has more rows than one write takes.
+    const made = source(path, { sliceBytes: Buffer.byteLength(text(rows.slice(0, 1_101))) });
+    let part = 0;
+    const stopped = await ingestSession(p, {
+      ...made,
+      open: from => {
+        const opened = made.open(from);
+        if (!opened.ok) return opened;
+        return ok({ ...opened.value, next: () => ((part += 1) === 2 ? err('IO_ERROR') : opened.value.next()) });
+      },
+    }, { runner: linearRunner });
+    expect(stopped).toEqual(err('IO_ERROR'));
+    const before = allTexts().length;
+    expect(before > 0 && before < 1_100, 'only rows of the first chunk are stored').toBe(true);
+
+    expect((await ingest(path, { sliceBytes: 1_000 })).added).toBe(1_200 - before);
+
+    expect(allTexts().join() === prompts.join(), 'each row one time, in order').toBe(true);
+    expect(side().undone).toEqual([[1_096, 1_150]]);
+    expect(unwrap(readSource(p, paths()))?.files['main']).toMatchObject({ offset: Buffer.byteLength(text(rows)), last_seq: 1_200 });
+    expect((await ingest(path)).added).toBe(0);
   });
 
   it('marks all messages when a rewind names one that it does not have', async () => {
@@ -656,5 +729,20 @@ describe('the list of the Gemini CLI sessions', () => {
     expect(listed().sessions).toEqual([]);
     expect(geminiSource({ file: join(chats(), 'session-linked.jsonl'), key: key() }))
       .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+});
+
+describe('a call and its result in two slices', () => {
+  const row = (step: SplitStep, n: number): Raw => {
+    const id = `m${n}`;
+    if (step.kind === 'say') return user(id, step.text);
+    if (step.kind === 'call') return gemini(id, '', { toolCalls: [toolCall(step.id, 'read_file', { file_path: step.path })] });
+    return returned(id, step.id, 'read_file', step.output);
+  };
+
+  it.each(SPLIT_CASES)('keeps no listed text and no masked value with %i prompts between and slices of %i bytes', async (between, slice) => {
+    const file = write([header(), ...splitSteps(between).map(row)]);
+
+    expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
   });
 });

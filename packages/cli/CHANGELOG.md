@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+This version repairs a fault that could stop the archive of a project after an interrupted write. An update needs no other step: the stored files keep their form.
+
+**How you see the fault**
+
+- `archive add`, `archive forget`, `archive reindex` and `archive redact --rerun` print `IO_ERROR` at each try, new sessions are not stored, and no new lessons come. `archive recall` still finds the older sessions.
+- After the update, `archive doctor` names the sessions. The next prompt that Archive stores repairs the store. No stored text is lost.
+- Stop the sessions of your agents once after the update. A background process of an older version that still runs can cause the fault again until it ends. The next start of the new version then repairs it.
+
+### Changed
+
+- The first import of the sessions of other agents is more than two times as fast: 51 seconds in our test with 1,000 Codex sessions, against 145 before.
+- A new prompt in a very large session of another agent is stored faster: 0.7 seconds in our test with a session of 1 GB, against 1.3 before.
+- `archive doctor` says in one line when two sessions share a number in the store.
+- `archive doctor` names a session that still waits after three busy writes.
+- `archive doctor` no longer has a line on skipped starts of the lesson worker.
+
+### Fixed
+
+- After an interrupted write, two sessions could get the same number in the store. The archive could then no longer store, forget or list the sessions of the project. Each session now gets a number of its own, and a store with this fault is repaired.
+- `archive doctor` and `archive uninstall` no longer print a warning of Node about SQLite.
+- In a rare case, `archive init` or `archive uninstall` refused a file of Archive that another process replaced at that moment. They now look again.
+- In a rare case, `archive add` stopped with "The project changed during the operation" while another process wrote to the store. It now reads the new file.
+- On a slow computer, the lessons could start late or not at all. Now each hook that asks for them starts them.
+
 ## [0.3.0] - 2026-12-31
 
 Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. It reads the sessions of your project that these agents keep on your computer, so one search finds the work of all of them. Each of these agents can search the history of the project, and it gets the lessons of the project: Qwen Code and Gemini CLI at the start of a session, Codex, Pi and Kimi Code with their first search. Gemini CLI gets none while an editor controls it. Only Claude Code writes the lessons. To write them, it now also gets excerpts of the sessions of the other agents. If you use only Codex, you get history and search, but no new lessons yet.

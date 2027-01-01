@@ -177,7 +177,7 @@ function forgetLocked(
 
   const publishing = timeLeft(deadline);
   if (!publishing.ok) return publishing;
-  const published = publishLocked(p, staged, { ...sample, gen_record: sample.gen_record + 1 }, {
+  const published = publishLocked(p, staged, { ...sample, gen_record: raised.value }, {
     ...(options.onStep === undefined ? {} : { onStep: options.onStep }),
   });
   return published.ok ? ok({ tombstoned: tombstoned.value, generation: published.value }) : published;

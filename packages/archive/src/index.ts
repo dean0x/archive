@@ -9,7 +9,7 @@ export { sessionOrigins } from './agents/origin.js';
 export type { SessionOrigin } from './agents/origin.js';
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, isManagedProject, recheckProject, resolveHookProject, standaloneWorkerProject } from './project.js';
-export { countHookMiss, countSkippedStart, removeSkippedStarts } from './hook-misses.js';
+export { countHookMiss } from './hook-misses.js';
 export { checkSessionPath } from './hook-source.js';
 export type { SessionPath } from './hook-source.js';
 export { hasConsentMark, readConsent, writeConsentMark } from './capture/consent.js';

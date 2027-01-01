@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AGENT_TABLE } from '../packages/archive/src/agents/table.js';
+import { probesReport } from '../scripts/probes-check.ts';
 import {
-  isProven, parseResults, readResults, recordProof, startProof, tableMismatches,
+  codeDrift, isProven, parseResults, readerCode, readResults, recordProof, startProof, tableMismatches,
 } from './helpers/probe-results.js';
 import type { AgentClaim, ProofEntry, TaskLike } from './helpers/probe-results.js';
 
@@ -75,6 +77,172 @@ describe('the comparison of the table and the results', () => {
   });
 });
 
+/** An invented source folder. The reader of Codex reaches each file but the reader of Pi. */
+const SOURCES: Readonly<Record<string, string>> = {
+  'agents/codex.ts': [
+    "// import { none } from './absent.js';",
+    "import { sep } from 'node:path';",
+    "import { err } from '@internal/contract';",
+    "import { row } from './rows.js';",
+    "import type { Line } from '../parser/lines.js';",
+    "export * from './more.js';", '',
+  ].join('\n'),
+  'agents/rows.ts': "import { deep } from '../deep.js';\nexport const row = deep;\n",
+  'agents/more.ts': 'export const more = 1;\n',
+  'agents/pi.ts': "import { row } from './rows.js';\n",
+  'parser/lines.ts': 'export type Line = string;\n',
+  // A cycle back to a file that the walk has seen.
+  'deep.ts': "import type { row } from './agents/rows.js';\nexport const deep = 1;\n",
+};
+
+function writeSources(folder: string, files: Readonly<Record<string, string>>): string {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(folder, name)), { recursive: true });
+    writeFileSync(join(folder, name), text);
+  }
+  return folder;
+}
+
+describe('the reader code of a pass', () => {
+  let folder = '';
+  let src = '';
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'archive-code-'));
+    src = writeSources(join(folder, 'src'), SOURCES);
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  const change = (name: string, text: string) => writeSources(src, { [name]: text });
+
+  it.each(['agents/codex.ts', 'agents/rows.ts', 'agents/more.ts', 'parser/lines.ts', 'deep.ts'])(
+    'gives another digest after a changed byte in %s', name => {
+      const before = readerCode('codex', src);
+
+      change(name, `${SOURCES[name]} `);
+
+      expect(before).toMatch(/^[0-9a-f]{64}$/u);
+      expect(readerCode('codex', src)).not.toBe(before);
+    });
+
+  it('gives the same digest after a change in a module that the reader does not reach', () => {
+    const before = readerCode('codex', src);
+
+    change('agents/pi.ts', 'export const changed = 2;\n');
+
+    expect(readerCode('codex', src)).toBe(before);
+  });
+
+  it('gives the same digest in another folder, and with CRLF line ends', () => {
+    const other = writeSources(join(folder, 'other'),
+      Object.fromEntries(Object.entries(SOURCES).map(([name, text]) => [name, text.replaceAll('\n', '\r\n')])));
+
+    expect(readerCode('codex', other)).toBe(readerCode('codex', src));
+  });
+
+  it('gives another digest when a module moves, with the same texts', () => {
+    const before = readerCode('codex', src);
+
+    change('agents/moved.ts', SOURCES['agents/more.ts']!);
+    change('agents/codex.ts', SOURCES['agents/codex.ts']!.replace('./more.js', './moved.js'));
+    const moved = readerCode('codex', src);
+    change('agents/codex.ts', SOURCES['agents/codex.ts']!);
+
+    expect(moved).not.toBe(before);
+    expect(readerCode('codex', src)).toBe(before);
+  });
+
+  it.each(['./absent.js', '../../outside.js'])('fails for the import %s that it can not resolve', specifier => {
+    writeSources(folder, { 'outside.ts': 'export const outside = 1;\n' });
+
+    change('agents/more.ts', `import '${specifier}';\n`);
+
+    expect(() => readerCode('codex', src)).toThrow(`cannot resolve the import '${specifier}' of agents/more.ts`);
+  });
+
+  it('fails for a walk over its bound of modules', () => {
+    const chain = Array.from({ length: 600 }, (_, at) => [`chain/m${at}.ts`, `import './m${at + 1}.js';\n`]);
+    writeSources(src, { ...Object.fromEntries(chain), 'chain/m600.ts': '' });
+
+    change('agents/more.ts', "import '../chain/m0.js';\n");
+
+    expect(() => readerCode('codex', src)).toThrow('more than 500 modules');
+  });
+
+  it('fails for an agent with no reader', () => {
+    expect(() => readerCode('opencode', src)).toThrow('opencode has no reader module');
+  });
+
+  it('reads the code of each active agent with a probe', () => {
+    const probed = AGENT_TABLE.filter(row => row.active && row.key !== 'claude-code');
+
+    expect(probed.length).toBeGreaterThan(0);
+    for (const { key } of probed) expect(readerCode(key)).toMatch(/^[0-9a-f]{64}$/u);
+  });
+
+  it('names the code that the run loaded, not an edit during the run', () => {
+    const path = join(folder, 'results.json');
+    const atStart = readerCode('codex', src);
+
+    startProof([READS], WRITE, path, src);
+    expect(readResults(path)[0]?.code).toBe(atStart);
+    change('agents/codex.ts', 'export const changed = 2;\n');
+    recordProof([READS], fileOf(...passed(READ_TESTS)), WRITE, path, src);
+
+    expect(readResults(path)[0]?.code).toBe(atStart);
+  });
+
+  const five = { form: 'pass', typed: 'pass', change: 'pass', wake: 'pass', wayOut: 'pass' } as const;
+  const pass = (agent: ProofEntry['agent'], code?: string): ProofEntry => ({
+    agent, version: '1.2.3', date: '2030-01-02', archive: '0.3.0', signedIn: false, checks: five,
+    ...(code === undefined ? {} : { code }),
+  });
+
+  it('lists the passes of another code, and the passes with no digest', () => {
+    const results = [
+      pass('codex', 'a'.repeat(64)), pass('pi', 'b'.repeat(64)), pass('kimi-code'),
+      { ...pass('qwen-code', 'b'.repeat(64)), checks: { ...five, wake: 'fail' as const } },
+      { ...pass('gemini-cli'), checks: { ...five, wake: 'fail' as const } },
+    ];
+
+    expect(codeDrift(results, () => 'a'.repeat(64))).toEqual({ changed: ['pi'], unnamed: ['kimi-code'] });
+  });
+});
+
+describe('the check of the probes before a release', () => {
+  const table = [{ key: 'codex', active: true }, { key: 'pi', active: false }] as const;
+  const CHANGED = 'Reader code changed after the pass:';
+  const UNNAMED = 'Pass with no reader code, so a change of the reader does not show:';
+
+  it('prints both lists, and ends with 1 for a changed reader of an active agent', () => {
+    expect(probesReport(table, { changed: ['codex', 'pi'], unnamed: ['kimi-code'] })).toEqual({
+      lines: [`${CHANGED} codex (active), pi (not active).`, `${UNNAMED} kimi-code (not active).`], exitCode: 1,
+    });
+  });
+
+  it.each([
+    ['nothing to report', { changed: [], unnamed: [] }],
+    ['a changed reader of an inactive agent', { changed: ['pi'], unnamed: [] }],
+    ['an active agent with no digest', { changed: [], unnamed: ['codex'] }],
+  ] as const)('ends with 0 for %s', (_name, drift) => {
+    expect(probesReport(table, drift).exitCode).toBe(0);
+  });
+
+  it('says none for an empty list', () => {
+    expect(probesReport(table, { changed: [], unnamed: [] }).lines).toEqual([`${CHANGED} none.`, `${UNNAMED} none.`]);
+  });
+
+  // The results of the repository can say 0 or 1. This run shows that Node runs the script from the sources.
+  it('runs from the sources', () => {
+    const run = spawnSync(process.execPath, ['scripts/probes-check.ts'], {
+      cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL',
+    });
+
+    expect(run.signal).toBe(null);
+    expect([0, 1]).toContain(run.status);
+    expect(run.stdout.split('\n').map(line => line.split(':')[0])).toEqual([CHANGED.slice(0, -1), UNNAMED.slice(0, -1), '']);
+  }, 90_000);
+});
+
 describe('the hook of the runner', () => {
   const folder = mkdtempSync(join(tmpdir(), 'archive-results-hook-'));
   const path = join(folder, 'results.json');
@@ -113,7 +281,8 @@ describe('the results of the probes', () => {
     expect(readResults(path)).toEqual([{
       agent: 'codex', version: '1.2.3', date: new Date().toISOString().slice(0, 10),
       archive: (JSON.parse(readFileSync(new URL('../packages/cli/package.json', import.meta.url), 'utf8')) as { version: string }).version,
-      signedIn: false, checks: { form: 'pass', typed: 'pass', change: 'pass', wake: 'pass', wayOut: 'pass' },
+      signedIn: false, code: readerCode('codex'),
+      checks: { form: 'pass', typed: 'pass', change: 'pass', wake: 'pass', wayOut: 'pass' },
     }]);
     expect(isProven(readResults(path)[0])).toBe(true);
   });
@@ -193,8 +362,12 @@ describe('the results of the probes', () => {
     expect(checks()).toEqual([NONE]);
   }, 90_000);
 
-  it.each([{ version: '1.2.2' }, { date: '2020-01-01' }, { archive: '0.0.1' }])(
-    'drops an older entry of the agent with %j, and keeps the entry of another agent', older => {
+  it.each([
+    ['another version', { version: '1.2.2' }], ['another day', { date: '2020-01-01' }],
+    ['another version of our package', { archive: '0.0.1' }], ['another reader code', { code: '0'.repeat(64) }],
+    ['no reader code', { code: undefined }],
+  ])(
+    'drops an older entry of the agent with %s, and keeps the entry of another agent', (_name, older) => {
       recordProof([SERVES], fileOf(...passed(SERVE_TESTS)), WRITE, path);
       const [present] = readResults(path);
       const other = { ...present!, ...older, agent: 'pi' as const };
@@ -226,8 +399,20 @@ describe('the results of the probes', () => {
     ['another field', [{ ...good, path: '/invented/home' }]],
     ['a version that is a path', [{ ...good, version: '/invented/home' }]],
     ['two entries of one agent', [good, good]],
+    ['a short digest', [{ ...good, code: 'a'.repeat(63) }]],
+    ['a long digest', [{ ...good, code: 'a'.repeat(65) }]],
+    ['a digest in upper case', [{ ...good, code: 'A'.repeat(64) }]],
+    ['a digest that is a path', [{ ...good, code: '/invented/home' }]],
+    ['a digest that is not a string', [{ ...good, code: null }]],
+    ['a digest and another field', [{ ...good, code: 'a'.repeat(64), path: '/invented/home' }]],
   ])('refuses a results file with %s', (_name, value) => {
     expect(() => parseResults(JSON.stringify(value))).toThrow('results.json');
     expect(parseResults(JSON.stringify([good]))).toEqual([good]);
+  });
+
+  it('accepts an entry with a digest', () => {
+    const named = { ...good, code: '0123456789abcdef'.repeat(4) };
+
+    expect(parseResults(JSON.stringify([named]))).toEqual([named]);
   });
 });

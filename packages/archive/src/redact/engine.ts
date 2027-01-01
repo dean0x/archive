@@ -1,5 +1,7 @@
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { createKeywordPass } from './keywords.js';
+import type { KeywordSearch } from './keywords.js';
 import { compileGitleaksRule, LINEAR_GITLEAKS_RULES, selectSecretSpan } from './rules.js';
 import type { GitleaksRule } from './rules.js';
 
@@ -13,6 +15,20 @@ const MARKER = /\[(?:REDACTED|DROPPED):[a-z0-9-]{1,100}\]/g;
 const EDGE_DELIMITER = /[\s"'`{}\[\],;]/;
 const HEADER = /\b(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)["']?:[ \t]*|\b(?:bearer|basic)[ \t]+/gi;
 const ASSIGNMENT_NAMES = ['secret', 'token', 'password', 'passwd', 'api_key', 'apikey', 'private_key', 'credential', 'auth'];
+/** The words that call for each step of `collect` that is no rule. One pass searches them with the rule keywords. */
+const STEP_WORDS = [
+  ['-----begin '],
+  ['authorization', 'x-api-key', 'cookie', 'bearer', 'basic'],
+  ['=', ':', 'key', ...ASSIGNMENT_NAMES],
+  ['://'],
+  ['eyj'],
+];
+/** Positions in `STEP_WORDS`. The keyword list of each rule follows them. */
+const KEY_BLOCKS = 0;
+const HEADERS = 1;
+const ASSIGNMENTS = 2;
+const URLS = 3;
+const JWTS = 4;
 
 export interface SecretHit {
   readonly ruleId: string;
@@ -280,24 +296,29 @@ function jwts(text: string, hit: ReportHit): void {
 
 type SpanFinder = (text: string) => Result<readonly SecretHit[]>;
 
-export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<SpanFinder> {
-  const compiled: { readonly rule: GitleaksRule; readonly pattern: RegExp }[] = [];
+/** `search` is a parameter so that a test can compare the hits with those of a search by `includes`. */
+export function createSpanFinder(
+  extra: readonly GitleaksRule[] = [], search: KeywordSearch = createKeywordPass,
+): Result<SpanFinder> {
+  const compiled: { readonly rule: GitleaksRule; readonly pattern: RegExp; readonly list: number }[] = [];
   for (const rule of [...LINEAR_GITLEAKS_RULES, ...extra]) {
     if (rule.target !== 'text') continue;
     const pattern = compileGitleaksRule(rule);
     if (!pattern.ok) return pattern;
-    compiled.push({ rule, pattern: pattern.value });
+    compiled.push({ rule, pattern: pattern.value, list: STEP_WORDS.length + compiled.length });
   }
+  const keywords = search([...STEP_WORDS, ...compiled.map(({ rule }) => rule.keywords)]);
   function collect(text: string, lower: string, hit: ReportHit, compactJson: boolean): Result<void> {
-    if (!compactJson && lower.includes('-----begin ')) keyBlocks(text, hit);
-    if (['authorization', 'x-api-key', 'cookie', 'bearer', 'basic'].some(word => lower.includes(word))) headers(text, hit);
-    if (lower.includes('=') || lower.includes(':') || lower.includes('key') ||
-        ASSIGNMENT_NAMES.some(word => lower.includes(word))) assignments(text, hit);
-    if (lower.includes('://')) urls(text, hit);
-    if (lower.includes('eyj')) jwts(text, hit);
-    for (const { rule, pattern } of compiled) {
+    // The next search writes over `found`. No step below searches again.
+    const found = keywords(lower);
+    if (!compactJson && found[KEY_BLOCKS] === 1) keyBlocks(text, hit);
+    if (found[HEADERS] === 1) headers(text, hit);
+    if (found[ASSIGNMENTS] === 1) assignments(text, hit);
+    if (found[URLS] === 1) urls(text, hit);
+    if (found[JWTS] === 1) jwts(text, hit);
+    for (const { rule, pattern, list } of compiled) {
       if (compactJson && rule.id === 'private-key') continue;
-      if (!rule.keywords.some(word => lower.includes(word))) continue;
+      if (found[list] !== 1) continue;
       pattern.lastIndex = 0;
       for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
         const span = selectSecretSpan(match, rule.secretGroup);

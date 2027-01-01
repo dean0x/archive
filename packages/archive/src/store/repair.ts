@@ -10,7 +10,7 @@ import { listSessionFiles, scanAllHeaders, writeHeader } from './headers.js';
 import type { SessionFile } from './headers.js';
 import { readTail } from './jsonl.js';
 import { pathsForHeader, sessionMonthPath } from './paths.js';
-import { publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
+import { clearUnpublished, publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
 import { readTombstones } from './tombstones.js';
 import { LOCK_WAIT_MS, NO_INDEXER, lockOptions, runIndexer, timeLeft } from './writer.js';
 import type { CaptureOptions, Indexer } from './writer.js';
@@ -203,8 +203,9 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     raise: () => {
       if (raised) return ok(undefined);
       const done = raiseRecordGeneration(p);
-      raised = done.ok;
-      return done;
+      if (!done.ok) return done;
+      raised = true;
+      return ok(undefined);
     },
   };
 
@@ -243,18 +244,19 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
   const live = scanned.value.filter(header => !dead.has(header.session_id));
   const stateNow = readState(p);
   if (!stateNow.ok) return stateNow;
-  let published = stateNow.value.published;
-  // A crash between steps 5 and 6 left a header above published. Fix that first, so no new value repeats it.
+  // A crash between steps 5 and 6 left a header above published. Publish it, so readers list it.
   const highest = live.reduce((most, header) => Math.max(most, header.capture_seq), 0);
-  if (highest > published) {
+  if (highest > stateNow.value.published) {
     const raise = progress.raise();
     if (!raise.ok) return raise;
     const publish = publishCapture(p, highest);
     if (!publish.ok) return publish;
-    published = highest;
   }
+  clearUnpublished(p);
 
-  const headers = repairHeaders(p, live, published, deadline, progress);
+  const numbered = renumberShared(p, live, deadline);
+  if (!numbered.ok) return numbered;
+  const headers = repairHeaders(p, numbered.value.current, deadline, numbered.value.moved);
   if (!headers.ok) return headers;
   // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
   const index: IndexCatchUp = indexError === null && !rebuild
@@ -262,9 +264,52 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     : { complete: true, indexError, rebuild };
   return ok({
     purged: purge.value.purged, repaired: headers.value.repaired, damaged: purge.value.untrusted + headers.value.damaged,
-    complete: complete && headers.value.complete && index.complete, indexError: index.indexError,
-    rebuild: index.rebuild,
+    complete: complete && numbered.value.complete && headers.value.complete && index.complete,
+    indexError: index.indexError, rebuild: index.rebuild,
   });
+}
+
+interface Renumbered {
+  /** Every live header after the step, in scan order. */
+  readonly current: readonly SessionHeader[];
+  /** True if at least one session got a new number. */
+  readonly moved: boolean;
+  readonly complete: boolean;
+}
+
+/**
+ * Give a number of its own to each session that shares its `capture_seq`, as a version that did not reserve the numbers
+ * could leave it. The session with the earlier `last_event_at` keeps the number, then the one with the lower id. Each
+ * other one takes the number of a raise. Its header and `published` are written before the next one, so a stop leaves a
+ * store that the next repair completes. It tests the deadline from the second session on, so each call moves at least
+ * one where one has to move.
+ */
+function renumberShared(p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline): Result<Renumbered> {
+  const oldestFirst = live.filter(header => header.capture_seq > 0).toSorted((a, b) =>
+    Date.parse(a.last_event_at) - Date.parse(b.last_event_at) || a.session_id.localeCompare(b.session_id));
+  const taken = new Set<number>();
+  const moving = oldestFirst.filter(({ capture_seq }) => {
+    if (taken.has(capture_seq)) return true;
+    taken.add(capture_seq);
+    return false;
+  });
+  const moved = new Map<SessionId, SessionHeader>();
+  let complete = true;
+  for (const header of moving) {
+    if (moved.size > 0 && !timeLeft(deadline).ok) {
+      complete = false;
+      break;
+    }
+    const raised = raiseRecordGeneration(p);
+    if (!raised.ok) return raised;
+    const fixed: SessionHeader = { ...header, capture_seq: raised.value };
+    const written = writeHeader(p, fixed);
+    if (!written.ok) return written;
+    const publish = publishCapture(p, raised.value);
+    if (!publish.ok) return publish;
+    moved.set(header.session_id, fixed);
+  }
+  return ok({ current: live.map(header => moved.get(header.session_id) ?? header), moved: moved.size > 0, complete });
 }
 
 interface HeaderRepair {
@@ -275,11 +320,13 @@ interface HeaderRepair {
   readonly complete: boolean;
 }
 
-/** Give a header to valid lines above `event_count`. Each fix takes the next `capture_seq` above `published`. */
+/**
+ * Give a header to valid lines above `event_count`. Each fix takes its `capture_seq` from a raise of its own. It tests
+ * the deadline before each fix, but not before the first one of a run that moved no session (`movedOne`).
+ */
 function repairHeaders(
-  p: ProjectRef, live: readonly SessionHeader[], start: number, deadline: Deadline, progress: Progress,
+  p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline, movedOne: boolean,
 ): Result<HeaderRepair> {
-  let published = start;
   let repaired = 0;
   let damaged = 0;
   let repairing = true;
@@ -296,23 +343,21 @@ function repairHeaders(
       current.push(header);
       continue;
     }
-    if (!timeLeft(deadline).ok) {
+    if ((movedOne || repaired > 0) && !timeLeft(deadline).ok) {
       repairing = false;
       current.push(header);
       continue;
     }
-    const raise = progress.raise();
-    if (!raise.ok) return raise;
-    const captureSeq = published + 1;
+    const raised = raiseRecordGeneration(p);
+    if (!raised.ok) return raised;
     const fixed: SessionHeader = {
-      ...header, event_count: tail.value.lastSeq, capture_seq: captureSeq,
+      ...header, event_count: tail.value.lastSeq, capture_seq: raised.value,
       last_event_at: tail.value.events.at(-1)?.ts ?? header.last_event_at,
     };
     const written = writeHeader(p, fixed);
     if (!written.ok) return written;
-    const publish = publishCapture(p, captureSeq);
+    const publish = publishCapture(p, raised.value);
     if (!publish.ok) return publish;
-    published = captureSeq;
     repaired += 1;
     current.push(fixed);
   }
@@ -340,7 +385,8 @@ function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline
 /**
  * The first work of a capture worker, in one hold of the main lock (contract 5.4): make the state file, purge
  * tombstoned sessions, give headers to valid lines above `event_count`, raise `published` to the highest header
- * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds.
+ * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds. A call that
+ * has a session to move or a header to repair does at least one of them, also where the hold time is over before it.
  */
 export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}, isCurrent?: () => boolean): Result<RepairResult> {
   return withLock(

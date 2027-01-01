@@ -51,6 +51,11 @@ export interface KeyTable {
   /** `value` is a whole number from 0 to 2^32 - 1. A key that is present gets the new value. */
   set(key: string, value: number): void;
   /**
+   * As `set` for a key `h:<32 hex>:<occurrence>` that stands in `bytes` from `from` to `to`, with no text made of it.
+   * Gives false and sets nothing for each other content.
+   */
+  setBytes(bytes: Buffer, from: number, to: number, value: number): boolean;
+  /**
    * A new table that gives, for each hash, the count of its keys `<hash>:<number>` with a value of at most `most`. A
    * session id in a key is the hash of that key.
    */
@@ -67,18 +72,39 @@ const HASHED = /^h:[0-9a-f]{32}(?::(?:0|[1-9][0-9]{0,15}))?$/u;
 const BARE = -1;
 const WORDS = 4;
 const FIRST_SLOTS = 16;
+/** The most keys that a table takes its size for at the start. */
+const MOST_EXPECTED = 1_000_000;
 
-export function createKeyTable(): KeyTable {
-  return createTable();
+/** The value of each byte that is a lower case hex digit, else -1. */
+const HEX = Int8Array.from({ length: 256 }, (_, byte) => '0123456789abcdef'.indexOf(String.fromCharCode(byte)));
+const [LETTER_H, COLON, ZERO] = [0x68, 0x3a, 0x30];
+/** The bytes of `h:<32 hex>`, and the most digits of an occurrence after it and its colon. */
+const HASH_BYTES = 2 + WORDS * 8;
+const MAX_DIGITS = 16;
+
+/** The count of slots that holds `expected` keys, at most half used. */
+function slotsFor(expected: number): number {
+  const most = expected > 0 ? Math.min(expected, MOST_EXPECTED) : 0;
+  let length = FIRST_SLOTS;
+  while (length < 2 * most) length *= 2;
+  return length;
 }
 
-function createTable(): Table {
+/**
+ * `expected` is the count of keys that the caller knows of. The table then does not grow up to it. A wrong count
+ * changes only the speed and the size of the index, which has a limit.
+ */
+export function createKeyTable(expected = 0): KeyTable {
+  return createTable(expected);
+}
+
+function createTable(expected: number): Table {
   const words = createColumn(Uint32Array);
   const numbers = createColumn(Float64Array);
   const values = createColumn(Uint32Array);
   const others = new Map<string, number>();
   /** For each slot, the number of its entry plus 1, or 0. At most half of the slots are used. */
-  let slots = new Uint32Array(FIRST_SLOTS);
+  let slots = new Uint32Array(slotsFor(expected));
   let count = 0;
   /** The words of the key that is looked for. */
   const wanted = new Uint32Array(WORDS);
@@ -92,6 +118,32 @@ function createTable(): Table {
       wanted[word] = Number.parseInt(key.slice(2 + 8 * word, 10 + 8 * word), 16);
     }
     return number;
+  };
+  /** As `numberOf` for the bytes of a key with an occurrence. */
+  const numberInBytes = (bytes: Buffer, from: number, to: number): number | undefined => {
+    const first = from + HASH_BYTES + 1;
+    const digits = to - first;
+    if (from < 0 || to > bytes.length || digits < 1 || digits > MAX_DIGITS) return undefined;
+    if (bytes[from] !== LETTER_H || bytes[from + 1] !== COLON || bytes[first - 1] !== COLON) return undefined;
+    for (let word = 0; word < WORDS; word += 1) {
+      const start = from + 2 + 8 * word;
+      let value = 0;
+      for (let at = start; at < start + 8; at += 1) {
+        const digit = HEX[bytes[at] as number] as number;
+        if (digit < 0) return undefined;
+        value = (value << 4) | digit;
+      }
+      wanted[word] = value;
+    }
+    if (digits > 1 && bytes[first] === ZERO) return undefined;
+    let number = 0;
+    for (let at = first; at < to; at += 1) {
+      const digit = (bytes[at] as number) - ZERO;
+      if (digit < 0 || digit > 9) return undefined;
+      number = number * 10 + digit;
+    }
+    // A sum above the safe limit can be rounded, but never down to a safe number.
+    return number <= Number.MAX_SAFE_INTEGER ? number : undefined;
   };
   /** The first slot of a key. The words of a key are a keyed hash, so the first one spreads the keys. */
   const home = (first: number, number: number): number =>
@@ -133,6 +185,13 @@ function createTable(): Table {
     slots[slot] = count;
     if (count * 2 > slots.length) grow();
   };
+  /** Give the wanted key with `number` this value. */
+  const put = (number: number, value: number): void => {
+    const slot = slotOf(number);
+    const entry = slots[slot] as number;
+    if (entry === 0) insert(slot, number, value);
+    else values.set(entry - 1, value);
+  };
 
   return {
     get size() {
@@ -142,14 +201,14 @@ function createTable(): Table {
     has: key => get(key) !== undefined,
     set(key, value) {
       const number = numberOf(key);
-      if (number === undefined) {
-        others.set(key, value);
-        return;
-      }
-      const slot = slotOf(number);
-      const entry = slots[slot] as number;
-      if (entry === 0) insert(slot, number, value);
-      else values.set(entry - 1, value);
+      if (number === undefined) others.set(key, value);
+      else put(number, value);
+    },
+    setBytes(bytes, from, to, value) {
+      const number = numberInBytes(bytes, from, to);
+      if (number === undefined) return false;
+      put(number, value);
+      return true;
     },
     raise(hash) {
       wanted.set(hash);
@@ -159,7 +218,8 @@ function createTable(): Table {
       else values.set(entry - 1, values.get(entry - 1) + 1);
     },
     countByHash(most) {
-      const counts = createTable();
+      // There are at most as many hashes as keys. Each value is a seq, so a read from the start (0) counts no key.
+      const counts = createTable(most > 0 ? count : 0);
       const hash = new Uint32Array(WORDS);
       for (let entry = 0; entry < count; entry += 1) {
         if (numbers.get(entry) === BARE || values.get(entry) > most) continue;

@@ -31,6 +31,8 @@ npm run gen:rules:check
 npm test
 ```
 
+After the build, `npm run test:mixed` shares one store between this code and released versions. It downloads the released packages from the npm registry, and CI runs it in a job of its own.
+
 The perf checks need the build. Run `npm run test:perf` to run all of them, or name one file. The hook latency check also runs in CI. The large session check needs 100 MB of free disk space. The query scale check builds a search index of one million events in a temporary folder. The strict run of the agent import check needs 20 GB of free disk space.
 
 A normal perf run asserts only a wide hang bound for the hook latency, redaction and search checks, and prints the times. Set `ARCHIVE_PERF_STRICT=1` to assert the time targets of the hook latency, redaction, one million event search and MCP start checks, and the time and memory targets of the agent import check. Without it, the agent import check also uses small sizes.
@@ -38,6 +40,8 @@ A normal perf run asserts only a wide hang bound for the hook latency, redaction
 ## Release
 
 Each package has its own version and changelog. You can release either package first.
+
+Before a release, run `npm run probes:check` after `npm run build`. It reads the results of the probes of the real agent programs and prints two lists. The first list holds the agents whose reader code changed after their pass. If an active agent is in it, the command ends with exit code 1. Run the probes of that agent again before the release. The second list holds the agents whose pass names no reader code.
 
 1. Set the version in the package manifest and update `package-lock.json` in a release PR.
 2. Add a `## [X.Y.Z] - YYYY-MM-DD` section to that package's `CHANGELOG.md`. Keep `## [Unreleased]` empty.

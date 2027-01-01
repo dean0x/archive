@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, MARKER_WINDOW_MS, encodeHint, encodeMarker } from '../src/core/hook-files.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { TRIGGER_GAP } from '../src/core/schedule.js';
-import { CURATION_HOOK_BUDGET_MS, createCurationHandlers, startNoteJob } from '../src/shell/hooks.js';
+import { createCurationHandlers, startNoteJob } from '../src/shell/hooks.js';
 import type { HookArchive, LaunchRequest } from '../src/shell/hooks.js';
 import { archive } from '../src/shell/ports.js';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -40,7 +40,6 @@ const HOOK_EVENTS_ALL: readonly HookEvent[] = ['SessionStart', 'Stop', 'StopFail
 function counting(): { readonly archive: HookArchive; readonly calls: string[] } {
   const calls: string[] = [];
   const wrapped: HookArchive = {
-    countSkippedStart: p => { calls.push('countSkippedStart'); return realArchive.countSkippedStart(p); },
     currentCursor: p => { calls.push('currentCursor'); return realArchive.currentCursor(p); },
     guardPath: (p, rel, mode) => { calls.push('guardPath'); return realArchive.guardPath(p, rel, mode); },
     readAnchorSibling: (p, name) => { calls.push('readAnchorSibling'); return realArchive.readAnchorSibling(p, name); },
@@ -90,12 +89,11 @@ function ready(published = 0, over: Parameters<typeof makeRig>[0] = {}): Rig {
 }
 
 describe('the curation handler list', () => {
-  it('holds one handler that answers at once, and one deadline of at most 60 ms', () => {
+  it('holds one handler, in a list that does not change', () => {
     const handlers = createCurationHandlers(makeRig().deps);
 
     expect(handlers).toHaveLength(1);
     expect(Object.isFrozen(handlers)).toBe(true);
-    expect(CURATION_HOOK_BUDGET_MS).toBe(60);
   });
 
   it('answers events that curation does not serve with an empty result and no archive call', () => {
@@ -594,34 +592,48 @@ describe('what a hook gives back', () => {
   });
 });
 
-// ---- the deadline ----
+// ---- the time and the budget ----
 
-describe('the deadline of one hook', () => {
-  /** An archive whose calls take time on the monotonic clock of the rig. */
-  function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): HookArchive {
-    const spend = (name: keyof HookArchive): void => { rig().time.monoMs += costs[name] ?? 0; };
-    return {
-      countSkippedStart: p => { spend('countSkippedStart'); return hookArchive.countSkippedStart(p); },
-      currentCursor: p => { spend('currentCursor'); return hookArchive.currentCursor(p); },
-      guardPath: (p, rel, mode) => {
-        paths?.push(rel);
-        spend('guardPath');
-        return hookArchive.guardPath(p, rel, mode);
-      },
-      readAnchorSibling: (p, name) => { spend('readAnchorSibling'); return hookArchive.readAnchorSibling(p, name); },
-    };
-  }
+/** An archive whose every call blocks the process for real, so each step of the handler is slow. */
+function slowArchive(): HookArchive {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  // Longer than the hook path needs for all its work, so a limit on the time of the handler would show.
+  const block = (): void => { Atomics.wait(cell, 0, 0, 70); };
+  return {
+    currentCursor: p => { block(); return hookArchive.currentCursor(p); },
+    guardPath: (p, rel, mode) => { block(); return hookArchive.guardPath(p, rel, mode); },
+    readAnchorSibling: (p, name) => { block(); return hookArchive.readAnchorSibling(p, name); },
+  };
+}
 
-  function timed(costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): Rig {
-    const holder: { rig?: Rig } = {};
-    const project = createTestProject();
-    const rig = makeRig({ project, archive: slow(() => holder.rig as Rig, costs, paths) });
-    holder.rig = rig;
-    writeIndex(project);
-    setPublished(project, 9);
-    return rig;
-  }
+describe('a hook whose file reads are slow', () => {
+  it.each(['SessionStart', 'Stop', 'PostCompact', 'SessionEnd'] as const)('still starts the worker one time at %s', event => {
+    const rig = ready(9, { archive: slowArchive() });
 
+    const answer = rig.call(event, { source: 'startup' });
+
+    expect(answer).toEqual(ok(event === 'SessionStart' ? { additionalContext: LOADED_TEXT } : {}));
+    expect(rig.launches).toHaveLength(1);
+  });
+
+  // A store of 0.3.0 can have its count of dropped starts, also a damaged one. No code reads it.
+  it.each([
+    ['a count', '{"v":1,"count":7,"last":"2026-12-30T10:00:00.000Z"}\n'],
+    ['damaged bytes', '{"v":1,'],
+  ])('starts the worker with %s in skipped-starts.json, and leaves the file as it is', (_name, bytes) => {
+    const rig = ready(9);
+    const folderPath = join(rig.project.root, NAMES.dataDir, NAMES.archiveDir);
+    mkdirSync(folderPath, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folderPath, NAMES.skippedStarts), bytes, { mode: 0o600 });
+
+    rig.call('SessionEnd');
+
+    expect(rig.launches).toHaveLength(1);
+    expect(readFileSync(join(folderPath, NAMES.skippedStarts), 'utf8')).toBe(bytes);
+  });
+});
+
+describe('the budget of the caller', () => {
   // TP-156
   it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('TP-156 does nothing, with no archive call, for a budget of %s', budget => {
     const { archive: watched, calls } = counting();
@@ -630,75 +642,6 @@ describe('the deadline of one hook', () => {
     expect(rig.call('SessionStart', { source: 'startup', budgetMs: budget })).toEqual(ok({}));
 
     expect(calls).toEqual([]);
-    expect(rig.launches).toEqual([]);
-  });
-
-  // TP-156
-  it('TP-156 does the whole work when the record read leaves time, and only loads the notes when it uses all of it', () => {
-    const inTime = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS - 1 });
-    expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
-    expect(inTime.launches).toHaveLength(1);
-
-    const paths: string[] = [];
-    const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS }, paths);
-    expect(late.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
-    expect(paths.filter(path => path.endsWith(HINT_FILE) || path.endsWith(MARKER_FILE))).toEqual([]);
-    expect(late.launches).toEqual([]);
-    expect(existsSync(hintPath(late))).toBe(false);
-  });
-
-  // TP-156
-  it('TP-156 takes the smaller of 60 ms and the budget of the caller', () => {
-    const rig = timed({ readAnchorSibling: 25 });
-
-    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 20 })).toEqual(ok({ additionalContext: LOADED_TEXT }));
-    expect(rig.launches).toEqual([]);
-
-    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 30 })).toEqual(ok({ additionalContext: LOADED_TEXT }));
-    expect(rig.launches).toHaveLength(1);
-  });
-
-  // TP-156
-  it('TP-156 counts the record read, the load and the hint reads in one deadline: a slow load skips the start but keeps the text', () => {
-    const holder: { rig?: Rig } = {};
-    const rig = makeRig({
-      archive: {
-        ...hookArchive,
-        guardPath: (p, rel, mode) => {
-          if (rel.endsWith(INDEX_FILE) && holder.rig !== undefined) holder.rig.time.monoMs += 100;
-          return hookArchive.guardPath(p, rel, mode);
-        },
-      },
-    });
-    holder.rig = rig;
-    writeIndex(rig.project);
-    setPublished(rig.project, 9);
-
-    expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
-
-    expect(rig.launches).toEqual([]);
-    expect(existsSync(hintPath(rig))).toBe(false);
-  });
-
-  // TP-156
-  it('TP-156 skips the cursor read and the start when the hint read used the deadline', () => {
-    const { archive: watched, calls } = counting();
-    const holder: { rig?: Rig } = {};
-    const rig = makeRig({
-      archive: {
-        ...watched,
-        guardPath: (p, rel, mode) => {
-          if (rel.endsWith(HINT_FILE) && holder.rig !== undefined) holder.rig.time.monoMs += 100;
-          return watched.guardPath(p, rel, mode);
-        },
-      },
-    });
-    holder.rig = rig;
-    setPublished(rig.project, 9);
-
-    expect(rig.call('Stop')).toEqual(ok({}));
-
-    expect(calls).not.toContain('currentCursor');
     expect(rig.launches).toEqual([]);
   });
 
@@ -738,9 +681,8 @@ describe('the files that a hook writes', () => {
 
     rig.call('SessionStart', { source: 'startup' });
 
-    // A hook that is in time does not call the count of the skipped starts.
     expect(new Set(calls)).toEqual(new Set(['readAnchorSibling', 'guardPath', 'currentCursor']));
-    expect(Object.keys(hookArchive).sort()).toEqual(['countSkippedStart', 'currentCursor', 'guardPath', 'readAnchorSibling']);
+    expect(Object.keys(hookArchive).sort()).toEqual(['currentCursor', 'guardPath', 'readAnchorSibling']);
     expect(Object.keys(hookArchive).every(name => name in archive)).toBe(true);
   });
 });
