@@ -17,6 +17,7 @@ import type { ItemFields, ItemId, ItemRef, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
+import { clearKeptRows } from './kept-rows.js';
 import { damaged, flag, int, optionalInt, optionalText, text } from './rows.js';
 import type { Param, ReadTx, Row, Store, StoreDeadline, StorePorts, WriteTx } from './db.js';
 
@@ -859,24 +860,27 @@ function buryItem(tx: WriteTx, write: ItemBury, nowMs: number): ShellResult<void
   tx.run(`INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone)
     SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, graveId, write.itemId);
   tx.run('DELETE FROM items WHERE id = ?', write.itemId);
-  pruneGraveyard(tx);
   return ok(undefined);
 }
 
-// The newest graveyard rows, which the prune keeps.
-const NEWEST_GRAVES = 'SELECT id FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ?';
-
-/**
- * Keep the newest `MAX_GRAVEYARD_ROWS` graveyard rows. When the prune removes the last graveyard copy of an
- * item and no item row has that id, the history of the item goes first: nothing else refers to it. The
- * history links go with it by cascade.
- */
-function pruneGraveyard(tx: WriteTx): void {
-  tx.run(`DELETE FROM history
-    WHERE item_id IN (SELECT item_id FROM graveyard WHERE id NOT IN (${NEWEST_GRAVES}))
-    AND item_id NOT IN (SELECT item_id FROM graveyard WHERE id IN (${NEWEST_GRAVES}))
-    AND item_id NOT IN (SELECT id FROM items)`, MAX_GRAVEYARD_ROWS, MAX_GRAVEYARD_ROWS);
-  tx.run(`DELETE FROM graveyard WHERE id NOT IN (${NEWEST_GRAVES})`, MAX_GRAVEYARD_ROWS);
+/** Keep the newest graves. Drop history and clear kept rows for notes with no live or grave copy. */
+function pruneGraveyard(tx: WriteTx, nowMs: number): ShellResult<void> {
+  const dropped = tx.all(`DELETE FROM graveyard WHERE id IN (
+    SELECT id FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ? OFFSET ?
+  ) RETURNING item_id`, MAX_PLAN_ITEMS + 1, MAX_GRAVEYARD_ROWS);
+  if (dropped.length > MAX_PLAN_ITEMS) return curationErr('CURATION_LIMIT');
+  const ids = new Set<ItemId>();
+  for (const row of dropped) {
+    const id = parseItemId(row.item_id);
+    if (!id.ok) return damaged();
+    ids.add(id.value);
+  }
+  for (const id of ids) {
+    tx.run(`DELETE FROM history WHERE item_id = ? AND NOT EXISTS (SELECT 1 FROM items WHERE id = ?)
+      AND NOT EXISTS (SELECT 1 FROM graveyard WHERE item_id = ?)`, id, id, id);
+    clearKeptRows(tx, id, nowMs);
+  }
+  return ok(undefined);
 }
 
 export function clearReviewClockIfEmpty(tx: WriteTx): void {
@@ -1075,6 +1079,10 @@ function applyPlan(tx: WriteTx, identity: StoreIdentity, plan: CommitPlan): Shel
   applyBudget(tx, plan);
   if (plan.runnerWait !== undefined) setRunnerWait(tx, plan.runnerWait);
   applyOps(tx, plan, identity.revision + 1);
+  if (plan.items?.some(write => write.kind === 'bury')) {
+    const pruned = pruneGraveyard(tx, plan.nowMs);
+    if (!pruned.ok) return pruned;
+  }
   const changed = totalChanges(tx) > before;
   return ok({ revision: changed ? identity.revision + 1 : identity.revision, changed });
 }

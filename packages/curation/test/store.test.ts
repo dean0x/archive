@@ -4,7 +4,7 @@ import { ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ShellResult } from '../src/core/errors.js';
-import { MAX_OPS_ROWS, MAX_SIGNAL_KEYS, applyUserAction } from '../src/core/rules.js';
+import { MAX_GRAVEYARD_ROWS, MAX_OPS_ROWS, MAX_SIGNAL_KEYS, applyUserAction } from '../src/core/rules.js';
 import type { ItemState, RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
@@ -12,7 +12,7 @@ import { closeStore, createStore, deadlineIn, openStore, withTx } from '../src/s
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import {
   MAX_SNAPSHOT_ITEMS, MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewSources,
-  readReviewState, readSnapshot, setReviewState, verifyGuard,
+  readReviewChanges, readReviewState, readSnapshot, setReviewState, verifyGuard,
 } from '../src/shell/store.js';
 import { SLOT_DAY_MS, SPAWN_WINDOW_MS } from '../src/core/schedule.js';
 import {
@@ -749,6 +749,51 @@ describe('history and graveyard (TP-9)', () => {
       expect(historyOf(env, 0)).toEqual([{ n: 0 }]);
       expect(historyOf(env, 1)).toEqual([{ n: 1 }]);
       expect(rows(env, 'SELECT count(*) AS n FROM history_sources')).toEqual([{ n: 1 }]);
+    });
+
+    it('clears references from kept rows when the last grave of a note goes', () => {
+      const env = setup();
+      const id = itemId(slug(0));
+      const kept = itemId(slug(1));
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS + 2).map(n => retired(n)) }));
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS).map(bury), budget: { failureKey: id } }));
+      raw(env, db => {
+        db.prepare('UPDATE items SET replaces = ?').run(id);
+        db.prepare('UPDATE graveyard SET replaces = ? WHERE item_id = ?').run(id, kept);
+        const attempt = db.prepare("INSERT INTO attempts (mode, key, count, updated_ms) VALUES ('check', ?, 1, ?)");
+        attempt.run(id, T0);
+        attempt.run(kept, T0);
+        db.prepare(`INSERT INTO outbox (kind, item_id, session_id, created_ms) VALUES ('item_applied', ?, ?, ?)`)
+          .run(id, sid(1), T0);
+        db.prepare(`INSERT INTO signal_keys (item_id, session_id, kind, created_ms) VALUES (?, ?, 'item_applied', ?)`)
+          .run(id, sid(1), T0);
+        db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+          content_sha, created_ms) VALUES (?, 'box', '1', '2', 1, 1, ?, ?)`).run(id, 'a'.repeat(64), T0);
+      });
+
+      good(commit(env, { items: [bury(MAX_GRAVEYARD_ROWS)] }));
+
+      expect(rows(env, 'SELECT key FROM attempts')).toEqual([{ key: kept }]);
+      expect(rows(env, 'SELECT failure_key FROM budgets')).toEqual([{ failure_key: null }]);
+      expect(rows(env, 'SELECT replaces FROM items')).toEqual([{ replaces: null }]);
+      expect(rows(env, 'SELECT count(*) AS n FROM graveyard WHERE replaces IS NOT NULL')).toEqual([{ n: 0 }]);
+      for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
+        expect(rows(env, `SELECT item_id FROM ${table}`), table).toEqual([]);
+      }
+    });
+
+    it('reports one purged reference for old and new review changes to a pruned note', () => {
+      const env = setup();
+      const op = { op: 'review-update', itemId: itemId(slug(0)) };
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS + 1).map(n => retired(n)), ops: [op] }));
+      good(commit(env, { items: range(1, MAX_GRAVEYARD_ROWS + 1).map(bury) }));
+
+      good(commit(env, { nowMs: T0 + 1, items: [bury(0)], ops: [op] }));
+
+      expect(good(withTx(env.store, { mode: 'read', deadline: limit }, tx =>
+        readReviewChanges(tx, T0, { start: null, before: null })))).toEqual({
+        total: 1, shown: [expect.stringMatching(/^purged-[a-f0-9]{16}$/)],
+      });
     });
 
     it('keeps the history of an item that still has a newer graveyard copy', () => {

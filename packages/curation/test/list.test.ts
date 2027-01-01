@@ -5,6 +5,7 @@ import { closeStore, openStore } from '../src/shell/db.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { ItemWrite } from '../src/shell/store.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
+import { MAX_GRAVEYARD_ROWS } from '../src/core/rules.js';
 import type { RuleItem } from '../src/core/rules.js';
 import type { ItemType } from '../src/core/schema.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -98,6 +99,19 @@ it('selects one part and preserves note fields and full ids in JSON', async () =
     expect.objectContaining({ item: expect.objectContaining({ id: itemId('buried'), line: 'Use a top shelf.' }),
       reason: 'A free place was necessary.', removedAtMs: rig.time.now }),
   ]) });
+});
+
+it('lists the kept graves but not the note that a full graveyard drops', async () => {
+  const rig = createRig();
+  const slugs = Array.from({ length: MAX_GRAVEYARD_ROWS + 1 }, (_, i) => `box-${i}`);
+  write(rig, slugs.map((slug, i) => noSource(slug, 'lesson', `Use tray number ${i}.`, { state: 'retired' })));
+  write(rig, slugs.map(slug => ({ kind: 'bury', itemId: itemId(slug), reason: 'old' })));
+
+  const result = await list(rig, '--removed');
+
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout[0]?.includes('Use tray number 0.')).toBe(false);
+  expect(result.stdout[0]?.includes(`Use tray number ${MAX_GRAVEYARD_ROWS}.`)).toBe(true);
 });
 
 it('upgrades a format 1 store and lists its note', async () => {

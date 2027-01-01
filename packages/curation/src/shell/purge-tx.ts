@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
@@ -8,6 +7,7 @@ import { ITEM_STATES } from '../core/rules.js';
 import { parseItemId } from '../core/schema.js';
 import { deadlineIn, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline, WriteTx } from './db.js';
+import { clearKeptRows, clearWorkKeys, purgedReference } from './kept-rows.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { damaged, flag, text } from './rows.js';
 import { clearReviewClockIfEmpty, guardedWrite, purgeWrite, readIdentity, settleDebt, writeOp } from './store.js';
@@ -108,47 +108,6 @@ function matchingItemIds(tx: WriteTx, scope: readonly SessionId[], named: readon
     for (const id of found.value) ids.add(id);
   }
   return ok([...ids].sort());
-}
-
-/**
- * The reference that stands for a purged item in the rows that the purge keeps. An item id holds words of
- * the item title, so the kept rows hold `purged-` and the first 16 hex characters of its SHA-256 instead.
- * The same item always gets the same reference, so the kept rows of one purge still link.
- */
-function purgedReference(itemId: string): string {
-  return `purged-${createHash('sha256').update(itemId).digest('hex').slice(0, 16)}`;
-}
-
-/** Clear the key without changing the back-off time or its count. */
-function clearFailureKey(tx: WriteTx, id: string): void {
-  tx.run('UPDATE budgets SET failure_key = NULL WHERE id = 1 AND (failure_key = ? OR failure_key GLOB ?)', id, `${id}#*`);
-}
-
-/** True while an item row, a history version or a graveyard copy still has the id. */
-function holdsCopy(tx: ReadTx, itemId: string): boolean {
-  return tx.get(`SELECT 1 AS held WHERE EXISTS (SELECT 1 FROM items WHERE id = ?)
-    OR EXISTS (SELECT 1 FROM history WHERE item_id = ?) OR EXISTS (SELECT 1 FROM graveyard WHERE item_id = ?)`,
-  itemId, itemId, itemId) !== undefined;
-}
-
-/**
- * The one step that clears the rows that a purge would otherwise keep for an item with the raw id. It runs
- * for every item that the purge touched, by session or by name, after all copies are removed. An item that
- * still has a copy keeps its rows. Otherwise the operation rows of the item, old and new, keep the purged
- * reference, and its outbox rows, signal keys and promotion record go. The signals and source links of an
- * item go with its item row, by cascade.
- */
-function clearKeptRows(tx: WriteTx, itemId: string, nowMs: number): void {
-  if (holdsCopy(tx, itemId)) return;
-  clearFailureKey(tx, itemId);
-  tx.run(`UPDATE items SET replaces = NULL, look = CASE WHEN state = 'candidate' THEN 'wait' ELSE look END,
-    revision = revision + 1, updated_ms = ? WHERE replaces = ?`, nowMs, itemId);
-  tx.run('UPDATE graveyard SET replaces = NULL WHERE replaces = ?', itemId);
-  tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', itemId, `${itemId}#*`);
-  tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', purgedReference(itemId), itemId);
-  for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
-    tx.run(`DELETE FROM ${table} WHERE item_id = ?`, itemId);
-  }
 }
 
 /**
@@ -269,8 +228,7 @@ export function purgeCopies(
     tx.run('DELETE FROM outbox WHERE session_id = ?', session);
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);
     tx.run('DELETE FROM signals WHERE session_id = ?', session);
-    tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', session, `${session}#*`);
-    clearFailureKey(tx, session);
+    clearWorkKeys(tx, session);
     tx.run('DELETE FROM session_scan WHERE session_id = ?', session);
     tx.run('DELETE FROM parked_batches WHERE session_id = ?', session);
   }
