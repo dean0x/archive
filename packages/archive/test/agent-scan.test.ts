@@ -1292,6 +1292,25 @@ describe('the scan', () => {
       expect([busy.nextWake, known.nextWake, storedNow.nextWake, stored(1)]).toEqual([true, false, false, [true]]);
     });
 
+    it.each([
+      ['an incomplete list', undefined, 'IO_ERROR', true],
+      ['incomplete project places', 'CONCURRENT_CHANGE', undefined, true],
+      ['an incomplete list after a permanent place error', 'BAD_INPUT', 'LOCK_BUSY', true],
+      ['a permanent error in both results', 'BAD_INPUT', 'BAD_INPUT', false],
+    ] as const)('reports another wake for %s only if the error can pass', async (_name, placeError, listError, nextWake) => {
+      init();
+      const readers: readonly AgentReader[] = [{
+        ...codex,
+        projectPlaces: places => ok({ places, refused: [], ...(placeError === undefined ? {} : { unread: placeError }) }),
+        list: () => ok({ sessions: [], limited: true, ...(listError === undefined ? {} : { unread: listError }) }),
+      }];
+
+      const full = await run({ readers });
+      const known = await run({ readers, knownOnly: true });
+
+      expect([full.nextWake, known.nextWake]).toEqual([nextWake, false]);
+    });
+
     it('counts a session whose read has to be tried again', async () => {
       writeFileSync(storePath(p, HELD_PATH), 'damaged\n', { mode: 0o600 });
       mine(1);

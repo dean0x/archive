@@ -4,6 +4,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,6 +22,7 @@ import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { uuid } from '../../../tests/helpers/transcript.js';
 import {
@@ -369,6 +371,55 @@ describe('a busy session', () => {
     await run(over, calls[0]?.env);
 
     expect([calls.length, count.full(), clock - NOW, flagged()]).toEqual([1, 2, 60_000, false]);
+  });
+});
+
+describe('a failed session list', () => {
+  it('stores an OpenCode 2 session when its database opens after the first full scan', async () => {
+    const table = fixedTable('opencode');
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table, clock: () => NOW }));
+    const db = inventedDatabase('opencode-2', codexHome);
+    const native = db.add('ses_1', { folder: p.root, at: AFTER });
+    const id = unwrap(sessionIdFor('reader', db.agent, native));
+    db.prompt('ses_1', 'An invented request.');
+    const writer = new DatabaseSync(db.file);
+    let closed = false;
+    const release = () => {
+      if (closed) return;
+      writer.close();
+      closed = true;
+      settle(db.file);
+    };
+    during = release;
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    try {
+      writer.exec('PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE invented_lock (id)');
+      const report = await run({ table, entry: ENTRY, spawn }, { ...env('server'), ...db.env });
+
+      const log = readFileSync(join(p.root, archivePath(NAMES.errorLog)), 'utf8').split('\n');
+      expect(log).toContain('{"code":"LOCK_BUSY"}');
+      expect([report.rounds, count.full(), findHeader(p, id).ok, clock - NOW, flagged(), calls.length])
+        .toEqual([2, 2, true, 60_000, false, 0]);
+    } finally {
+      release();
+    }
+  });
+
+  it.each([
+    ['LOCK_BUSY', 2, 60_000],
+    ['BAD_INPUT', 1, 0],
+  ] as const)('ends after %s with the expected number of full scans', async (code, full, delay) => {
+    init();
+    const readers: readonly AgentReader[] = [{ ...codex, list: () => err(code) }];
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers, entry: ENTRY, spawn }, env('server'));
+
+    expect([report.rounds, count.full(), clock - NOW, flagged(), calls.length]).toEqual([full, full, delay, false, 0]);
   });
 });
 

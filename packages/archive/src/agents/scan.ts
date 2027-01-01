@@ -107,7 +107,7 @@ export interface ScanReport {
   readonly added: number;
   /** True if the next round has more to do. */
   readonly more: boolean;
-  /** A full scan left a session of this project in `next-wake`. */
+  /** A full scan left a session in `next-wake` or a list with an error that can pass. */
   readonly nextWake: boolean;
   /** The end of the last full pass. */
   readonly stamp: string | null;
@@ -938,15 +938,18 @@ const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof cou
 function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
   readonly limited: boolean; readonly failed: ReadonlySet<Agent>; readonly refused: Readonly<Record<string, number>>;
   readonly shared: readonly SharedDatabase[];
+  readonly retry: boolean;
 } {
   let limited = false;
+  let retry = false;
   const failed = new Set<Agent>();
   const refused: Record<string, number> = {};
   const shared: SharedDatabase[] = [];
-  const fail = (agent: Agent, code: ErrorCode): void => {
+  const fail = (agent: Agent, code: ErrorCode, also?: ErrorCode): void => {
     log(round, code);
     limited = true;
     failed.add(agent);
+    retry ||= PASSING.has(code) || (also !== undefined && PASSING.has(also));
   };
   for (const agent of agents) {
     const own = agent.reader.projectPlaces?.(agent.places, {
@@ -961,15 +964,16 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
     const listing = agent.reader.list(
       own?.value.places ?? agent.places, since === undefined ? limits : { ...limits, since }, round.hmac);
     if (own !== undefined && own.value.refused.length > 0) refused[agent.reader.agent] = own.value.refused.length;
+    const placeUnread = own?.value.unread;
     if (!listing.ok) {
-      fail(agent, listing.error.code);
+      fail(agent, listing.error.code, placeUnread);
       continue;
     }
-    const unread = own?.value.unread ?? listing.value.unread;
-    if (unread !== undefined) fail(agent, unread);
+    if (placeUnread !== undefined) fail(agent, placeUnread, listing.value.unread);
+    else if (listing.value.unread !== undefined) fail(agent, listing.value.unread);
     limited ||= listing.value.limited;
     // A place that was not looked at can hold a database of any session. A reader says by itself if its own list can.
-    const partial = own?.value.unread !== undefined || listing.value.partial === true;
+    const partial = placeUnread !== undefined || listing.value.partial === true;
     for (const session of listing.value.sessions) {
       const key = digestOf(round, agent, session.id);
       const files = session.files.toSorted((a, b) => (a.name < b.name ? -1 : 1));
@@ -979,7 +983,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
       round.listed.set(key, { agent, session, key, sig, partial });
     }
   }
-  return { limited, failed, refused, shared };
+  return { limited, failed, refused, shared, retry };
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
@@ -1231,10 +1235,10 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   return ok({
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
     added, more, stamp: stamp ?? cache.value.stamp, limits: [...reached],
-    nextWake: !knownOnly && open.some(({ found }) => {
+    nextWake: !knownOnly && (lists.retry || open.some(({ found }) => {
       const entry = round.entries.get(found.key);
       return !settled.has(found.key) && entry?.kind === 'ours' && entry.state === 'next-wake';
-    }),
+    })),
     progress: round.changed.size > 0 && !reached.has('cache'),
     ...(Object.keys(lists.refused).length === 0 ? {} : { refused: lists.refused }),
   });
