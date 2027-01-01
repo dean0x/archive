@@ -840,7 +840,7 @@ it.each([
 
 // The agents whose sessions are in a database. Their lessons go out by the way of their row.
 
-describe.each(['opencode', 'goose'])('the server for %s', agent => {
+describe.each(['opencode', 'goose', 'crush'])('the server for %s', agent => {
   const replies = (served: ServedProject, requests: readonly unknown[], over: Partial<Options> = {}, first: unknown = hello) =>
     converse(streams => runAgentMcpServer(agent, streams, agentOptions(served, { table: fixedTable(agent), ...over })),
       [line(first), ...requests.map(line)]);
@@ -893,6 +893,22 @@ describe.each(['opencode', 'goose'])('the server for %s', agent => {
     expect(listed).toEqual(noTools(3));
     expect(lessons).not.toHaveBeenCalled();
   });
+});
+
+// Neither agent gets an entry of ours, and the release table holds both as inactive.
+it.each(['cline', 'aider'])('gives no tool and no text of the project to %s with the release table', async agent => {
+  const served = servedHistory();
+  const lessons = vi.fn(() => LESSONS);
+
+  const [first, listed] = await converse(
+    streams => runAgentMcpServer(agent, streams, agentOptions(served, { table: AGENT_TABLE, lessons })),
+    [line(hello), line(listTools(3)), line(search2)],
+  );
+
+  expect((first as { result: object }).result).toMatchObject({ capabilities: {} });
+  expect(first).not.toHaveProperty('result.instructions');
+  expect(listed).toEqual(noTools(3));
+  expect(lessons).not.toHaveBeenCalled();
 });
 
 it.each(DATABASE_FORMS)('wakes the reader for a write that is only in the log of a %s database', async form => {
