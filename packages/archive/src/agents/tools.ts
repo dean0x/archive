@@ -316,13 +316,23 @@ function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
   return { class: entry.class, paths: named, commands };
 }
 
+// The names of the fields of the tools of Crush have these characters only.
+const CRUSH_FIELD = /^[a-z0-9_]+$/u;
+
+/**
+ * Crush decodes the arguments with no regard to letter case, so a field in other letters can be the one that the tool
+ * reads. Such a call can not be judged by its fields.
+ */
+const hidesField = (agent: string, args: unknown): boolean =>
+  agent === 'crush' && Object.keys(argumentsOf(args) ?? {}).some(name => !CRUSH_FIELD.test(name));
+
 /**
  * The use of one tool call, from the arguments as the agent stored them. A tool that is not in the table of the agent,
  * or whose paths or commands can not be read, has the class `unknown`. So the rule tests each text of its arguments.
  */
 export function toolUseOf(agent: string, tool: string, args: unknown): ToolUse {
   const entry = toolTableOf(agent).tools.get(tool);
-  if (entry === undefined) return UNKNOWN_USE;
+  if (entry === undefined || hidesField(agent, args)) return UNKNOWN_USE;
   const use = readUse(entry, args);
   if (use === undefined) return UNKNOWN_USE;
   const empty = use.paths.length === 0 && use.commands.length === 0;

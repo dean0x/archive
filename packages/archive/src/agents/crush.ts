@@ -8,7 +8,7 @@ import {
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
-import { baseRow, callRows, resultRows, textOf, unknownRow } from './rows.js';
+import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -25,6 +25,11 @@ export const CRUSH_READER = '2';
 /** A session of the older releases that only makes the title of another one. */
 const TITLE_PREFIX = 'title-';
 const MAX_ROWID = 9_223_372_036_854_775_807n;
+/**
+ * The line of a search result that names the file of the lines after it: `<path>:`. Each line of a found text starts
+ * with two spaces.
+ */
+const FOUND_FILE = /^(?! {2})(.+):$/gmu;
 /** The roles of the rows that Crush writes. */
 const ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
 /** The starts of the texts that the program writes as a prompt and does not hide. */
@@ -272,6 +277,8 @@ const meanwhile = (message: Message): boolean => message.role !== 'assistant' &&
 interface ReadState {
   /** For each call id of the agent, the count of the calls with it. */
   readonly calls: Map<string, number>;
+  /** The row ids of the calls that search files. */
+  readonly searches: Set<string>;
   /** An open answer and the rows that wait with it. They are given only when a later row shows that it ended. */
   held: Message[];
   readonly heldCalls: Set<unknown>;
@@ -297,17 +304,22 @@ function callOf(state: ReadState, message: Message, data: Fields): readonly Form
   const count = callId === undefined ? 0 : (state.calls.get(callId) ?? 0) + 1;
   if (callId !== undefined) state.calls.set(callId, count);
   const input = typeof data['input'] === 'string' ? data['input'] : undefined;
-  return callRows('crush', message.line, callId, textOf(data['name']), input, callId && callRowId(callId, count));
+  const rowId = callId && callRowId(callId, count);
+  if (rowId !== undefined && textOf(data['name']) === 'grep') state.searches.add(rowId);
+  return callRows('crush', message.line, callId, textOf(data['name']), input, rowId);
 }
 
 /** The result of one call: its text, and a mark for a picture or a sound, never its data. */
-function resultOf(state: ReadState, message: Message, data: Fields): readonly FormRow[] {
+function resultOf(session: CrushSession, state: ReadState, message: Message, data: Fields): readonly FormRow[] {
   const callId = textOf(data['tool_call_id']);
   const content = typeof data['content'] === 'string' ? data['content'] : '';
   const media = textOf(data['data']) === undefined ? []
     : [{ type: textOf(data['mime_type'])?.startsWith('image/') === true ? 'image' : 'audio' }];
   const rowId = callId && callRowId(callId, state.calls.get(callId) ?? 1);
-  return resultRows(message.line, callId, [{ type: 'text', text: content }, ...media], rowId);
+  // A search gives lines of the files that it finds, so no argument of the call names them.
+  const searched = rowId !== undefined && state.searches.has(rowId);
+  const kept = searched ? withoutListedFiles(content, session.folder, FOUND_FILE) : content;
+  return resultRows(message.line, callId, [{ type: 'text', text: kept }, ...media], rowId);
 }
 
 /** The command that a person typed after `!`, with its output, as a call and its result. */
@@ -342,7 +354,7 @@ function partRows(
   switch (type) {
     case 'text': return textRows(session, message, data, index);
     case 'tool_call': return callOf(state, message, data);
-    case 'tool_result': return resultOf(state, message, data);
+    case 'tool_result': return resultOf(session, state, message, data);
     case 'shell_command': return commandRows(message, data, index);
     case 'finish': return errorRows(message, data, index);
     case 'reasoning': return droppedRow(message, index, 'reasoning');
@@ -391,7 +403,7 @@ function fetchMessages(
 
 function reader(files: readonly string[], session: CrushSession, list: MessageList): FormRead {
   const groups = groupsOf(list.listed);
-  const state: ReadState = { calls: new Map(), held: [], heldCalls: new Set() };
+  const state: ReadState = { calls: new Map(), searches: new Set(), held: [], heldCalls: new Set() };
   let group = 0;
   let position = 0;
   let partial = list.partial;

@@ -614,7 +614,42 @@ describe('the scan of the Crush databases', () => {
     expect([all.includes(VALUE), all.includes(LISTED_FILE_DROP), all.includes(CONTROL)]).toEqual([false, true, true]);
   });
 
+  /** The text of a search result, in the form that Crush 1.2.1 writes it. */
+  const found = (...files: readonly (readonly [string, string])[]): string => `Found ${files.length} matches\n${
+    files.map(([file, value]) => `${file}:\n  Line 3, Char 1: ${line(value)}\n`).join('\n')}`;
+
+  it.each(['/w/deploy/prod.tfvars', 'app/.env'])(
+    'cuts a search result from the found lines of the listed file %s', async file => {
+      const db = database(own());
+      db.message(SESSION, 'assistant', [crushCall('g', 'grep', { pattern: 'gate', path: '.' }), crushFinish('tool_use')]);
+      db.message(SESSION, 'tool', [crushResult('g', found(['/w/parser.ts', CONTROL], [file, VALUE]))]);
+
+      await run();
+
+      const all = everything();
+      expect([all.includes(VALUE), all.includes(LISTED_FILE_DROP), all.includes(CONTROL)]).toEqual([false, true, true]);
+    });
+
+  it.each([
+    ['one long line that ends as a file line', `${'a:'.repeat(500_000)}`],
+    ['many lines', `${'/w/a.ts:\n  Line 1: x\n'.repeat(50_000)}`],
+    ['one long line with no end of a file line', 'a'.repeat(1_000_000)],
+  ])('judges a search result of 1,000,000 characters in less than two seconds, as %s', async (_what, text) => {
+    const db = database(own());
+    db.message(SESSION, 'assistant', [crushCall('g', 'grep', { pattern: 'gate', path: '.' }), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('g', text)]);
+
+    const began = performance.now();
+    await run();
+
+    expect([stored(), performance.now() - began < 2_000]).toEqual([true, true]);
+  });
+
   it.each<readonly [string, object]>([
+    ['bash', { command: 'ls', Command: 'cat .env' }],
+    ['view', { file_path: 'parser.ts', File_Path: '.env' }],
+    ['grep', { pattern: 'gate', path: 'src', Path: '.env' }],
+    ['bash', { command: 'ls', 'command\u017F': 'cat .env' }],
     ['job_output', { shell_id: '001' }],
     ['job_kill', { shell_id: '001' }],
     ['terminal', { action: 'read' }],
