@@ -1,12 +1,12 @@
 ---
 type: Feature Knowledge
 title: "Sessions of other agents (form, ingest, side file, readers)"
-description: "Use when changing a reader (Codex, Pi, Kimi Code, Qwen Code, Gemini CLI), the scan, ingest, side file, tool rule or held sessions. Keywords: agent, reader, ingest, scan, archive add, side file, event key."
+description: "Use when changing a reader, the scan, ingest, side file, tool rule or held sessions. Keywords: agent, reader, ingest, scan, archive add, side file, event key."
 tags: [architecture]
 feature: "agent-sessions"
 directories: ["packages/archive/src/agents", "packages/archive/src/store", "packages/archive/src/redact", "packages/archive/src/mcp", "packages/archive/src/install", "packages/archive/test", "tests/helpers"]
 created: 2026-12-29
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 
 # Sessions of other agents
@@ -177,7 +177,7 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 
 **OpenCode 1.19.6, OBSERVED**: `$XDG_DATA_HOME/opencode/opencode.db`, tables `session`, `message`, `part`; a sub-agent session has `parent_id`. Call and result are one `tool` part with `state.input` and `state.output`. Mid-stream a part is `pending` with empty content, or a text part has no `time.end`.
 
-**Cline 3.0.77, OBSERVED**: `~/.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`. Prompt text is wrapped in `<user_input mode="..">`; an attached file is a `file` block (give it as a `file` call and its result); `tool_result` sits in a message of role `user`. A message is written only when complete.
+**Cline 3.0.77, OBSERVED** (`agents/cline.ts`, off): `.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`, written in place (`agents/document.ts`, `inPlace`: no read between full scans, a stored one stays counted). `<user_input>` text is at most `claimed`. A `file` block gives only its path. An undo copies a session with no mark.
 
 ## Constraints
 
@@ -262,7 +262,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
 - `packages/archive/src/agents/identity.ts` - ids, keys, digests
 - `packages/archive/src/agents/read-state.ts`, `store/key-table.ts` - what a read keeps in memory
-- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `opencode*.ts`, `crush*.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - readers, shared parts
+- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `opencode*.ts`, `crush*.ts`, `cline.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - readers, shared parts
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts`, `install/own-file.ts` - the list of projects and the inserts
