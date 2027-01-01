@@ -37,7 +37,7 @@ The `archive` command works with Claude Code 2.1.286 or later. It also works wit
 - Cline 3.0.77
 - Aider 0.86.2
 
-[OpenCode and Goose](https://github.com/dean0x/archive/blob/main/docs/opencode-goose.md) and [Cline, Crush and Aider](https://github.com/dean0x/archive/blob/main/docs/cline-crush-aider.md) have limits of their own. Cline and Aider have no search inside the agent: run `archive recall search` in the project folder.
+[OpenCode and Goose](https://github.com/dean0x/archive/blob/main/docs/opencode-goose.md) and [Cline, Crush and Aider](https://github.com/dean0x/archive/blob/main/docs/cline-crush-aider.md) have limits of their own. Cline and Aider have no search of their own. Their sessions come in when Claude Code or another agent starts the archive in the project. To search their sessions, run `archive recall search` in the project folder.
 
 A search in one agent finds the work of all of them. The last field of each header line names the agent. Here a search finds what you told Codex:
 

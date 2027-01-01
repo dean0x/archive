@@ -46,7 +46,7 @@ The archive adds `mcp.archive` to `opencode.json` in `~/.config/opencode`. If on
 
 - Your comments, the order and the form of the file stay. If the archive can not keep them, it changes nothing, and `archive doctor` prints the lines that you can add.
 - The archive does not look at the file that `OPENCODE_CONFIG` names.
-- If you rename `opencode.json` to `opencode.jsonc` later, `archive doctor` says that the entry was taken out, and `archive uninstall` leaves it in the new file. Remove it by hand.
+- If you rename `opencode.json`, no archive command removes our entry from the file with the new name. Remove the entry by hand.
 - Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
 - After `uninstall`, an empty `mcp` object can stay.
 - If one of the settings files of OpenCode has `mcp.servers`, the archive adds no new entry, but it keeps one that it made before. `archive doctor` then prints the lines that you can add. `archive uninstall` does not remove lines that you added.
@@ -103,7 +103,7 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 
 ## Messages that a script sent
 
-`opencode run` of 2.x, `opencode run --fork` of 1.x and `goose run` leave no mark. The archive counts their messages as messages that you typed to an agent of [class 2](curation.md#sessions-of-other-agents). In OpenCode, the output of a command template is a part of your message, with no mark.
+`opencode run` of 2.x, `opencode run --fork` of 1.x and `goose run` leave no mark. Their first prompt is not strong. Later prompts can be strong [class 2](curation.md#sessions-of-other-agents) messages. In OpenCode, the output of a command template is a part of the prompt, with no mark.
 
 ## Secrets
 

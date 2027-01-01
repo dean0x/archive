@@ -32,7 +32,7 @@ The files of Crush and Aider are usually in your project. The archive reads such
 - The file is no link.
 - The file belongs to this project only. If a setting puts the sessions of all projects into one Crush database, the archive reads none of them, because Crush does not name the project of a session.
 - For Crush, the archive can use the list `projects.json`, and the list names the database for this project. If the list does not name it, for example after you move the project or after a last use before Crush 0.25.0, start Crush one time in the project.
-- For Crush, the archive saw no other project use the database before. If it did, and a later scan sees that only this project uses the database, the archive keeps the time of that scan. From then on, it reads only the sessions that start after that time. The older sessions stay out, also those of this project. `archive doctor` gives the time. If another project uses the database again, the archive reads nothing from it until a scan again sees only this project. A database in another folder of the project is read. A run of version 0.3.0 or a damaged private file of the archive forgets which databases were shared. If another project uses a database only between two scans, no scan sees it. The same is true if the other project is only in another list, for example because it ran with another `CRUSH_GLOBAL_DATA`.
+- For Crush, the archive saw no other project use the database before. If it did, and a later scan sees that only this project uses the database, the archive keeps the time of that scan. From then on, it reads only the sessions that start after that time. The older sessions stay out, also those of this project. `archive doctor` gives the time. If another project uses the database again, the archive reads nothing from it until a scan again sees only this project. A database in another folder of the project is read. Older archive versions leave the marks for shared databases in place. If the file with these marks is damaged, the archive reads no Crush database of the project. If another project uses a database only between two scans, no scan sees it. The same is true if the other project is only in another list, for example because it ran with another `CRUSH_GLOBAL_DATA`.
 
 `archive doctor` names the files that it does not read for one of these reasons, at most 10 lines for each agent. In a project without Git, it gives one line for each of the two programs that it finds.
 
@@ -95,8 +95,8 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 
 ## What can be wrong
 
-- **Typed or not:** some text that a program wrote looks like text that you typed. Examples:
-  - Cline: text from an editor or a pipe, and the template of a workflow. They count as words that you typed.
+- **Source of a prompt:** text from a program can look like a prompt from you. Examples:
+  - Cline: text from an editor or a pipe, and the template of a workflow. In an interactive run, such a prompt can be strong. No message from a headless run is strong.
   - Crush: a custom command, and text from a pipe in `crush run`.
   - Aider: `AIDER_MESSAGE`, and in the browser mode also web pages and the errors of a linter or a test.
 - **Cline, original gone:** if Cline deletes an original before the archive stored text of its copy, the archive stores the whole copy. Then text can be there two times, and forgotten text can come back.

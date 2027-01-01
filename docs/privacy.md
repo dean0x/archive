@@ -4,7 +4,7 @@
 
 The archive keeps its store on this machine. Capture and recall do not send sessions over a network. The curator can send selected redacted excerpts to the model through Claude Code.
 
-Each agent can search the whole history of the project, also the sessions of other agents. What a search returns, and the lessons that an agent gets, go to the model that this agent uses. So the company of that model gets them.
+An agent with our search tool can search the whole history of the project, also the sessions of other agents. Cline and Aider do not get this tool or start the archive. Their sessions come in when Claude Code or another agent starts the archive in the project. To search their sessions yourself, run `archive recall search` in the project folder. What a search returns to an agent and the lessons it gets go to its model and the company of that model.
 
 In a Git project, `init` turns the curator on. One call sends at most 40,000 characters:
 

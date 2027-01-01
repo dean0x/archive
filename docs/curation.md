@@ -85,9 +85,9 @@ The curator also sends messages and answers of other agents to the model. [Your 
 | 2 | Codex, OpenCode, Goose, Pi, Kimi Code, Qwen Code, Gemini CLI, Cline | Nothing |
 | 3 | Crush, Aider, `archive add` | Nothing. The file is in the project, or the sender proves nothing |
 
-Only a proven mark makes a message `typed`. Only class 1 has one, so no Codex prompt is `typed`, and no prompt of another agent is.
+Only Claude Code can prove that a message is `typed`. A `typed` message is strong. A message marked `later` in class 2 is also strong.
 
-A message is strong if it is `typed`, or if it is a message to an agent of class 2. In Codex, the first message of a session is not strong, and no message of `codex exec` is. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. So a message that a script sends to them counts as yours. This is also so for some runs of [OpenCode and Goose](opencode-goose.md#messages-that-a-script-sent). In Cline, no message of a headless run is strong. A message to Crush or Aider, or from `archive add`, is never strong.
+In Codex, OpenCode and Goose, the first prompt of a session is not strong. No message from `codex exec` or a headless run of Cline is strong. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. Thus a script can send a strong message to these agents and to [OpenCode and Goose](opencode-goose.md#messages-that-a-script-sent). No message to Crush or Aider, or from `archive add`, is strong.
 
 A supported candidate is ready for approval. A wish needs one `typed` message or strong messages from two sources. The other kinds have two ways to get support:
 
