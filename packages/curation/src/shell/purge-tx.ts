@@ -119,6 +119,11 @@ function purgedReference(itemId: string): string {
   return `purged-${createHash('sha256').update(itemId).digest('hex').slice(0, 16)}`;
 }
 
+/** Clear the key without changing the back-off time or its count. */
+function clearFailureKey(tx: WriteTx, id: string): void {
+  tx.run('UPDATE budgets SET failure_key = NULL WHERE id = 1 AND (failure_key = ? OR failure_key GLOB ?)', id, `${id}#*`);
+}
+
 /** True while an item row, a history version or a graveyard copy still has the id. */
 function holdsCopy(tx: ReadTx, itemId: string): boolean {
   return tx.get(`SELECT 1 AS held WHERE EXISTS (SELECT 1 FROM items WHERE id = ?)
@@ -135,6 +140,7 @@ function holdsCopy(tx: ReadTx, itemId: string): boolean {
  */
 function clearKeptRows(tx: WriteTx, itemId: string, nowMs: number): void {
   if (holdsCopy(tx, itemId)) return;
+  clearFailureKey(tx, itemId);
   tx.run(`UPDATE items SET replaces = NULL, look = CASE WHEN state = 'candidate' THEN 'wait' ELSE look END,
     revision = revision + 1, updated_ms = ? WHERE replaces = ?`, nowMs, itemId);
   tx.run('UPDATE graveyard SET replaces = NULL WHERE replaces = ?', itemId);
@@ -264,6 +270,7 @@ export function purgeCopies(
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);
     tx.run('DELETE FROM signals WHERE session_id = ?', session);
     tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', session, `${session}#*`);
+    clearFailureKey(tx, session);
     tx.run('DELETE FROM session_scan WHERE session_id = ?', session);
     tx.run('DELETE FROM parked_batches WHERE session_id = ?', session);
   }

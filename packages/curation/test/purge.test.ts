@@ -2000,6 +2000,38 @@ describe('purge residue in the database file', () => {
   });
 });
 
+it.each([itemId('alpha'), sid(S1), `${sid(S1)}#1`])('clears failure key %s on session purge', key => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: key, failureCount: 2, backoffUntilMs: T0 + 1_000 } });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets).toMatchObject({
+    failureKey: null, failureCount: 2, backoffUntilMs: T0 + 1_000,
+  });
+});
+
+it('clears the failure key on explicit note purge', () => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: itemId('alpha') } });
+
+  good(purgeItems(env.store, envOf(), [itemId('alpha')]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets.failureKey).toBeNull();
+});
+
+it('keeps a failure key that names a note outside the purge', () => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: itemId('keep') } });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets.failureKey).toBe(itemId('keep'));
+});
+
 it('clears replacement links and attempts that name purged notes and sessions', () => {
   const env = setup();
   seedWorld(env);
