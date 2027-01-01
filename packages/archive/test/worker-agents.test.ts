@@ -388,6 +388,63 @@ describe('a busy session', () => {
     expect([report.rounds, count.full(), clock - NOW, stored(1), flagged()]).toEqual([2, 2, 60_000, [true], false]);
   });
 
+  it('stores a busy start from the first round even if the next round does not list it', async () => {
+    init();
+    mine(1);
+    mine(2);
+    let firstRound = true;
+    const reader: AgentReader = {
+      ...codex,
+      head: (session, key) => session.id === thread(1) && clock === NOW ? err('LOCK_BUSY') : codex.head(session, key),
+      list: (at, limits, key) => {
+        const listed = codex.list(at, limits, key);
+        if (!listed.ok) return listed;
+        const sessions = listed.value.sessions.filter(session => firstRound || clock !== NOW || session.id !== thread(1));
+        return ok({ ...listed.value, sessions: sessions.toSorted((a, b) => a.id.localeCompare(b.id)) });
+      },
+    };
+    const count = scans();
+
+    await run({ readers: [reader], scanLimits: { checks: 1 }, between: step => {
+      if (step === 'after-pid-release') firstRound = false;
+    } }, env('server'));
+
+    expect([count.full(), stored(1, 2), clock - NOW, flagged()]).toEqual([3, [true, true], 60_000, false]);
+  });
+
+  it.each(['watch', 'server'])('carries one extra scan across two successors of a %s start', async reason => {
+    init();
+    mine(1, { at: '2026-12-29T14:00:00.000Z' });
+    mine(2);
+    let hideBusy = false;
+    const reader: AgentReader = {
+      ...codex,
+      source: (session, key) => reason === 'server' && session.id === thread(1) && clock === NOW
+        ? err('LOCK_BUSY') : codex.source(session, key),
+      head: (session, key) => session.id === thread(3) ? err('LOCK_BUSY') : codex.head(session, key),
+      list: (at, limits, key) => {
+        const listed = codex.list(at, limits, key);
+        if (!listed.ok || !hideBusy) return listed;
+        return ok({ ...listed.value, sessions: listed.value.sessions.filter(session => session.id !== thread(1)) });
+      },
+    };
+    const { calls, spawn } = spawned();
+    const over = { readers: [reader], entry: ENTRY, spawn, maxRounds: 1, scanLimits: { files: 1 } };
+    const count = scans();
+    during = () => { if (sleeps === 1) mine(3); };
+
+    await run(over, env(reason));
+    expect([calls.length, flagged()]).toEqual([1, false]);
+    hideBusy = reason === 'server';
+    await run(over, calls[0]?.env);
+    expect([calls.map(call => call.env[NAMES.startReasonEnv]), flagged()]).toEqual([['server', 'server'], true]);
+    hideBusy = false;
+    await run(over, calls[1]?.env);
+
+    expect([count.full(), calls.length, clock - NOW, stored(1, 2, 3), flagged()])
+      .toEqual([3, 2, 60_000, [true, true, false], false]);
+  });
+
   it('does not start another successor for the same busy session', async () => {
     init();
     mine(1);

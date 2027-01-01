@@ -1311,7 +1311,18 @@ describe('the scan', () => {
       expect([full.nextWake, known.nextWake]).toEqual([nextWake, false]);
     });
 
-    it.each(['head', 'source'] as const)('tries a busy %s once in a full pass of several rounds', async where => {
+    it('keeps only the release cache fields when a session start is busy', async () => {
+      mine(1);
+      init();
+      const readers: readonly AgentReader[] = [{ ...codex, head: () => err('LOCK_BUSY') }];
+
+      await run({ readers });
+
+      const { sessions } = JSON.parse(readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8'));
+      expect(Object.values(sessions)).toEqual([{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }]);
+    });
+
+    it.each(['head', 'source'] as const)('reports a busy %s only in the round that tried it', async where => {
       init();
       mine(1);
       mine(2);
@@ -1327,8 +1338,8 @@ describe('the scan', () => {
       const first = await run({ readers: [reader], limits });
       const second = await run({ readers: [reader], limits });
 
-      expect([first.more, second.more, second.nextWake, new Set(attempts).size, attempts.length])
-        .toEqual([true, false, true, 2, 2]);
+      expect([first.more, first.nextWake, second.more, second.nextWake, new Set(attempts).size, attempts.length])
+        .toEqual([true, true, false, false, 2, 2]);
       await run({ readers: [reader] });
       expect([attempts.at(-1), stored(1, 2)]).toEqual([attempts[0], [true, true]]);
     });
@@ -2340,6 +2351,22 @@ describe('the scan', () => {
       expect([4, 3, 2, 1].map(n => log().includes(idOf(thread(n))))).toEqual([true, true, true, false]);
       const second = await run();
       expect([second.added > 0, stored(5), log().includes(idOf(thread(1)))]).toEqual([true, [true], true]);
+    });
+
+    it('requests no extra scan for a damaged stored file and reads it again after repair', async () => {
+      const source = mine(1);
+      init();
+      await run();
+      const file = storedFile(1, 'events');
+      chmodSync(file, 0o644);
+      say(source, 'Invented next request.');
+
+      const damaged = await run();
+      const states = entries().map(entry => entry.kind === 'ours' && entry.state);
+      chmodSync(file, 0o600);
+      const repaired = await run();
+
+      expect([damaged.nextWake, states, repaired.added]).toEqual([false, ['next-wake'], 1]);
     });
 
     it('reads it again in a later pass after the mode is repaired, with no change of its source', async () => {

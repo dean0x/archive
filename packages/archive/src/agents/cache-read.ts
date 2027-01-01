@@ -34,10 +34,10 @@ export type CacheEntry =
   /** The first folder is not there and is no folder of the project. `folders` is the length of the list then. */
   | { readonly kind: 'gone'; readonly day: string; readonly folders: number }
   /**
-   * Git gave no answer, or a read gave a code that passes. `retry` marks an error that can pass without a change.
+   * Git gave no answer, or a read gave a code that passes.
    * `pass` names the last try, or `known-only` for a look. A change of the files in `beside` starts the tries again.
    */
-  | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string; readonly retry?: true }
+  | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string }
   /** The start of the session could not be read. `sig` says when a file changed. */
   | { readonly kind: 'bad'; readonly sig: string }
   /** A compressed file over the limit. The name is kept only for a session of this project. */
@@ -149,7 +149,7 @@ export const isCacheFolder: Check = value =>
 const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check>>>> = {
   other: {},
   gone: { day: matching(DAY), folders: count },
-  open: { tries: count, pass: text(MAX_TEXT_CHARS), 'beside?': digest, 'retry?': value => value === true },
+  open: { tries: count, pass: text(MAX_TEXT_CHARS), 'beside?': digest },
   bad: { sig: digest },
   large: { sig: digest, 'name?': matching(FILE_NAME, MAX_NAME_CHARS) },
   ours: {

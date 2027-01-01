@@ -8,6 +8,7 @@ import { logError } from '../errlog.js';
 import { recheckProject } from '../project.js';
 import { touchWorkerPid } from './pid.js';
 import type { PidOptions } from './pid.js';
+import type { ExtraWake } from './spawn.js';
 
 /**
  * The part of a worker round for the sessions of other agents. It runs after the captures of Claude Code. A failure
@@ -23,20 +24,18 @@ export interface AgentRounds {
   more: boolean;
   /** A scan or the flag failed. This worker tries no other one. */
   failed: boolean;
-  /** This worker or its predecessor used the one extra wake. */
-  extraWakeUsed: boolean;
+  /** One extra wake shared by this worker and its successors. */
+  extraWake: ExtraWake;
   /** The new events of the scans. */
   added: number;
 }
 
-export const newAgentRounds = (extraWakeUsed: boolean): AgentRounds => ({ more: false, failed: false, extraWakeUsed, added: 0 });
+export const newAgentRounds = (extraWake: ExtraWake): AgentRounds => ({ more: false, failed: false, extraWake, added: 0 });
 
 export interface AgentHost {
   readonly p: ProjectRef;
   /** A managed project is never scanned. */
   readonly managed: boolean;
-  /** A `watch` start asks for an extra scan even if no session waits. */
-  readonly watch: boolean;
   readonly scan: ScanOptions;
   readonly sleep: (ms: number) => Promise<void>;
   readonly pid?: PidOptions;
@@ -153,10 +152,13 @@ export async function runAgentRound(host: AgentHost, state: AgentRounds): Promis
   if (!scanned.ok) return scanned;
   // With no progress, a next round would do the same.
   state.more = scanned.value !== undefined && scanned.value.more && scanned.value.progress;
-  if (!state.extraWakeUsed && scanned.value?.outcome === 'ran' && !scanned.value.more && (host.watch || scanned.value.nextWake)) {
-    state.extraWakeUsed = true;
-    const raisedAgain = raiseWake(host.p);
-    if (!raisedAgain.ok) fail(host, state, raisedAgain.error.code);
+  if (scanned.value?.outcome === 'ran') {
+    if (scanned.value.nextWake && state.extraWake === 'free') state.extraWake = 'owed';
+    if (!scanned.value.more && state.extraWake === 'owed') {
+      state.extraWake = 'used';
+      const raisedAgain = raiseWake(host.p);
+      if (!raisedAgain.ok) fail(host, state, raisedAgain.error.code);
+    }
   }
   return ok(undefined);
 }
