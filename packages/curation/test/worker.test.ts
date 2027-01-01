@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
-import { INDEX_FILE } from '../src/core/hook-files.js';
+import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
@@ -1741,17 +1741,25 @@ describe('the commit of a model reply', () => {
     expect(failureOf(rig).count).toBe(1);
   });
 
-  it('refreshes the index without a new candidate', async () => {
+  it('refreshes the index after extract commits a candidate that is not active', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
+    const indexPath = join(rig.project.curationDir, INDEX_FILE);
     storeWrites(rig, { items: [put('existing', 'lesson', 'An active line.')], budget: { lastReviewMs: T0 } });
-    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for approval')]));
+    const index = () => good(parseIndexFile(readFileSync(indexPath)));
+    let startRevision = -1;
+    rig.script(answer(() => {
+      startRevision = index().revision;
+      return [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for approval')];
+    }));
 
-    await rig.go();
+    expect(await rig.go()).toMatchObject({ status: 'committed', deltas: 1 });
 
-    const index = readFileSync(join(rig.project.curationDir, INDEX_FILE), 'utf8');
-    expect(index).toContain('An active line.');
-    expect(index).not.toContain('Wait for approval');
+    const refreshed = index();
+    expect(startRevision).toBeGreaterThanOrEqual(0);
+    expect(refreshed.revision).toBeGreaterThan(startRevision);
+    expect(refreshed.text).toContain('An active line.');
+    expect(refreshed.text).not.toContain('Wait for approval');
   });
 
   it('keeps the commit and logs a code when the index file cannot be written', async () => {
