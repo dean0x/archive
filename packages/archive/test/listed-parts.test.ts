@@ -562,6 +562,27 @@ describe('each user of the cut', () => {
     },
   );
 
+  it('brings no line of a key from the session file of Claude Code into the store in a rerun', async () => {
+    const spy = vi.spyOn(listedParts, 'withoutListedParts').mockImplementation(text => text);
+    const path = writeSession(p.root, SESSION, [
+      userEntry(1, 'look', {}, p.root),
+      assistantEntry(2, [toolUse('t1', 'Bash', { command: 'rg -A 8 BEGIN certs' })], {}, p.root),
+      resultEntry(3, 't1', KEY_SEARCH, p.root),
+    ]);
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    spy.mockRestore();
+    expect(holds('InventedKeyBody')).toBe(false);
+
+    const report = await rerunRedaction(p, {
+      makeRunner: () => engine, ruleset: { rules: RULESET_ID, version: RULESET_VERSION + 1 },
+      sources: () => ok([{ key: 'main', path }] as const),
+    });
+
+    expect(report.ok).toBe(true);
+    expect(storedEvents(p, SESSION).at(-1)?.text).toBe(`certs/server.key:${DROP}`);
+    expect(holds('InventedKeyBody')).toBe(false);
+  });
+
   it('keeps the text after a listed part of more than 2,000 characters', async () => {
     const long = [diffLine('.env'), '@@ -1 +1 @@', `+${'word '.repeat(600)}`];
     const stored = await captureAgent([...long, ...diffOf('src/a.ts'), ...long].join('\n'));
