@@ -7,6 +7,7 @@ import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } fro
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { DEEP, DEEP_TEXT, withDeep } from '../../../tests/helpers/deep-value.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
@@ -90,7 +91,7 @@ function write(rows: readonly Raw[] | string, agent = 'main', id = SESSION): str
 }
 
 /** One session: its state, its row in the index and its main file. */
-function session(rows: readonly Raw[], state: Raw = stateOf(), id = SESSION): string {
+function session(rows: readonly Raw[] | string, state: Raw = stateOf(), id = SESSION): string {
   const path = write(rows, 'main', id);
   writeFileSync(join(sessionDir(id), 'state.json'), JSON.stringify(state));
   appendFileSync(join(home, 'session_index.jsonl'), text([indexRow(id)]));
@@ -850,5 +851,19 @@ describe('the list of the Kimi Code sessions', () => {
     symlinkSync(join(elsewhere, 'agents', 'main', 'wire.jsonl'), wireOf('agent-0'));
 
     expect(listed().sessions.map(one => [one.id, one.files.map(file => file.name)])).toEqual([[SESSION, ['main']]]);
+  });
+});
+
+describe('a tool call that nests very deep', () => {
+  it('drops the call and its result, and stores each other text', async () => {
+    const rows = [
+      metadata, user('Invented prompt before.'), toolCall('c1', 'Read', { path: 'notes.md', extra: DEEP }),
+      toolResult('c1', 'Invented result.'), user('Invented prompt after.'),
+    ];
+
+    await ingest(session(withDeep(text(rows))));
+
+    expect(texts()).toEqual(['Invented prompt before.', LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect([stored(DEEP_TEXT), stored('Invented result.')]).toEqual([false, false]);
   });
 });

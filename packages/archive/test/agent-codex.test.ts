@@ -6,6 +6,7 @@ import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } fro
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { linearRunner, running, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { DEEP, DEEP_TEXT, withDeep } from '../../../tests/helpers/deep-value.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import { codexSource, readCodexThread } from '../src/agents/codex.js';
@@ -894,4 +895,24 @@ describe('a read from the start of a session that did not change', () => {
       expect(offsets().files['main']?.mtime_ms).toBe(moved.getTime());
     },
   );
+});
+
+describe('arguments that are an object and nest very deep', () => {
+  it('drops the call and its result, and stores each other text', async () => {
+    const path = write(MAIN, withDeep(text([
+      meta(), prompt('paginated', ['Invented prompt before.']),
+      response({
+        type: 'function_call', id: 'fc_c1', name: 'exec_command', call_id: 'c1', arguments: { cmd: 'ls', extra: DEEP },
+        internal_chat_message_metadata_passthrough: { turn_id: NEW_TURN },
+      }),
+      output('c1', 'Invented result.'), prompt('paginated', ['Invented prompt after.']),
+    ])));
+
+    await ingest([path]);
+
+    expect(texts()).toEqual([
+      'Invented prompt before.', '{"paths":[],"commands":["ls"]}', LISTED_FILE_DROP, 'Invented prompt after.',
+    ]);
+    expect([stored(DEEP_TEXT), stored('Invented result.')]).toEqual([false, false]);
+  });
 });
