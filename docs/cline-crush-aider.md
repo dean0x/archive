@@ -69,7 +69,8 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 ## What can be wrong
 
 - **Typed or not:** some text that a program wrote looks like text that you typed. Examples are text from an editor or a pipe in Cline, a custom command in Crush, and `AIDER_MESSAGE` in Aider.
-- **Cline:** if the original of a copied session is gone from the disk, the archive stores the whole copy.
+- **Cline, original gone:** if Cline deletes an original before the archive stored text of its copy, the archive stores the whole copy. Then text can be there two times, and forgotten text can come back.
+- **Cline, copy first:** if the archive stores a copy before its original, the shared text is there two times.
 - **Crush:** if two databases hold the same session and one of them goes away, messages can get the mark "undone". Their text stays.
 - **Aider, after `archive forget`:** a forgotten session can come back if it has fewer than two long messages, if the history file of the main folder is gone, and if another worktree has a copy of it.
 - **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.

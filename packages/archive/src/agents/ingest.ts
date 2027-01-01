@@ -152,7 +152,9 @@ interface Context {
   readonly sessionId: SessionId;
   readonly key: Buffer;
   readonly startedAt: string;
-  readonly copyOf: SessionId | null;
+  copyOf: SessionId | null;
+  /** True if the reader names no original and `copyOf` is the one of the side file. */
+  recalled: boolean;
   /** The session that started this one as a subagent. */
   readonly parent: SessionId | null;
   imports: ImportRule;
@@ -220,6 +222,10 @@ interface Run {
   readonly storedKeys: number;
   /** For each hash, the occurrence of the next row with no native id. */
   readonly occurrences: KeyTable;
+  /** The same for the keys that the rows have in the original. */
+  readonly originalOccurrences: KeyTable;
+  /** The stored keys of the original, once a row asked for them. */
+  originalKeys?: KeyTable;
   readonly open: OpenPairs;
   /** The sessions of commands that still run, with their verdicts. */
   readonly running: RunningSessions;
@@ -688,13 +694,61 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
   return ok(seqs);
 }
 
+/** The keys of the stored events of another session, none if the store does not have it. */
+function keysOfSession({ p, maxKeys }: Context, sessionId: SessionId): Result<KeyTable> {
+  const header = findHeader(p, sessionId);
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(createKeyTable()) : header;
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  const known = storedSourceKeys(p, paths.value, maxKeys, header.value.event_count);
+  if (!known.ok) return known;
+  return known.value === 'over' ? err('INPUT_TOO_LARGE') : ok(known.value.keys);
+}
+
+/** True if the stored original holds the row, by the key that the row has there. */
+function originalHolds(context: Context, run: Run, row: ContentRow, draft: Draft): Result<boolean> {
+  const { copyOf: sessionId, key } = context;
+  if (sessionId === null) return ok(false);
+  if (run.originalKeys === undefined) {
+    const keys = keysOfSession(context, sessionId);
+    if (!keys.ok) return keys;
+    run.originalKeys = keys.value;
+  }
+  const uid = keyOf({ key, sessionId }, { occurrences: run.originalOccurrences }, row, draft)?.uid;
+  return ok(uid !== undefined && run.originalKeys.get(uid) !== undefined);
+}
+
+/** A row of a copy, and whether the row stands only in the copy. */
+interface Compared {
+  readonly draft: Draft;
+  readonly onlyHere: boolean;
+}
+
+/**
+ * A row that the stored original holds is not only in the copy. A reader that lost its original can not say which rows
+ * are old: then a row that the original holds, and a row from before the copy began, is imported.
+ */
+function againstOriginal(context: Context, run: Run, row: ContentRow, draft: Draft): Result<Compared> {
+  const onlyHere = row.onlyHere === true;
+  // Only these two cases ask the original, so its events are read for no other session.
+  if (row.away === true || !(context.recalled || (onlyHere && context.imports === 'not-held'))) {
+    return ok({ draft, onlyHere });
+  }
+  const held = originalHolds(context, run, row, draft);
+  if (!held.ok) return held;
+  if (!context.recalled) return ok({ draft, onlyHere: !held.value });
+  const given = row.time === null ? undefined : normalizeTime(row.time.at);
+  const old = held.value || given === undefined || given < context.startedAt;
+  return ok({ draft: old ? { ...draft, imported: true } : draft, onlyHere: !held.value });
+}
+
 /**
  * True for an imported row that a session takes as its own: its original does not hold it now, or it is stored here, so
  * that the read gives it no mark as undone. Such a row is not listed as imported: else the next read stores each row.
  */
-function isOwn(context: Context, run: Run, row: ContentRow, draft: Draft): boolean {
+function isOwn(context: Context, run: Run, row: ContentRow, { draft, onlyHere }: Compared): boolean {
   if (context.imports !== 'not-held' || !draft.imported) return false;
-  if (row.onlyHere === true) return true;
+  if (onlyHere) return true;
   // The key of a row with a native id does not depend on the rows before it.
   return (row.nativeId ?? '') !== '' && run.keys.get(keyOf(context, run, row, draft)?.uid ?? '') !== undefined;
 }
@@ -710,8 +764,10 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
     const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
     if (row.away !== true) countUnknown(run, name, row.position, row.bytes);
   } else {
-    const made = draftOf(context, run, row);
-    const draft = isOwn(context, run, row, made) ? { ...made, imported: false } : made;
+    const compared = againstOriginal(context, run, row, draftOf(context, run, row));
+    if (!compared.ok) return compared;
+    const made = compared.value.draft;
+    const draft = isOwn(context, run, row, compared.value) ? { ...made, imported: false } : made;
     // A skipped row gets no key, so it does not count for the equal rows of the session itself.
     if (row.away !== true && (!draft.imported || context.imports === 'all')) {
       const keys = keyOf(context, run, row, draft);
@@ -1024,6 +1080,7 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
   const { keys, lastSeq } = stored.known;
   return {
     full, stored, keys, storedKeys: keys.size, occurrences: keys.countByHash(covered),
+    originalOccurrences: createKeyTable(),
     open: restoreOpenPairs(Object.fromEntries(calls)),
     running: createRunningSessions(context.source.session.agent, Object.fromEntries(pairs)),
     tools: createCallTools(context.key), rows: createSeenRows(context.key),
@@ -1174,7 +1231,7 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions, sh
   const starter = parent === null ? undefined : sessionIdFor(session.way, session.agent, parent);
   return ok({
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
-    copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
+    copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null, recalled: false,
     parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
     imports: 'all', maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
     names: new Map(),
@@ -1207,14 +1264,35 @@ function refuse(context: Target): Result<Stop> {
   return written.ok ? ok('tombstoned') : written;
 }
 
-/** True if the store holds no imported row of this session, also if it has no session or no readable side file. */
-function holdsNoImported({ p, sessionId }: Context): Result<boolean> {
+/** The side file of a stored session, or undefined if the store has no session or no readable side file. */
+function storedSide({ p, sessionId }: Context): Result<SideFile | undefined> {
   const header = findHeader(p, sessionId);
-  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(true) : header;
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(undefined) : header;
   const paths = pathsForHeader(header.value);
   if (!paths.ok) return paths;
   const record = readSideFile(p, paths.value);
-  return record.ok ? ok(record.value.state !== 'known' || record.value.side.imported.length === 0) : record;
+  return record.ok ? ok(record.value.state === 'known' ? record.value.side : undefined) : record;
+}
+
+/** True if the store holds no imported row of this session, also if it has no session or no readable side file. */
+function holdsNoImported(context: Context): Result<boolean> {
+  const side = storedSide(context);
+  return side.ok ? ok((side.value?.imported.length ?? 0) === 0) : side;
+}
+
+/**
+ * A reader can lose the original of a copy: its agent deleted it, or it can not be read. Then the one that the side
+ * file of the session holds stays, and the rules for copies work with it. A session from `add` names none.
+ */
+async function recallOriginal(context: Context): Promise<Result<void>> {
+  if (context.copyOf !== null || context.source.session.way === 'add') return ok(undefined);
+  const side = storedSide(context);
+  if (!side.ok) return side;
+  const original = side.value?.copy_of ?? null;
+  if (original === null || original === context.sessionId) return ok(undefined);
+  context.copyOf = original;
+  context.recalled = true;
+  return await context.options.beforeTests?.([original]) ?? ok(undefined);
 }
 
 /**
@@ -1257,6 +1335,8 @@ async function ingest(
     const stop = refuse(context);
     return stop.ok ? result(stop.value) : stop;
   }
+  const recalled = await recallOriginal(context);
+  if (!recalled.ok) return recalled;
   const rule = importRule(context, tombstones.value);
   if (!rule.ok) return rule;
   context.imports = rule.value;

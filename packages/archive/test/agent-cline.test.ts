@@ -665,16 +665,42 @@ describe('a copy of a session', () => {
     expect(side(A).imported).not.toEqual([]);
   });
 
-  it('keeps every row when the original is deleted', async () => {
+  it('keeps every row when the original was never stored and is deleted', async () => {
     original();
     undo();
-    await ingest(O);
     rmSync(sessionFolder(sessions, O), { recursive: true });
 
     expect(source(A).session.copyOf).toBeNull();
     await ingest(A);
 
     expect(texts(A)).toHaveLength(3);
+  });
+
+  const forkOf = (name: string): Partial<ClineSpec> => ({ metadata: { fork: { forkedFromSessionId: name } } });
+
+  it.each<readonly [string, Partial<ClineSpec>, (path: string) => void]>([
+    ['is deleted, with no mark', {}, path => rmSync(path)],
+    ['is deleted, with the mark of a fork', forkOf(O), path => rmSync(path)],
+    ['stays cut', {}, path => { truncateSync(path, 600); age(path); }],
+  ])('stores no text of a stored original again when its document %s', async (_name, mark, break_) => {
+    original();
+    save([u1, a1, fresh('m05', 'Invented prompt after the undo.', 1)], { id: A, startedAt: at(1), ...mark });
+    await ingest(O);
+    await ingest(A);
+    break_(documentPath(sessions, O));
+    // A row from before the copy began that the original does not hold stands only in the copy.
+    save([
+      clinePrompt('m01', 'Invented first prompt, edited.'), a1, u2, fresh('m05', 'Invented prompt after the undo.', 1),
+      fresh('m06', 'Invented later prompt.', 3),
+    ], { id: A, startedAt: at(1), ...mark });
+
+    await ingest(A);
+
+    expect(texts(A)).toEqual([
+      'Invented prompt after the undo.', 'Invented first prompt, edited.', 'Invented later prompt.',
+    ]);
+    expect([side(A).copy_of, undone(A)]).toEqual([idOf(O), []]);
+    expect((await ingest(A)).added).toBe(0);
   });
 
   it('keeps a row that the original does not hold now, also with the same id', async () => {

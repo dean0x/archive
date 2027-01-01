@@ -615,6 +615,22 @@ function withoutOtherProjects(round: Round, agent: Agent, source: FormSource): F
   };
 }
 
+/**
+ * True for a copy whose original is on the disk, not stored and read again later: a copy that is stored before its
+ * original stores all its rows a second time. Of two sessions of the store's list, only the one that began earlier is
+ * waited for, so that two copies never wait for each other. The checks of a start have an end.
+ */
+function awaitsOriginal(round: Round, agent: Agent, entry: Ours, { session: { copyOf } }: FormSource): boolean {
+  if (copyOf === null || copyOf.agent !== agent.reader.agent) return false;
+  const key = digestOf(round, agent, copyOf.nativeId);
+  const original = round.listed.has(key) ? round.entries.get(key) : undefined;
+  if (original?.kind === 'open') return original.tries < MAX_GIT_TRIES;
+  if (original?.kind !== 'ours' || (original.state !== 'todo' && original.state !== 'next-wake')) return false;
+  if (moment(original.start) >= moment(entry.start)) return false;
+  const header = findHeader(round.p, original.id);
+  return !header.ok && header.error.code === 'NOT_FOUND';
+}
+
 /** The source, with no read that is whole: a stored event that it does not give is not marked as gone. */
 function neverWhole(source: FormSource): FormSource {
   return {
@@ -811,6 +827,9 @@ async function readSession(
     return ok({ entry: notOurs(round, found.key, owner, tried), added: 0, bytes: 0 });
   }
   const linked = withoutOtherProjects(round, found.agent, source.value);
+  if (awaitsOriginal(round, found.agent, entry, linked)) {
+    return ok({ entry: failed(round, found, entry, 'CONCURRENT_CHANGE', tried), added: 0, bytes: 0 });
+  }
   const read = counted(found.partial ? neverWhole(linked) : linked);
   const { maxKeys } = options;
   let uncovered = false;

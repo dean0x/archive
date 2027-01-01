@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NAMES, parseAgentKey } from '@internal/contract';
+import { NAMES, err, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -286,6 +286,51 @@ describe('a copy of a Cline session', () => {
     await run();
 
     expect([texts(COPY), everything().includes(VALUE)]).toEqual([['Invented prompt after the undo.'], false]);
+  });
+
+  const forkOf = (name: string): Partial<ClineSpec> => ({ metadata: { fork: { forkedFromSessionId: name } } });
+
+  it.each<readonly [string, Partial<ClineSpec>]>([['with no mark', {}], ['with the mark of a fork', forkOf(ORIGINAL)]])(
+    'does not bring the text of a forgotten and deleted original back through a stored copy %s', async (_name, mark) => {
+      const old = [clinePrompt('m01', line(VALUE)), clineAnswer('m02', [clineText('Invented first answer.')])];
+      const fresh = clinePrompt('m05', 'Invented new wish.', { ts: Date.parse('2026-12-29T09:05:00.000Z') });
+      const later = clineAnswer('m06', [clineText('Invented later answer.')], { ts: Date.parse('2026-12-29T09:06:00.000Z') });
+      const write = (messages: readonly Raw[]): void => {
+        save(messages, { id: COPY, startedAt: '2026-12-29T09:01:00.000Z', ...mark });
+      };
+      original();
+      write([...old, fresh]);
+      await run();
+      unwrap(forgetSessions(p, [idOf(ORIGINAL)]));
+      rmSync(join(sessions, ORIGINAL), { recursive: true });
+      write([...old, fresh, later]);
+
+      await run();
+
+      expect([texts(COPY), everything().includes(VALUE)])
+        .toEqual([['Invented new wish.', 'Invented later answer.'], false]);
+    });
+
+  it('reads a copy after its original, also when the original has to be read again', async () => {
+    original();
+    copy();
+    let failures = 1;
+    const once_: AgentReader = {
+      ...reader(),
+      source: (session, key, owner) => {
+        if (session.id !== ORIGINAL || failures === 0) return reader().source(session, key, owner);
+        failures -= 1;
+        return err('CONCURRENT_CHANGE');
+      },
+    };
+
+    await run({ readers: [once_] });
+    const early = stored(COPY);
+    await run({ readers: [once_] });
+    await run({ readers: [once_] });
+
+    expect([early, texts(ORIGINAL).length, texts(COPY)])
+      .toEqual([false, 2, ['Invented prompt after the undo.']]);
   });
 
   it('loses no row when the original is read after the copy', async () => {
