@@ -2,7 +2,7 @@ import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@in
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import {
-  chooseCurator, curatorNames, findCurator, missingRunnerNote, openRunnerNote, setCuratorModel, writerNote,
+  chooseCurator, curatorNames, findCurator, missingRunnerNote, notesStoreVersion, openRunnerNote, setCuratorModel, writerNote,
 } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { foundLines, hasMcpEntry, olderLines, problemLines } from './join-lines.js';
@@ -161,6 +161,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
       p = standalone.value;
       modeChanged = true;
     }
+    const oldNotesVersion = notesStoreVersion(p);
     let curatorChanged = false;
     if (curator !== undefined) {
       // The install of curation finds a fixed curator.
@@ -171,6 +172,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     const registrations = switching ? context.registry.filter(entry => entry.name === NAMES.curationDir) : context.registry;
     const installed = installModules(p, registrations, env);
     if (!installed.ok) return installed;
+    const notesUpgraded = oldNotesVersion === 1 && notesStoreVersion(p) === 2;
     runnerNote = openRunnerNote(p);
     missingNote = missingRunnerNote(p);
     let modelChanged = false;
@@ -197,14 +199,15 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     const after = lifecycle.installFingerprint(plan.value.root);
     if (!after.ok) return after;
     const unchanged = !curatorChanged && !modelChanged && joined?.changed !== true && after.value === before.value;
-    return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(p) });
+    return ok({ unchanged, notesUpgraded, storeNote: lifecycle.unusedLegacyStoreNote(p) });
   });
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
-  const { unchanged, storeNote } = done.value;
+  const { unchanged, notesUpgraded, storeNote } = done.value;
   const note = mcpState === 'foreign' ? mcpForeign : mcpUnavailable;
   const mcpNote = mcpState === undefined ? undefined : note(joined === undefined || !hasMcpEntry(joined));
   return success(unchanged ? 'already initialized' : 'initialized',
+    ...(notesUpgraded ? ['The notes store now uses format 2. Version 0.3 cannot read it.'] : []),
     ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(joined === undefined ? [] : foundLines(joined)),

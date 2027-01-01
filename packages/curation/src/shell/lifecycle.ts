@@ -6,7 +6,7 @@ import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
-import { checkStoreUpgrade, deadlineIn } from './db.js';
+import { checkStoreUpgrade, closeStore, deadlineIn, openStoreReadOnly } from './db.js';
 import { missingRunnerLine, openRunnerLine, writerLine } from '../core/report.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
@@ -64,6 +64,7 @@ export interface LifecycleOptions {
 export interface Lifecycle {
   readonly install: Install;
   readonly checkUpgrade: (p: ProjectRef, env?: EnvMap) => Result<void>;
+  readonly notesStoreVersion: (p: ProjectRef) => number | undefined;
   /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
@@ -135,6 +136,11 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     checkUpgrade: (p, supplied) => toContractResult(checkStoreUpgrade(p, {
       archive, deadline: deadlineIn(base.busyMs, base.clock), env: supplied ?? env(),
     })),
+    notesStoreVersion: p => {
+      const opened = openStoreReadOnly(p, { archive, deadline: deadlineIn(base.busyMs, base.clock) });
+      if (!opened.ok) return undefined;
+      return closeStore(opened.value).ok ? opened.value.version : undefined;
+    },
 
     openRunnerNote: p => {
       const state = initRunner(p);
