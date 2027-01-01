@@ -154,6 +154,27 @@ it('sets the class of a check from the oldest note and defers a note of another 
   expect([...rig.requests[1]?.batch.batch.keys() ?? []]).toEqual([`${source}#1`]);
 });
 
+it.each(['opencode', 'goose', 'cline'])('activates a wish of two sessions of %s only after the second look', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent), prompt(rig, 2, agent)];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+  rig.script(checkReply());
+
+  expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'check' });
+  expect([...rig.requests[0]?.batch.batch.keys() ?? []].toSorted()).toEqual(evidence.map(({ sessionId }) => `${sessionId}#1`));
+  expect(notes(rig)).toMatchObject([{ state: 'active', look: 'kept' }]);
+});
+
+it.each(['crush', 'aider'])('does not activate a wish whose sources are sessions of %s', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent), prompt(rig, 2, agent)];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+  rig.script(checkReply());
+
+  await rig.go();
+  expect(notes(rig)).toMatchObject([{ state: 'candidate' }]);
+});
+
 it('leaves a wish to wait if an agent is off and the remaining source is not enough', async () => {
   const rig = createRig();
   const evidence = [prompt(rig, 1), prompt(rig, 2, 'pi')];

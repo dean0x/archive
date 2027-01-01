@@ -2471,27 +2471,40 @@ describe('one trust class in each run', () => {
   });
 });
 
-// The history file of Aider and the database of Crush are in the project, so two of their sessions make no note active.
-// Each prompt here has the mark `later`, so only the class keeps a note a candidate.
-describe('a wish that two sessions of another agent repeat', () => {
-  const wish = (label: string): string[] => ['Always indent with tabs.', ...texts(label, 4)];
-
-  it.each([
-    ['two sessions of Aider', 'aider', 'aider', 3, 'candidate'],
-    ['two sessions of Crush', 'crush', 'crush', 3, 'candidate'],
-    ['one session of Aider and one of Crush', 'aider', 'crush', 3, 'candidate'],
-    // The control: an agent with no file of its own in the project.
-    ['two sessions of Codex', 'codex', 'codex', 2, 'active'],
-  ])('gives the note of %s the state that the class of the sessions allows', async (_name, one, two, trust, state) => {
+// The history file of Aider and the database of Crush are in the project, so their sessions support no note. A message
+// to one of the other agents counts only together with a second source. Codex is the control.
+describe('a rule that sessions of another agent hold', () => {
+  const rule = (label: string): string[] => ['Always indent with tabs.', ...texts(label, 4)];
+  /** The notes after one extract of a session of each agent, where the note cites the rule of each session. */
+  async function noteOf(type: 'wish' | 'lesson', agents: readonly string[], mark: 'typed' | 'later') {
     const rig = createRig();
-    otherSession(rig, agentId(1), wish('First'), { agent: one });
-    otherSession(rig, agentId(2), wish('Second'), { agent: two });
-    rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
-
+    const ids = agents.map((agent, at) => {
+      const id = agentId(at + 1);
+      const prompts = rule(`Session ${at + 1}`);
+      otherSession(rig, id, prompts, { agent, prompts: prompts.map((_, index) => [index + 1, 1, mark] as const) });
+      return id;
+    });
+    const add = addLesson(ids.map(id => cite(id, 1)));
+    if (add.kind !== 'add') throw new Error('The fixture makes a new note');
+    rig.script(answer(() => [{ ...add, fields: { ...add.fields, type } }]));
     await rig.go();
+    return { classes: classes(rig), notes: rig.snapshot().items.map(({ state, look }) => [state, look]) };
+  }
 
-    expect(classes(rig)).toEqual([trust]);
-    expect(rig.snapshot().items.map(item => item.state)).toEqual([state]);
+  describe.each(['wish', 'lesson'] as const)('as a %s', type => {
+    it.each([
+      ['codex', 2], ['opencode', 2], ['goose', 2], ['cline', 2], ['crush', 3], ['aider', 3],
+    ] as const)('gets no second look from one session of %s, also if its record says typed', async (agent, trust) => {
+      expect(await noteOf(type, [agent], 'typed')).toEqual({ classes: [trust], notes: [['candidate', 'none']] });
+    });
+
+    it.each([
+      ['codex', 'codex', 2, 'ready'], ['opencode', 'opencode', 2, 'ready'], ['goose', 'goose', 2, 'ready'],
+      ['cline', 'cline', 2, 'ready'], ['opencode', 'goose', 2, 'ready'],
+      ['crush', 'crush', 3, 'none'], ['aider', 'aider', 3, 'none'], ['aider', 'crush', 3, 'none'],
+    ] as const)('from a session of %s and one of %s in class %i has the look %s', async (one, two, trust, look) => {
+      expect(await noteOf(type, [one, two], 'later')).toEqual({ classes: [trust], notes: [['candidate', look]] });
+    });
   });
 });
 
