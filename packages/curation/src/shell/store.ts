@@ -807,7 +807,7 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> 
     insertItem(tx, item, look ?? 'none', replaces ?? null, nowMs);
     if (copySourcesFrom !== undefined) {
       tx.run(`INSERT INTO item_sources (item_id, session_id, seq, gone)
-        SELECT ?, session_id, seq, 0 FROM item_sources WHERE item_id = ? AND gone = 0`, item.id, copySourcesFrom);
+        SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, item.id, copySourcesFrom);
     }
     const linked = linkSources(tx, item, evidence);
     return linked.ok ? ok(undefined) : linked;

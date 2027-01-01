@@ -280,7 +280,7 @@ function createItem(
   id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], context: CuratorContext,
   original: RuleItem | null = null, copySources = false,
 ): CurationResult<RuleItem> {
-  const copied = copySources ? original?.sources.filter(source => !source.gone) ?? [] : [];
+  const copied = copySources ? original?.sources ?? [] : [];
   const sources = extendSources(copied, evidence);
   if (!sources.ok) return sources;
   const { nowMs, sessions, counts } = context;

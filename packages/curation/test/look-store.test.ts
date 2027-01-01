@@ -8,7 +8,7 @@ import type { ItemId } from '../src/core/schema.js';
 import type { Store } from '../src/shell/db.js';
 import * as store from '../src/shell/store.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { purgeItems } from '../src/shell/purge-tx.js';
+import { purgeItems, purgeSessions } from '../src/shell/purge-tx.js';
 import { planDeltas, planMaintenance } from '../src/shell/worker-commit.js';
 import type { DeltaPlanInput } from '../src/shell/worker-commit.js';
 import { closeAll, commitItems, good, itemId, LIMIT, openFixtureStore, put, rawDb, sessionId, T0 } from './fixtures/curation-store.js';
@@ -67,6 +67,22 @@ it('stores a patch as a ready replacement with the live links of the original', 
     expect.objectContaining({ state: 'candidate', look: 'ready', replaces: original,
       sources: [{ sessionId: sessionId(1), gone: false }, { sessionId: source, gone: false }] }),
   ]));
+});
+
+it.each([false, true])('purges a patch and its text copies with a gone source (buried: %s)', buried => {
+  const env = fixture();
+  rawDb(env, db => db.prepare('UPDATE item_sources SET gone = 1 WHERE item_id = ?').run(original));
+  const next = propose(env, 'patch', source);
+  commitItems(env, [{ kind: 'put', item: { ...next, fields: { ...next.fields, line: 'Use a flat box.' } } }]);
+  if (buried) commitItems(env, [{ kind: 'bury', itemId: next.id, reason: 'The note expired.' }]);
+  const copies = () => rawDb(env, db => db.prepare(`SELECT body FROM items WHERE id = ?
+    UNION ALL SELECT body FROM history WHERE item_id = ?
+    UNION ALL SELECT body FROM graveyard WHERE item_id = ?`).all(next.id, next.id, next.id));
+  expect(copies()).toEqual([{ body: 'Body original' }, { body: 'Body original' }]);
+
+  good(purgeSessions(env.store, { archive, stages: noStages, now: () => T0 + 40, busyMs: 2_000 }, [sessionId(1)]));
+
+  expect(copies()).toEqual([]);
 });
 
 it('keeps a retired proposal in the chain when a newer one takes its place', () => {
