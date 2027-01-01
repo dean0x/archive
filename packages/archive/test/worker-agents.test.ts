@@ -359,6 +359,35 @@ describe('a busy session', () => {
       .toEqual([2, 2, [false], 60_000, false, 0]);
   });
 
+  it('tries the session in a full scan after both earlier reads found it busy', async () => {
+    init();
+    const path = mine(1);
+    const attempts: number[] = [];
+    const reader = busyReader(() => {
+      attempts.push(clock - NOW);
+      return clock === NOW;
+    });
+    const count = scans();
+
+    const report = await run({ readers: [reader], between: step => {
+      if (step === 'before-pid-release' && attempts.length === 1) say(path, 'An invented later request.');
+    } }, env('server'));
+
+    expect([attempts, report.rounds, count.full(), count.all(), stored(1), flagged()])
+      .toEqual([[0, 0, 60_000], 2, 2, 3, [true], false]);
+  });
+
+  it('stores a session whose start was busy in the first full scan', async () => {
+    init();
+    mine(1);
+    const reader: AgentReader = { ...codex, head: (session, key) => clock === NOW ? err('LOCK_BUSY') : codex.head(session, key) };
+    const count = scans();
+
+    const report = await run({ readers: [reader] }, env('server'));
+
+    expect([report.rounds, count.full(), clock - NOW, stored(1), flagged()]).toEqual([2, 2, 60_000, [true], false]);
+  });
+
   it('does not start another successor for the same busy session', async () => {
     init();
     mine(1);

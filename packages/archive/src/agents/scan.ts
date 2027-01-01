@@ -60,6 +60,7 @@ const MAX_NAMES = 100;
 const MAX_FAULTY_SESSIONS = 3;
 /** A read that failed with one of these is tried again in the next pass, also with no change of its files. */
 const PASSING: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['LOCK_BUSY', 'IO_ERROR', 'CONCURRENT_CHANGE']);
+const LOOK_PASS = 'known-only';
 /** Raise the number when a repair lets sessions be read that failed before. */
 const FAILED_MARK = 'failed 1';
 
@@ -107,7 +108,7 @@ export interface ScanReport {
   readonly added: number;
   /** True if the next round has more to do. */
   readonly more: boolean;
-  /** A full scan left a session in `next-wake` or a list with an error that can pass. */
+  /** A full scan left a session in `next-wake` or a list or start with an error that can pass. */
   readonly nextWake: boolean;
   /** The end of the last full pass. */
   readonly stamp: string | null;
@@ -151,7 +152,7 @@ interface Round {
   readonly decision: DecisionFile;
   readonly folders: readonly string[];
   readonly roots: RootCache;
-  /** The stamp of the last full pass. A read or a try that carries it was in this pass. */
+  /** The stamp of the last full pass, or `LOOK_PASS` for a look that does not take a full try. */
   readonly pass: string;
   readonly day: string;
   readonly listed: Map<string, Found>;
@@ -393,7 +394,10 @@ function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, t
   if (owner.ok) return owner.value === 'other' ? { kind: 'other' } : { kind: 'gone', day: round.day, folders: round.folders.length };
   const before = round.entries.get(key);
   const counted = before?.kind === 'open' && (before.beside === undefined || before.beside === tried) ? before.tries : 0;
-  return { kind: 'open', tries: counted + 1, pass: round.pass, beside: tried };
+  return {
+    kind: 'open', tries: counted + 1, pass: round.pass, beside: tried,
+    ...(PASSING.has(owner.error.code) ? { retry: true } : {}),
+  };
 }
 
 const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
@@ -1009,10 +1013,13 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
 
   const now = options.now ?? Date.now;
   const limits = { ...SCAN_LIMITS, ...options.limits };
+  const knownOnly = options.knownOnly === true;
+  const stampBefore = cache.value.stamp;
+  const fullPass = stampBefore === LOOK_PASS ? '' : stampBefore ?? '';
   const round: Round = {
     p, options: { ...options, indexer: options.indexer ?? createIndexer() }, hmac: Buffer.from(state.value.hmac_key, 'hex'),
     decision: decision.decision, folders: work.value.folders, roots: options.roots ?? new Map(),
-    pass: cache.value.stamp ?? '', day: new Date(now()).toISOString().slice(0, 10),
+    pass: knownOnly ? LOOK_PASS : fullPass, day: new Date(now()).toISOString().slice(0, 10),
     listed: new Map(), entries: new Map(cache.value.sessions), changed: new Map(), origins: new Map(),
     access: new Map(), busy: new Set(),
   };
@@ -1029,7 +1036,6 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (lists.limited) reached.add('listing');
   if (work.value.limited) reached.add('folders');
 
-  const knownOnly = options.knownOnly === true;
   /** The reads whose writes wait for a group write. */
   let waiting: Waiting[] = [];
   // Asked each time. A round that keeps nothing yet goes on, so each round has progress.
@@ -1055,7 +1061,8 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     if (checked.value.faulty) faulty += 1;
   }
 
-  const mine = [...round.listed.values()].flatMap(found => {
+  const listed = [...round.listed.values()];
+  const mine = listed.flatMap(found => {
     const entry = round.entries.get(found.key);
     return entry?.kind === 'ours' ? [{ found, entry }] : [];
   });
@@ -1232,10 +1239,14 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (broken !== undefined) return err(broken);
   if (written.value.limited) reached.add('cache');
   if (totals.some(one => one.limited)) reached.add('names');
+  const retryStart = ({ key }: Found): boolean => {
+    const entry = round.entries.get(key);
+    return entry?.kind === 'open' && entry.retry === true && entry.tries < MAX_GIT_TRIES;
+  };
   return ok({
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
     added, more, stamp: stamp ?? cache.value.stamp, limits: [...reached],
-    nextWake: !knownOnly && (lists.retry || open.some(({ found }) => {
+    nextWake: !knownOnly && (lists.retry || listed.some(retryStart) || open.some(({ found }) => {
       const entry = round.entries.get(found.key);
       return !settled.has(found.key) && entry?.kind === 'ours' && entry.state === 'next-wake';
     })),

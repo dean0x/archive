@@ -34,10 +34,10 @@ export type CacheEntry =
   /** The first folder is not there and is no folder of the project. `folders` is the length of the list then. */
   | { readonly kind: 'gone'; readonly day: string; readonly folders: number }
   /**
-   * Git gave no answer, or a read gave a code that passes. `pass` is the stamp of the pass of the last try. `beside` says
-   * that the files of the try, its own and those beside it, are as they were then: a change of one starts the tries again.
+   * Git gave no answer, or a read gave a code that passes. `retry` marks an error that can pass without a change.
+   * `pass` names the last try, or `known-only` for a look. A change of the files in `beside` starts the tries again.
    */
-  | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string }
+  | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string; readonly retry?: true }
   /** The start of the session could not be read. `sig` says when a file changed. */
   | { readonly kind: 'bad'; readonly sig: string }
   /** A compressed file over the limit. The name is kept only for a session of this project. */
@@ -54,7 +54,7 @@ export type CacheEntry =
     readonly sig: string;
     /** For a waiting session, the entry of its agent in the decision file, else `''`. */
     readonly cover: string;
-    /** The stamp of the pass of the last read. */
+    /** The stamp of the pass of the last read, or `known-only` for a look. */
     readonly pass: string;
     /** The added agent of a held session of `add`. No reader has such a session. */
     readonly agent?: string;
@@ -149,7 +149,7 @@ export const isCacheFolder: Check = value =>
 const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check>>>> = {
   other: {},
   gone: { day: matching(DAY), folders: count },
-  open: { tries: count, pass: text(MAX_TEXT_CHARS), 'beside?': digest },
+  open: { tries: count, pass: text(MAX_TEXT_CHARS), 'beside?': digest, 'retry?': value => value === true },
   bad: { sig: digest },
   large: { sig: digest, 'name?': matching(FILE_NAME, MAX_NAME_CHARS) },
   ours: {

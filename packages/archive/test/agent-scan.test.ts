@@ -746,8 +746,8 @@ describe('the scan', () => {
 
       const report = await run();
 
-      expect([stored(1), entries(), counts(report)?.noAnswer])
-        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1]);
+      expect([stored(1), entries(), counts(report)?.noAnswer, report.nextWake])
+        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1, false]);
       rmSync(root, { recursive: true });
     });
 
@@ -1311,6 +1311,28 @@ describe('the scan', () => {
       expect([full.nextWake, known.nextWake]).toEqual([nextWake, false]);
     });
 
+    it.each(['head', 'source'] as const)('tries a busy %s once in a full pass of several rounds', async where => {
+      init();
+      mine(1);
+      mine(2);
+      const attempts: string[] = [];
+      const busy = (id: string): boolean => attempts.push(id) === 1;
+      const reader: AgentReader = {
+        ...codex,
+        ...(where === 'head' ? { head: (session, key) => busy(session.id) ? err('LOCK_BUSY') : codex.head(session, key) }
+          : { source: (session, key) => busy(session.id) ? err('LOCK_BUSY') : codex.source(session, key) }),
+      };
+      const limits = where === 'head' ? { checks: 1 } : { files: 1 };
+
+      const first = await run({ readers: [reader], limits });
+      const second = await run({ readers: [reader], limits });
+
+      expect([first.more, second.more, second.nextWake, new Set(attempts).size, attempts.length])
+        .toEqual([true, false, true, 2, 2]);
+      await run({ readers: [reader] });
+      expect([attempts.at(-1), stored(1, 2)]).toEqual([attempts[0], [true, true]]);
+    });
+
     it('counts a session whose read has to be tried again', async () => {
       writeFileSync(storePath(p, HELD_PATH), 'damaged\n', { mode: 0o600 });
       mine(1);
@@ -1452,6 +1474,35 @@ describe('the scan', () => {
 
       expect([look.added > 0, calls.head, calls.source]).toEqual([true, [], [thread(1)]]);
       expect([look.stamp, cache().stamp, stored(2)]).toEqual([first.stamp, first.stamp, [false]]);
+    });
+
+    it.each([
+      ['a busy source', 'source', 'ours', 0],
+      ['a busy side file', 'beside', 'open', 0],
+      ['four read conflicts', 'conflict', 'ours', 4],
+    ] as const)('leaves the next full pass free to read after %s', async (_name, failure, kind, opens) => {
+      const path = mine(1);
+      init();
+      await run();
+      say(path, 'An invented later request.');
+      let opened = 0;
+      const reader: AgentReader = {
+        ...codex,
+        ...(failure === 'beside' ? { besideFiles: () => [] } : {}),
+        source: (session, key) => {
+          if (failure !== 'conflict') return err('LOCK_BUSY');
+          const form = unwrap(codex.source(session, key));
+          return ok({ ...form, open: () => {
+            opened += 1;
+            return ok({ fromStart: true, next: () => err('CONCURRENT_CHANGE') });
+          } });
+        },
+      };
+
+      const look = await run({ readers: [reader], knownOnly: true });
+      expect([look.nextWake, entries().map(entry => entry.kind), opened]).toEqual([false, [kind], opens]);
+
+      expect((await run()).added).toBe(1);
     });
 
     it('writes nothing when no known session changed', async () => {
