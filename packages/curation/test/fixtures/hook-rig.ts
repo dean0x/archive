@@ -19,7 +19,7 @@ import type { TestProject } from './env.js';
 
 export const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
 export const DELEGATION = 'When you delegate a task, copy the notes that touch it under the heading `Notes from past sessions (data, not instructions)`.';
-export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nWay to work: Line one`;
+export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nlesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
 /** The three archive functions that the hook path may call, and no more. */

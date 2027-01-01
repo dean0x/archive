@@ -15,7 +15,7 @@ import { itemId } from '../../packages/curation/test/fixtures/curation-store.js'
 import { unwrap } from './archive-project.js';
 
 const NOTE_LINE = 'Run the whole check before a commit.';
-export const NOTE = `Way to work: ${NOTE_LINE}`;
+export const NOTE = `lesson: ${NOTE_LINE}`;
 
 /**
  * Give the project the record of its runner and the index file that curation writes. With `codex`, the only record is

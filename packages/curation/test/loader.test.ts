@@ -83,7 +83,7 @@ describe('the loader through the curation handler', () => {
       writeIndex(rig.project, `${CONTEXT_FRAME}${lines.join('\n')}`, { items });
 
       const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
-      expect(text).toContain('What you want: Smaller examples\nDecision: Local stores\nTrap: Missing keys\nWay to work: Short notes');
+      expect(text).toContain('The user wants: Smaller examples\ndecision: Local stores\npitfall: Missing keys\nlesson: Short notes');
     });
     function ledgerOnly(name = "archive's notes' entry.js"): { rig: Rig; entry: string; ledger: string } {
       const entry = join(emptyRoot(false), name);
@@ -115,7 +115,7 @@ describe('the loader through the curation handler', () => {
       const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
 
       expect(text).toContain(`\nTo search notes, run: '${process.execPath}' '${entry}' notes\n`);
-      expect(text.endsWith('Way to work: Line one')).toBe(true);
+      expect(text.endsWith('lesson: Line one')).toBe(true);
     });
 
     it('leaves out the command when the entry path has a line break', () => {
@@ -130,7 +130,7 @@ describe('the loader through the curation handler', () => {
         id: itemId(`note-${n}`), title: 'Lesson title', body: 'A'.repeat(1_000), why: 'B'.repeat(300),
       }));
       const kinds = ['wish', 'decision', 'pitfall', 'lesson'];
-      const labels = ['What you want', 'Decision', 'Trap', 'Way to work'];
+      const labels = ['The user wants', 'decision', 'pitfall', 'lesson'];
       const bodies = items.map((_, n) => `Note ${String(n).padStart(2, '0')} ${'x'.repeat(102)}`);
       const lines = bodies.map((body, n) => `${kinds[Math.floor(n / 10)]}: ${body}`);
       writeIndex(rig.project, `${CONTEXT_FRAME}${lines.join('\n')}`, { items });
@@ -173,8 +173,8 @@ describe('the loader through the curation handler', () => {
       const context = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
 
       expect([...context].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
-      expect(context.includes(DELEGATION) && context.includes("' notes\nWay to work: x")).toBe(true);
-      expect(context.endsWith(tail.replaceAll('lesson:', 'Way to work:'))).toBe(true);
+      expect(context.includes(DELEGATION) && context.includes("' notes\nlesson: x")).toBe(true);
+      expect(context.endsWith(tail)).toBe(true);
     });
   });
 
@@ -435,14 +435,14 @@ describe('the loader through the curation handler', () => {
     };
     const lines = (): readonly string[] => {
       const result = rig.call('SessionStart', { source: 'startup' });
-      return result.ok ? (result.value.additionalContext ?? '').split('\n').filter(line => line.startsWith('Way to work: ')) : [];
+      return result.ok ? (result.value.additionalContext ?? '').split('\n').filter(line => line.startsWith('lesson: ')) : [];
     };
-    expect(lines()).toEqual(['Way to work: Line alpha', 'Way to work: Line beta']);
+    expect(lines()).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
 
     run('pin', 'beta');
-    expect(lines()).toEqual(['Way to work: Line beta', 'Way to work: Line alpha']);
+    expect(lines()).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
     run('retire', 'beta');
-    expect(lines()).toEqual(['Way to work: Line alpha']);
+    expect(lines()).toEqual(['lesson: Line alpha']);
     run('purge', 'alpha');
     expect(lines()).toEqual([]);
   });
@@ -543,7 +543,7 @@ describe('the lessons for the server of another agent', () => {
   it('labels the checked index text and starts no worker', () => {
     const rig = loadOnly();
 
-    expect(sessionLessons(rig.project.project, env)).toBe(`${CONTEXT_FRAME}Way to work: Line one`);
+    expect(sessionLessons(rig.project.project, env)).toBe(`${CONTEXT_FRAME}lesson: Line one`);
     expect(rig.launches).toEqual([]);
   });
 

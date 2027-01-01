@@ -133,6 +133,7 @@ it('names full entries that cannot fit and prints a complete entry that does fit
   expect(result).not.toContain('## ADR-2');
   expect(result).toContain('ADR-2');
   expect(result).toContain('## ADR-3: Small');
+  expect(result).toContain('lesson: Water the seedlings');
   expect(result).toContain('Protect the roots.');
 });
 

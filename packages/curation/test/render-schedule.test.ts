@@ -433,7 +433,7 @@ describe('rendered index', () => {
   });
 
   // TP-35
-  test('TP-35 orders notes by kind, then pin, then recent use, then id', () => {
+  test('TP-35 orders wishes first, then notes by pin, then kind, then recent use, then id', () => {
     const items = [
       note('l-b', { lastUsedAtMs: NOW }), note('l-a', { lastUsedAtMs: NOW }), note('l-old', { lastUsedAtMs: NOW - DAY }),
       note('l-unused', { activeSinceMs: NOW - 2 * DAY }), note('p-one', { type: 'pitfall' }), note('d-one', { type: 'decision' }),
@@ -442,7 +442,7 @@ describe('rendered index', () => {
     ];
     const frozen = Object.freeze([...items]);
     const rendered = renderContext(frozen, clean);
-    expect(rendered.shown.map(slug)).toEqual(['w-one', 'pin-d', 'd-one', 'pin-p', 'p-one', 'pin-l', 'l-a', 'l-b', 'l-old', 'l-unused']);
+    expect(rendered.shown.map(slug)).toEqual(['w-one', 'pin-d', 'pin-p', 'pin-l', 'd-one', 'p-one', 'l-a', 'l-b', 'l-old', 'l-unused']);
     expect(indexLines(rendered.text)[0]).toBe('wish: Line of w-one.');
     expect(frozen.map(({ id }) => slug(id))).toEqual(items.map(({ id }) => slug(id)));
   });
