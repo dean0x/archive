@@ -525,6 +525,93 @@ describe('the answers and notices of an Aider session', () => {
       .toContain('prompt claimed|Invented next.');
   });
 
+  const prompted = (answer: string): string[] => rowsOf([aiderTurn('Invented request.', answer)]);
+  const asked = 'prompt claimed|Invented request.';
+
+  it('keeps the text of an answer that names the end tag in a sentence after the real end', () => {
+    const plan = 'Invented plan: keep the port 8080.\n\nCut the text at `</think>` then.\n\nInvented end.';
+
+    expect(prompted(`<think>\nInvented thought ${VALUE}.\n</think>\n\n${plan}`))
+      .toEqual([asked, 'dropped|reasoning', `answer|${plan}`]);
+  });
+
+  it('ends a reasoning at the first line that holds only its end tag, also with spaces around it', () => {
+    const thought = `Invented thought </think> ${VALUE}.\n  </think>  `;
+
+    expect(prompted(`<think>\n${thought}\n\nInvented answer with </think> in it.`))
+      .toEqual([asked, 'dropped|reasoning', 'answer|Invented answer with </think> in it.']);
+  });
+
+  it.each([
+    ['think', '</think>'],
+    ['a tag of Aider', ' </thinking-content-7bbeb8e1441453ad999a0bbba8a46d4b> '],
+  ])('cuts an answer with no start tag up to its last line that holds only the end tag, of %s', (_name, tag) => {
+    const answer = `Invented thought ${VALUE}.\n${tag}\nInvented more of ${VALUE}.\n${tag}\n\nInvented answer.`;
+
+    expect(prompted(answer)).toEqual([asked, 'dropped|reasoning', 'answer|Invented answer.']);
+    expect(prompted(`Invented thought ${VALUE}.\n${tag}`)).toEqual([asked, 'dropped|reasoning']);
+  });
+
+  it('cuts nothing at an end tag inside a line of an answer', () => {
+    const answer = 'Invented answer.\nThe tag </think> ends it.';
+
+    expect(prompted(answer)).toEqual([asked, `answer|${answer}`]);
+  });
+
+  const edit = [aiderNotice('Edit the files? (Y)es/(N)o [Yes]: y'), aiderAnswer('Invented edit.'), aiderTokens()];
+  /** The rows after an answer that Aider writes again as the prompt of its second model. */
+  const repeated = (answer: string, block = answer): string[] => rowsOf([
+    aiderTurn('Invented request.', answer), edit[0] as string, aiderPrompt(block), ...edit.slice(1),
+  ]);
+
+  it.each([
+    ['its own tag', `<think>\nInvented thought ${VALUE}.\n</think>\n\nChange the parser.`],
+    ['a tag in one line', `<think>Invented thought ${VALUE}.</think>\n\nChange the parser.`],
+    ['no start tag', `Invented thought ${VALUE}.\n</think>\n\nChange the parser.`],
+  ])('drops the prompt that repeats an answer with its reasoning, with %s', (_how, answer) => {
+    const rows = repeated(answer);
+
+    expect(rows.filter(row => row.startsWith('prompt'))).toEqual([asked]);
+    expect(textOf(rows)).not.toContain(VALUE);
+    expect(rows.at(-1)).toBe('answer|Invented edit.');
+  });
+
+  it('drops the prompt that repeats an answer that is reasoning only', () => {
+    for (const answer of [`<think>\nInvented thought ${VALUE}.\n</think>`, `Invented thought ${VALUE}.\n</think>`]) {
+      expect(textOf(repeated(answer))).not.toContain(VALUE);
+    }
+  });
+
+  it('stores of another prompt with a reasoning tag only the text after it, and does not claim it', () => {
+    const block = `<think>\nInvented thought ${VALUE}.\n</think>\n\nInvented other words.`;
+
+    expect(rowsOf([aiderPrompt(block), aiderAnswer('Invented answer.'), aiderTokens()]))
+      .toEqual(['prompt no|Invented other words.', 'answer|Invented answer.']);
+    expect(rowsOf([aiderPrompt(`<think>\nInvented thought ${VALUE}.`), aiderAnswer('Invented answer.'), aiderTokens()]))
+      .toEqual(['answer|Invented answer.']);
+  });
+
+  it('keeps a typed prompt that names an end tag', () => {
+    expect(rowsOf([aiderTurn('Why is </think> in the text?', 'Invented answer.')])[0])
+      .toBe('prompt claimed|Why is </think> in the text?');
+  });
+
+  it.each([
+    ['lines of an end tag in an answer', () => aiderTurn('Invented.', '</think>\n'.repeat(120_000))],
+    ['lines of an end tag in a reasoning', () => aiderTurn('Invented.', `<think>\n${'a </think> b\n'.repeat(80_000)}`)],
+    ['a prompt of reasoning lines after an answer', () =>
+      aiderTurn('Invented.', 'x'.repeat(500_000)) + aiderPrompt(`<think>\n${'y </think>\n'.repeat(50_000)}`)],
+  ])('reads 1,000,000 characters of %s in under two seconds', (_name, part) => {
+    const text = aiderSession([part()]);
+    expect(text.length).toBeGreaterThan(1_000_000);
+    writeHistory(root, text);
+    const began = performance.now();
+
+    read(listed()[0] as ListedSession);
+
+    expect(performance.now() - began).toBeLessThan(2_000);
+  });
+
   it('gives nothing of a reasoning that can still be written', () => {
     writeHistory(root, aiderStart(), aiderPrompt('Invented request.'), `\n<think>\n\n#### a false prompt  \n\nthought\n`);
 

@@ -314,6 +314,20 @@ describe('the scan of an Aider history', () => {
       .toEqual([[[2, 2]], ['Invented next.', 'Invented next answer.'], []]);
   });
 
+  it('keeps the mark of a stored answer when a later answer of the turn has an end tag with no start', async () => {
+    writeHistory(p.root, aiderStart(), aiderCommand(), aiderPrompt('Invented request.'),
+      aiderAnswer('<think>\nInvented thought.\n</think>\n\nInvented first answer.'), aiderTokens());
+    await run();
+    expect(said()).toContain('Invented first answer.');
+
+    writeHistory(p.root, aiderAnswer('Invented more thought.\n</think>\n\nInvented second answer.'), aiderTokens());
+    await run();
+
+    expect(said().filter(text => text.startsWith('Invented')))
+      .toEqual(['Invented request.', 'Invented first answer.', 'Invented second answer.']);
+    expect([said().join().includes('thought'), side().undone]).toEqual([false, []]);
+  });
+
   it('keeps the event of a later row when a row before it is a dropped copy', async () => {
     const plan = 'Invented plan.';
     writeHistory(p.root, aiderSession([

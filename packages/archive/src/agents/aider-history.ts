@@ -38,6 +38,7 @@ const VERSION = /^> Aider v([0-9A-Za-z.+-]{1,64})$/u;
 const WATCHED_WISH = '> Processing your request...';
 /** The start of the reasoning of a model in an answer. */
 const REASONING = /^\s*<(thinking-content-[0-9a-f]{1,64}|think)>/u;
+const END_TAG = /^<\/(?:thinking-content-[0-9a-f]{1,64}|think)>$/u;
 
 export interface SessionRange {
   /** The time of the start line, local and with no zone. */
@@ -148,10 +149,18 @@ function trimmed(lines: readonly string[]): string {
   return lines.slice(from, to).join('\n');
 }
 
-/** Give the answer that has its end now. */
+/** A line that holds only the end tag of a reasoning: the reasoning ends with it. */
+const isEndLine = (line: string): boolean => END_TAG.test(line.trim());
+
+/**
+ * Give the answer that has its end now. Some models write no start tag: all up to the last line with only an end tag is
+ * their reasoning.
+ */
 function flush(state: State): void {
-  const text = trimmed(state.chunk);
+  const end = state.chunk.findLastIndex(isEndLine);
+  const text = trimmed(state.chunk.slice(end + 1));
   state.chunk = [];
+  if (end >= 0) state.items.push({ type: 'reasoning', turn: state.turn });
   if (text !== '') state.items.push({ type: 'answer', turn: state.turn, text });
 }
 
@@ -170,11 +179,32 @@ function isAskCopy(before: string, text: string): boolean {
   return asked !== null && squeezed(before.slice(asked[0].length)) === squeezed(text);
 }
 
-/** In the architect mode the answer of one model comes again as the prompt of the next one. */
-function isAnswerCopy({ said, region }: State, text: string): boolean {
-  const copy = squeezed(text);
+/**
+ * The text of a prompt block or of an answer after its reasoning, by the rule for the end of a reasoning. `undefined`: it
+ * starts a reasoning and has no end tag.
+ */
+function pastReasoning(text: string): string | undefined {
+  const lines = text.split('\n');
+  const end = lines.findLastIndex(isEndLine);
+  if (end >= 0) return trimmed(lines.slice(end + 1));
+  const name = REASONING.exec(text)?.[1];
+  if (name === undefined) return text;
+  const tag = `</${name}>`;
+  const at = text.lastIndexOf(tag);
+  return at < 0 ? undefined : text.slice(at + tag.length).trim();
+}
+
+/**
+ * In the architect mode the answer of one model comes again as the prompt of the next one, with its reasoning. Both are
+ * compared after their reasoning, and as they are for an answer that is reasoning only.
+ */
+function isAnswerCopy({ said, region }: State, block: string): boolean {
+  const own = said.join('\n');
+  if (squeezed(block) !== '' && squeezed(block) === squeezed(own)) return true;
+  const copy = squeezed(pastReasoning(block) ?? '');
   if (copy === '') return false;
-  return copy === squeezed(said.join('\n')) || (copy.length >= COPY_CHARS && squeezed(region.join('\n')).includes(copy));
+  return copy === squeezed(pastReasoning(own) ?? '') ||
+    (copy.length >= COPY_CHARS && squeezed(region.join('\n')).includes(copy));
 }
 
 const isProgramText = (text: string): boolean => FIXED.includes(text) || text.startsWith(LINTER) ||
@@ -187,8 +217,11 @@ function takePromptBlock(state: State, text: string): void {
   const written = isProgramText(text) || isAskCopy(state.block, text) || isAnswerCopy(state, text);
   const command = !written && COMMAND.test(text);
   if (!written) {
-    const mark = state.scripted || (command && !ASKS.test(text)) ? 'no' : 'claimed';
-    state.items.push({ type: 'prompt', turn: state.turn, text, mark });
+    // A block that starts with a reasoning and is no copy was not typed: its reasoning is never stored.
+    const reasoned = REASONING.test(text);
+    const kept = reasoned ? pastReasoning(text) ?? '' : text;
+    const mark = reasoned || state.scripted || (command && !ASKS.test(text)) ? 'no' : 'claimed';
+    if (kept !== '') state.items.push({ type: 'prompt', turn: state.turn, text: kept, mark });
   }
   state.answers = !command;
   state.block = text;
@@ -277,9 +310,10 @@ interface Cut {
 }
 
 /**
- * Where the reasoning that starts in line `at` ends: at the last end tag before a prompt block, else at the first one
- * after it, as the reasoning can hold the marks of a prompt. With no end tag before the next start of a reasoning, it
- * goes to the next prompt block. `undefined` while the answer can still be written.
+ * Where the reasoning that starts in line `at` ends: at the first line that holds only its end tag. With no such line, at
+ * the last end tag before a prompt block, else at the first one after it, as the reasoning can hold the marks of a
+ * prompt. With no end tag before the next start of a reasoning, it goes to the next prompt block. `undefined` while the
+ * answer can still be written.
  */
 function reasoningCut({ lines, closed }: State, at: number, name: string): Cut | undefined {
   const tag = `</${name}>`;
@@ -294,6 +328,7 @@ function reasoningCut({ lines, closed }: State, at: number, name: string): Cut |
       break;
     }
     if (afterEmpty && isPrompt(line)) prompt ??= index;
+    if (line.trim() === tag) return { next: index + 1, rest: '' };
     const end = line.lastIndexOf(tag);
     if (end >= 0 && (prompt === undefined || found === undefined)) {
       found = { next: index + 1, rest: line.slice(end + tag.length) };
