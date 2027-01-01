@@ -147,11 +147,9 @@ interface Judged {
 }
 
 /**
- * The text of another project that used a database stays in it, also with its entry gone. So the cache keeps keyed
- * digests of the path and of the file, and one of the two is enough: a moved project gives a new path, and a database
- * that is copied back is a new file. `now` is the second of the clock if each entry of the lists has an answer. A
- * database that only this project uses then gets it as its time. Nothing is read in that round, and then only the
- * sessions that start later. A new use by another project takes the time away. `shared` are the changes for the cache.
+ * The marks keep keyed digests of the path and file. Either digest identifies a shared database.
+ * When only this project uses the database, it gets a time if every list entry has an answer.
+ * Only sessions that start after that time can enter the archive. Use by another project clears the time.
  */
 function barred(p: ProjectRef, judged: readonly Judged[], now: number | undefined): Result<{
   readonly all: readonly Judged[]; readonly shared: readonly SharedDatabase[];
@@ -240,17 +238,26 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
   const git = gitQuestions(scope, folders);
   const sides = entries.map(entry => sideOf(git, folders, entry));
   if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
-  // The work folders are first, so that no entry of the list uses up the questions before them.
-  const candidates = [...new Set([
+  // Judge this project's places first. Then check other entries for a data folder in this project.
+  const own = new Set([
     ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
     ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
+  ]);
+  const candidates = [...new Set([
+    ...own,
+    ...entries.flatMap(({ data }, at) => {
+      if (sides[at] !== 'other') return [];
+      const real = realOf(data) ?? data;
+      return folders.some(folder => isWithin(real, folder)) ? [data] : [];
+    }),
   ])].filter(mayHold);
   // With no database to judge, no database of another project is looked at.
   const facts = listFacts(candidates.length === 0 ? [] : entries, sides, listed.unread === undefined);
   const judged = new Map<string, Judged>();
   for (const data of candidates) {
     const made = judge(git, folders, data, facts);
-    if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
+    if (made === undefined || (made.refusal === 'outside' && !own.has(data))) continue;
+    if (!judged.has(made.file)) judged.set(made.file, made);
   }
   const { now = Date.now } = scope;
   const checked = barred(scope.p, [...judged.values()], unread === undefined ? Math.floor(now() / 1000) : undefined);

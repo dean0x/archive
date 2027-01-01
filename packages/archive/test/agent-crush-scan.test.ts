@@ -774,6 +774,18 @@ describe('a database that another project used too', () => {
     ]);
   });
 
+  it('keeps a mark for a local data folder that only another project names', async () => {
+    const state = join(p.root, '.state');
+    database(state, 'elsewhere', OTHER);
+    crushList(global, [{ path: other, data_dir: state }]);
+    await run();
+    crushList(global, [{ path: p.root, data_dir: state }]);
+
+    await run();
+
+    expect(everything().includes(OTHER)).toBe(false);
+  });
+
   it('keeps the mark when 0.4.0 replaces the cache', async () => {
     await run();
     writeFileSync(cachePath(), '{"v":1,"stamp":null,"folders":[],"sessions":{},"held":[]}\n');
