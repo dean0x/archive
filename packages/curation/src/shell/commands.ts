@@ -1,13 +1,16 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
+import { factsOf } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewSource,
+  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewItem, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
-  PurgeCommandReport, ReviewDate, ShowReport, StateCount, StatusReport,
+  CitationView, CuratorStatus, ForgetResume, ItemCitation, ListNote, Listing, ListReport, MutationName, MutationReport,
+  PromoteReport, PurgeCommandReport, ReviewDate, ShowReport, SourceSummary, StateCount, StatusReport, WaitReason,
 } from '../core/report.js';
+import { freeActivePlace, isTyped, MAX_ACTIVE, MAX_ACTIVE_PER_TYPE } from '../core/rules.js';
+import type { ItemCounts } from '../core/rules.js';
 import type { Runner } from '../core/runners.js';
 import { nextReview } from '../core/schedule.js';
 import { parseItemId } from '../core/schema.js';
@@ -28,18 +31,18 @@ import { REVIEW_PART_CURSOR, reviewSpan } from './review-store.js';
 import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
-  applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
+  applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readCounts,
+  readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
 } from './store.js';
 import type { StoreBudgets, StoredItem } from './store.js';
-import { readReplacementAge } from './worker-facts.js';
+import { readReplacementAge, storedEntry } from './worker-facts.js';
 
 /**
  * The library commands of the curation module. A descriptor has a name, a parse step for the arguments
  * at the boundary and a run function that returns a result with a plain data report. The module registers
  * no route, no registry entry and no hook: the CLI composes these descriptors.
  */
-export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
+export type CommandName = 'status' | 'list' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
 export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive &
@@ -209,6 +212,83 @@ interface StoredView {
   readonly item: StoredItem;
   readonly citations: Listing<ItemCitation>;
 }
+
+interface ListSnapshot {
+  readonly notes: readonly StoredView[];
+  readonly counts: ItemCounts;
+}
+
+function readList(store: Store, deadline: StoreDeadline): ShellResult<ListSnapshot> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const counts = readCounts(tx);
+    if (!counts.ok) return counts;
+    const loaded = loadItems(tx, "i.state IN ('active', 'candidate')", []);
+    if (!loaded.ok) return loaded;
+    const notes: StoredView[] = [];
+    for (const item of loaded.value) {
+      const citations = readCitations(tx, item.id);
+      if (!citations.ok) return citations;
+      notes.push({ item, citations: citations.value });
+    }
+    return ok({ notes, counts: counts.value });
+  });
+}
+
+function listSources(p: ProjectRef, { item, citations }: StoredView, archive: CommandArchive): SourceSummary {
+  const ids = item.sources.filter(({ gone }) => !gone).map(({ sessionId }) => sessionId);
+  const origins = item.fields.type === 'wish' && ids.length > 0 ? archive.sessionOrigins(p, ids) : undefined;
+  let lastAtMs = -Infinity;
+  let typedAtMs = -Infinity;
+  for (const link of citations.shown) {
+    if (link.gone) continue;
+    const resolved = archive.resolveCitation(p, citationOf(link));
+    if (!resolved.ok || 'deleted' in resolved.value) continue;
+    const atMs = Date.parse(resolved.value.ts);
+    if (Number.isFinite(atMs)) lastAtMs = Math.max(lastAtMs, atMs);
+    const sessionId = ids.find(id => id === link.sessionId);
+    const origin = sessionId === undefined || !origins?.ok ? undefined : origins.value.get(sessionId);
+    if (origin === undefined || sessionId === undefined || origin.class !== 1) continue;
+    const entry = storedEntry(p, archive, origin, sessionId, resolved.value);
+    if (!entry.ok || entry.value === undefined) continue;
+    const facts = factsOf(entry.value);
+    if (isTyped(facts) && facts.atMs !== null) typedAtMs = Math.max(typedAtMs, facts.atMs);
+  }
+  return { sessions: ids.length, lastAtMs: Number.isFinite(lastAtMs) ? lastAtMs : null,
+    typedAtMs: Number.isFinite(typedAtMs) ? typedAtMs : null };
+}
+
+function waitsFor(item: StoredItem, snapshot: ListSnapshot): WaitReason {
+  if (item.look === 'wait') return 'a new event';
+  if (item.look === 'none') return 'more support';
+  const replacing = snapshot.notes.find(({ item: note }) => note.id === item.replaces && note.state === 'active');
+  const counts = replacing === undefined ? ok(snapshot.counts) : freeActivePlace(snapshot.counts, replacing.item);
+  const active = counts.ok ? counts.value.active : snapshot.counts.active;
+  return active[item.fields.type] >= MAX_ACTIVE_PER_TYPE || Object.values(active).reduce((sum, n) => sum + n, 0) >= MAX_ACTIVE
+    ? 'a free place' : 'the second look';
+}
+
+function listReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive): ListReport {
+  const active: ListNote[] = [];
+  const waiting: ListReport['waiting'][number][] = [];
+  for (const note of snapshot.notes) {
+    const view = { item: viewItem(note.item), sources: listSources(p, note, archive) };
+    if (note.item.state === 'active') active.push(view);
+    else waiting.push({ ...view, waitsFor: waitsFor(note.item, snapshot), replaces: note.item.replaces });
+  }
+  return { active, waiting };
+}
+
+export const listCommand: CommandDescriptor<NoArgs, ListReport> = Object.freeze({
+  name: 'list',
+  parse: parseNoArgs,
+  run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<ListReport> => {
+    const deps = depsOf(options);
+    const snapshot = withStore(p, deps, readList, 'read');
+    return snapshot.ok ? ok(listReport(p, snapshot.value, deps.archive)) : snapshot;
+  },
+});
 
 function readItem(store: Store, itemId: ItemId, deadline: StoreDeadline): ShellResult<StoredView> {
   return withTx(store, { mode: 'read', deadline }, tx => {
@@ -407,7 +487,7 @@ export const promoteCommand: CommandDescriptor<ItemCommandArgs, PromoteReport> =
 });
 
 export const commands = Object.freeze({
-  status: statusCommand, show: showCommand, purge: purgeCommand,
+  status: statusCommand, list: listCommand, show: showCommand, purge: purgeCommand,
   pin: pinCommand, unpin: unpinCommand, retire: retireCommand, accept: acceptCommand, restore: restoreCommand,
   promote: promoteCommand,
 });

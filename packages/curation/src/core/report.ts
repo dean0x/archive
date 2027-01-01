@@ -362,6 +362,64 @@ export function formatStatus(report: StatusReport): string {
   return lines.join('\n');
 }
 
+// ---- list ----
+
+export const itemCode = (id: string): string => id.slice(-4);
+
+export interface SourceSummary {
+  readonly sessions: number;
+  readonly lastAtMs: number | null;
+  readonly typedAtMs: number | null;
+}
+
+export interface ListNote {
+  readonly item: ItemView;
+  readonly sources: SourceSummary;
+}
+
+export type WaitReason = 'more support' | 'the second look' | 'a free place' | 'a new event';
+
+export interface WaitingNote extends ListNote {
+  readonly waitsFor: WaitReason;
+  readonly replaces: string | null;
+}
+
+export interface ListReport {
+  readonly active: readonly ListNote[];
+  readonly waiting: readonly WaitingNote[];
+}
+
+function sourceSummary({ sessions, lastAtMs, typedAtMs }: SourceSummary): string {
+  if (typedAtMs !== null) return `You said it on ${REVIEW_DATE.format(typedAtMs)}.`;
+  const count = `From ${sessions} session${sessions === 1 ? '' : 's'}`;
+  return lastAtMs === null ? `${count}.` : `${count}, last on ${REVIEW_DATE.format(lastAtMs)}.`;
+}
+
+const noteLine = ({ item }: ListNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${item.line}`;
+
+export function formatList(report: ListReport): string {
+  const lines: string[] = [];
+  for (const type of ITEM_TYPES) {
+    const notes = report.active.filter(({ item }) => item.type === type);
+    if (notes.length > 0) lines.push(ITEM_LABELS[type]);
+    for (const note of notes) lines.push(noteLine(note), `        ${sourceSummary(note.sources)}`);
+  }
+  if (report.waiting.length > 0) lines.push('Waiting (not sent to sessions)');
+  for (const note of report.waiting) {
+    const replace = note.replaces === null ? '' : ` Replaces ${itemCode(note.replaces)}.`;
+    lines.push(noteLine(note, `${ITEM_LABELS[note.item.type]}: `),
+      `        ${sourceSummary(note.sources)}${replace} Waits for ${note.waitsFor}. ` +
+      `Send it to sessions: archive curation accept ${itemCode(note.item.id)}`);
+  }
+  if (lines.length === 0) return 'There are no curation notes.';
+  const first = ITEM_TYPES.flatMap(type => report.active.filter(({ item }) => item.type === type))[0];
+  if (first !== undefined) {
+    const code = itemCode(first.item.id);
+    lines.push('', `Remove a note: archive curation retire ${code}     Details: archive curation show ${code}`);
+  }
+  return lines.join('\n');
+}
+
 // ---- show ----
 
 /** What the archive says about one cited event. The head commit is the only value that the view keeps. */
@@ -424,14 +482,18 @@ export function viewSource(resolved: Result<ArchiveEvent | { readonly deleted: t
 export const citationOf = ({ sessionId, seq }: Pick<ItemCitation, 'sessionId' | 'seq'>): string => `${sessionId}#${seq}`;
 
 /** The item fields for the user's own terminal. This is the one report that carries stored item text. */
-export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+export function viewItem(item: StoredItemInput): ItemView {
   const { fields } = item;
   return Object.freeze({
-    item: Object.freeze({
-      id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
-      body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
-      activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
-    }),
+    id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
+    body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
+    activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
+  });
+}
+
+export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+  return Object.freeze({
+    item: viewItem(item),
     citations: citations.shown,
     moreCitations: citations.total - citations.shown.length,
   });

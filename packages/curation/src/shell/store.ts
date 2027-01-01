@@ -142,7 +142,7 @@ export function hasPendingPurge(tx: ReadTx): boolean {
   return tx.get('SELECT 1 AS pending FROM pending_purges LIMIT 1') !== undefined;
 }
 
-function readCounts(tx: ReadTx): ShellResult<ItemCounts> {
+export function readCounts(tx: ReadTx): ShellResult<ItemCounts> {
   const active = itemCountsByType();
   let candidates = 0;
   for (const row of tx.all(`SELECT type, state, count(*) AS n FROM items
