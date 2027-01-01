@@ -303,8 +303,57 @@ describe('the judgement of a tool that the rule does not name', () => {
   });
 });
 
-describe('a call that names a session file of Cline, Crush or Aider', () => {
+describe('a call that names a session file of an agent', () => {
   const bash = (command: string, cwd = '') => judgeToolUse('Bash', { command }, cwd);
+  const ID = '0199a213-81c0-7800-8aa1-bbab2a035a53';
+
+  it.each([
+    // Codex, Pi and Kimi Code.
+    `~/.codex/sessions/2026/01/01/rollout-${ID}.jsonl`, '.codex/sessions', '/home/me/.codex/archived_sessions/a.jsonl',
+    '~/.codex/*/2026', '~/.pi/agent/sessions', '~/.pi/agent/sessions/--work--/a.jsonl', '~/.pi/agent/s*',
+    '~/.kimi-code/sessions/wd_app/a/wire.jsonl', '.kimi-code/sessions',
+    // Qwen Code and Gemini CLI.
+    '~/.qwen/projects/-work-app/chats/a.jsonl', '.qwen/projects/*/subagents', '.qwen/projects/-work-app/chats/archive',
+    '~/.qwen/projects/-work-app/*', '~/.gemini/tmp/app/chats', '.gemini/tmp/*/chats/session-1.jsonl', '.gemini/tmp/app/*',
+    // Goose and OpenCode.
+    '~/.local/share/goose/sessions', '~/.local/share/goose/*', '/data/goose/sessions/sessions.db', 'goose/sessions/sessions.db-wal',
+    'goose/sessions/sessions.db-shm', 'goose/sessions/*.db', '~/.local/share/opencode/storage/part/a.json',
+    '~/.local/share/opencode/tool-output', '~/.local/share/opencode/*', '/data/opencode/opencode.db',
+    'opencode/opencode-next.db-wal', 'opencode/opencode*.db-shm',
+    // Claude Code.
+    `~/.claude/projects/-work-app/${ID}.jsonl`, '~/.claude/projects/-work-app/*.jsonl', '~/.claude/projects/-work-app/*',
+    '.claude/projects/*/*.jsonl', '.claude/projects/-work-app/ab*', `~/.claude/projects/-work-app/${ID}/subagents`,
+    `~/.claude/projects/-work-app/${ID}/subagents/agent-a1.jsonl`, '~/.claude/projects/-work-app/*/subagents',
+    `~/.claude/projects/-work-app/${ID}/*`, '.claude/projects/-work-app/*/*/agent-a1.jsonl', '.claude/projects/-work-app/**/*.jsonl',
+    // The variables of the table of the agents.
+    `$CLAUDE_CONFIG_DIR/projects/-work-app/${ID}.jsonl`, '"${CLAUDE_CONFIG_DIR}"/projects/-work-app/*.jsonl',
+    '$CODEX_HOME/sessions', '${CODEX_HOME}/archived_sessions/a.jsonl', '"$CODEX_HOME"/sessions', '$OPENCODE_DB',
+    '$XDG_DATA_HOME/opencode/opencode.db', '$XDG_DATA_HOME/opencode/storage', '$GOOSE_PATH_ROOT/data/sessions/sessions.db',
+    '$XDG_DATA_HOME/goose/sessions', '$PI_CODING_AGENT_SESSION_DIR', '$PI_CODING_AGENT_DIR/sessions',
+    '$KIMI_CODE_HOME/sessions', '$QWEN_RUNTIME_DIR/projects/*/chats', '$QWEN_HOME/projects/a/chats/archive',
+    '$GEMINI_CLI_HOME/.gemini/tmp/a/chats',
+  ])('drops only the result of a command with %j, also with the separators of Windows', word => {
+    for (const command of [`cat ${word}`, `type ${word.replaceAll('/', '\\')}`]) {
+      expect(judgeToolUse('Bash', { command })).toEqual({ hit: false, input: { command }, resultOnly: true });
+    }
+  });
+
+  it.each([
+    'cat .codex/config.toml', 'cat ~/.codex/AGENTS.md', 'cat $CODEX_HOME/config.toml', 'cat .gemini/settings.json',
+    'cat .claude/settings.json', 'cat .qwen/settings.json', 'cat .pi/agent/settings.json', 'cat .kimi-code/config.toml',
+    'cat $PI_CODING_AGENT_DIR/settings.json', 'cat $KIMI_CODE_HOME/config.toml', 'cat $CLAUDE_CONFIG_DIR/settings.json',
+    'cat /work/goose/src/main.rs', 'cat /work/opencode/packages/a.ts', 'ls goose/sessions', 'cat opencode/opencode.json',
+    'cat wire.jsonl', 'sqlite3 sessions.db .dump', `cat ${ID}.jsonl`, 'ls ~/.gemini/tmp/app', 'ls .qwen/projects/-work-app',
+    'ls ~/.claude/projects', 'ls ~/.claude/projects/-work-app', 'ls ~/.claude/projects/*', 'rg x ~/.claude/projects/-work-app/',
+    'ls ~/.claude/projects/-work-app/memory', 'cat ~/.claude/projects/-work-app/memory/MEMORY.md',
+    'cat ~/.claude/projects/-work-app/memory/*', 'cat ~/.claude/projects/-work-app/memory/*.md',
+    'cat ~/.claude/projects/-work-app/*.md', 'cat ~/.claude/projects/-work-app/*/*.md', 'cat .claude/worktrees/a/b.jsonl',
+    'codex --version && goose --version && opencode --version',
+  ])('keeps the result of the command %j, which names no session file', command => {
+    for (const written of [command, command.replaceAll('/', '\\')]) {
+      expect(bash(written)).toEqual({ hit: false, input: { command: written } });
+    }
+  });
 
   it.each([
     '.aider.chat.history.md', './.aider.input.history', '/work/app/.aider.llm.history', '.aider*', '.aider.chat*',
@@ -363,7 +412,10 @@ describe('a call that names a session file of Cline, Crush or Aider', () => {
     expect(judgeStoredToolUse('Write', cut)).toEqual({ hit: false, input: cut });
   });
 
-  it.each(['crush ', '.aider/', '.cline/', '.crush.'])(
+  it.each([
+    'crush ', '.aider/', '.cline/', '.crush.', '.codex/', '.pi/agent/', '.claude/projects/', '.claude/projects/a/b/',
+    '.claude/projects/a/*', '.claude/projects/a/b.', 'opencode/opencode', 'goose/sessions/', '.qwen/projects/a/', '"$a"/codex ',
+  ])(
     'judges a command of 1,000,000 characters of %j in a short time', unit => {
       const command = unit.repeat(Math.ceil(1_000_000 / unit.length));
       const start = performance.now();

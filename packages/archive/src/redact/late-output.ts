@@ -77,9 +77,10 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   // of the log, also those of our server.
   ['crush', /^(?:agent(?:_dispatch|_send|_status|_stop)?|agentic_fetch|job_(?:output|kill|list)|terminal|recall|crush_info|mcp_{1,2}archive_{1,2}\w+)$/u],
 ]);
-// The session files of Aider, Crush and Cline hold what their readers leave out, and a person can keep two of them in
-// the project. So the result of a call of any agent that names one is dropped, and the call stays. A name that a normal
-// project can have is not here. Each pattern tests one word in the form of `normalPath`.
+// The session files of an agent hold what its reader leaves out. So the result of a call of any agent that names one is
+// dropped, and the call stays. A name that a normal project can have is not here: each one has the folder of its program
+// or the variable that names it. Each pattern tests one word in the form of `normalPath`. The part before a glob mark
+// holds no such mark, so a word with many of them has one way to match.
 const AIDER_SESSION_FILES: readonly RegExp[] = [
   /(?:^|\/)\.aider\.(?:chat\.history\.md|input\.history|llm\.history)(?!\.?[\w-])/u,
   /(?:^|\/)\.aider[^/*?[{]*[*?[{]/u,
@@ -101,9 +102,35 @@ const CLINE_SESSION_FILES: readonly RegExp[] = [
   // The variables that name a folder of Cline.
   /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
 ];
-const SESSION_FILES: readonly RegExp[] = [...AIDER_SESSION_FILES, ...CRUSH_SESSION_FILES, ...CLINE_SESSION_FILES];
+// The variable that names the database of OpenCode.
+const OPENCODE_DB_VARIABLE = /\$\{?opencode_db(?!\w)/u;
+// The other agents: the folder or the database of the sessions, and a glob in the place of its name.
+const OTHER_SESSION_FILES: readonly RegExp[] = [
+  // Codex, Pi and Kimi Code.
+  /(?:^|\/)(?:\.codex|\$\{?codex_home\}?)\/(?:(?:archived_)?sessions(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  /(?:^|\/)(?:\.pi\/agent|\$\{?pi_coding_agent_dir\}?)\/(?:sessions(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  /\$\{?pi_coding_agent_session_dir(?!\w)/u,
+  /(?:^|\/)(?:\.kimi-code|\$\{?kimi_code_home\}?)\/(?:sessions(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  // Qwen Code and Gemini CLI, which keep the sessions in a folder for each project.
+  /(?:^|\/)(?:\.qwen|\$\{?qwen_(?:home|runtime_dir)\}?)\/projects\/[^/]+\/(?:(?:chats|subagents)(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  /(?:^|\/)\.gemini\/tmp\/[^/]+\/(?:chats(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  // Goose.
+  /(?:^|\/)(?:share\/goose|\$\{?xdg_data_home\}?\/goose|\$\{?goose_path_root\}?\/data)\/(?:sessions(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  /(?:^|\/)goose\/sessions\/(?:sessions\.db(?:-wal|-shm)?(?!\.?[\w-])|[^/*?[{]*[*?[{])/u,
+  // OpenCode.
+  /(?:^|\/)(?:share\/opencode|\$\{?xdg_data_home\}?\/opencode)\/(?:(?:storage|tool-output)(?:\/|$)|[^/*?[{]*[*?[{])/u,
+  /(?:^|\/)opencode\/opencode[^/]*\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+  OPENCODE_DB_VARIABLE,
+  // Claude Code: the record of a session, the folder of its subagents, and a glob that can name one of them. The folder
+  // of a project and its notes in `memory` stay.
+  /(?:^|\/)(?:\.claude|\$\{?claude_config_dir\}?)\/projects\/[^/]+\/(?:[^/]*\.jsonl(?!\.?[\w-])|[^/]*\*\*|[^/]*[*?\]}](?:(?:(?:(?:(?:\.?j)?s)?o)?n)?l)?$|(?!memory(?:\/|$))[^/]+\/(?:subagents(?:\/|$)|[^/.*?[{]*[*?[{][^/.]*(?:\/|$)))/u,
+];
+const SESSION_FILES: readonly RegExp[] =
+  [...AIDER_SESSION_FILES, ...CRUSH_SESSION_FILES, ...CLINE_SESSION_FILES, ...OTHER_SESSION_FILES];
 /** A word with none of these names no file of the lists above, so it is not parsed. */
-export const SESSION_PROGRAMS = /aider|crush|cline/iu;
+export const SESSION_PROGRAMS = /aider|crush|cline|claude|codex|kimi|qwen|gemini|goose|opencode|\.pi(?![\w-])|pi_coding/iu;
+// The quotes around a variable that stands before the rest of a path, as in `"$CODEX_HOME"/sessions`.
+const QUOTED_VARIABLE = /(["'])(\$\{?\w{1,64}\}?)\1(?=[\\/])/gu;
 // Not the backslash, which separates the parts of a Windows path.
 const PLACE_SEPARATORS = /[\s;&|<>()`"'=:]+/u;
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
@@ -177,8 +204,7 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)opencode[^/*?[{]*[*?[{][^/]*\.db/u,
     // The data folder itself, and a glob in it.
     /(?:^|\/)share\/opencode(?:\/[^/*?[{]*[*?[{].*)?$/u,
-    // The variable that names the database.
-    /\$\{?opencode_db(?!\w)/u,
+    OPENCODE_DB_VARIABLE,
   ]],
   ['crush', [
     ...CRUSH_SESSION_FILES,
@@ -234,9 +260,9 @@ const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
 
-/** True if a word of a text that names a place is a session file of Aider, Crush or Cline. */
+/** True if a word of a text that names a place is a session file of an agent. */
 export function namesSessionFile(text: string): boolean {
-  return SESSION_PROGRAMS.test(text) && text.split(PLACE_SEPARATORS).some(word => {
+  return SESSION_PROGRAMS.test(text) && text.replace(QUOTED_VARIABLE, '$2').split(PLACE_SEPARATORS).some(word => {
     if (!SESSION_PROGRAMS.test(word)) return false;
     const path = normalPath(word);
     return SESSION_FILES.some(pattern => pattern.test(path));

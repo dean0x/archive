@@ -34,7 +34,7 @@ updated: 2027-01-01
 - **KB-AP-20** A session place can hold `*`: use `splitPlace` before any file system call or path test on a place, else the folder is not found.
 - **KB-AP-21** A file that an agent puts into a prompt has no tool call: the reader must pass the text to `withoutListedFiles`, else the text of a secret file is stored.
 - **KB-AP-22** Gemini CLI changes and takes back earlier messages: do not read its file from a stored offset.
-- **KB-INV-1** Every text is redacted before the first write of its batch; dropped text never enters an event key.
+- **KB-INV-1** Every text is redacted before the first write of its batch; no new key holds dropped text.
 - **KB-INV-2** A result with no judged call is dropped; a call that was a hit stays a hit for every later copy of its output.
 - **KB-INV-3** Event key, session id, side file, `held.jsonl`, `agents.json` and `machine.json` are frozen forms: change them only with a new version.
 - **KB-INV-4** The writer appends every event of a side batch or refuses the whole batch (`knownSeq`).
@@ -53,7 +53,7 @@ Paths are under `packages/archive/src`.
 3. **Load** header, offsets, stored event keys and side file. Offsets are read before keys.
 4. **Hold test**, only for a session with no stored event and a non-empty forgotten list: the source is read once more, and nothing is written.
 5. **Tool rule** (`draftOf`): runs on every row, stored ones too, so open calls stay right. `judgeAgentUse` judges the call; a hit keeps only paths and commands (class `unknown` keeps a marker); its result becomes a marker.
-6. **Event key** (`agents/identity.ts`): keyed hash over session id, native id, part (and piece), row type and the **source value** (before strip, split or redaction), plus `:occurrence`. A stored key adds no event and costs no redaction. A dropped tool text uses call id, line feed, marker as input.
+6. **Event key** (`agents/identity.ts`): keyed hash over session id, native id, part (and piece), row type, **input** (before strip and redaction), `:occurrence`. A stored key adds no event or redaction. Dropped tool text: call id, line feed, marker; cut result: text after the cut. A stored source-value key wins (`keyOf`).
 7. **Redaction** (`prepare`): encoded runs become markers, then the runner redacts, then the size cap. A long prompt that is not `typed` is split into pieces (`splitPrompt`); all pieces stay in one batch.
 8. **Batch** (`flush`, `writeBatch`). Only this part runs **under the main lock**: tombstone test, `knownSeq` and offsets-digest tests, consent (and for a first write the hold test again), then side file, events, offsets, header, publish, index. The order is `WRITE_STEPS` in `store/writer.ts`: the side file comes before the events that it describes. In a scan, a new session of one batch can share `writeGroup` (`ingestToShare`).
 

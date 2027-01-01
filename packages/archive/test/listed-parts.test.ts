@@ -227,6 +227,8 @@ describe('the folder of the search', () => {
     ['/home/a/.docker', ['config.json:3:"auth": "words"'], [`config.json:3:${DROP}`]],
     ['/home/a/.docker', ['config.json', '3:"auth": "words"'], ['config.json', DROP]],
     ['/home/a/project/.crush', ['logs/a.txt:2:words'], [`logs/a.txt:2:${DROP}`]],
+    ['/home/a/.codex/sessions', ['2026/01/rollout.jsonl:2:words'], [`2026/01/rollout.jsonl:2:${DROP}`]],
+    ['/home/a/.claude/projects/-work-shop', ['abc.jsonl', '2:words'], ['abc.jsonl', DROP]],
   ])('makes a short path in %s listed', (folder, lines, kept) => {
     expect(cut(lines, folder)).toEqual(kept);
     stays(lines);
