@@ -18,7 +18,7 @@ import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { coverNewAgents } from '../src/agents/decision.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
@@ -98,6 +98,20 @@ const answer = clineAnswer('m02', [clineText('Invented answer.'), clineCall('c1'
 const result = { id: 'm03', role: 'user', ts: Date.parse(SINCE) + 7_200_000, content: [clineResult('c1', 'parser.ts\n')] };
 
 describe('the scan of the Cline sessions', () => {
+  it('waits to store an imported session until the project covers all sessions', async () => {
+    save([request], { metadata: {
+      sessionHistoryOrigin: { mode: 'import' },
+      importedFrom: { tool: 'codex', sourceSessionId: 'invented-source', importedAt: new Date(clock).toISOString() },
+    } });
+
+    const first = await run();
+    expect([first.agents['cline']?.waiting, stored()]).toEqual([1, false]);
+
+    unwrap(coverAllAgents(p, { table: TABLE, clock: () => clock }));
+    const second = await run();
+    expect([second.agents['cline']?.waiting, texts()]).toEqual([0, ['Invented request.']]);
+  });
+
   it('stores a session once, and reads it again only after its document changed', async () => {
     save([request, answer, result]);
 

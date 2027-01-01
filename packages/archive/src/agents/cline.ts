@@ -845,8 +845,11 @@ function opened(session: ListedSession): Result<Opened> {
 export function readClineHead(session: ListedSession): Result<SessionHead> {
   const found = opened(session);
   if (!found.ok) return found;
-  const { member, manifest: { cwd, startedAt }, original: { parent } } = found.value;
-  return ok({ nativeId: member.id, folder: cwd, startedAt, parents: parent === undefined ? [] : [parent] });
+  const { member, manifest: { cwd, startedAt, imported }, original: { parent } } = found.value;
+  return ok({
+    nativeId: member.id, folder: cwd, startedAt, parents: parent === undefined ? [] : [parent],
+    ...(imported === undefined || imported.tool === 'cline' ? {} : { unnamedParent: true }),
+  });
 }
 
 /** The session that this one is a copy of: one of Cline, else the one of another program that it was imported from. */

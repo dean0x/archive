@@ -905,7 +905,7 @@ describe('a session that came from another program', () => {
     expect(source().session.copyOf).toEqual({ agent: tool, nativeId: '6f3fa78d-5ef3-4294-9c4e-b3a9a0f982cc' });
     expect(read().map(row => (row.type === 'prompt' ? [row.imported, row.mark] : row.type)))
       .toEqual([[true, 'no'], [false, 'no']]);
-    expect(unwrap(head()).parents).toEqual([]);
+    expect(unwrap(head())).toMatchObject({ parents: [], unnamedParent: true });
   });
 
   it('names no original with an id that the store can not take for its program, and reads the session', async () => {
