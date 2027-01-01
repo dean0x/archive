@@ -38,6 +38,7 @@ import { setUpEntries } from '../src/install/agent-entries.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
 import { install } from '../src/install/install.js';
+import { joinAgents } from '../src/install/join-agents.js';
 import { listProject } from '../src/install/machine-file.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
@@ -301,6 +302,31 @@ describe('the field of the other agents', () => {
   });
 });
 
+const missingSettingsLine = (product: string, key: string): string =>
+  `${product} has no settings folder, so it gets no entry. ` +
+  `Start ${product} once or make the folder ~/.config/${key}. Then run archive init again.`;
+
+describe('a missing settings folder', () => {
+  it.each([
+    ['opencode', 'OpenCode', 'opencode.db'],
+    ['crush', 'Crush', 'projects.json'],
+  ])('names the folder of %s only when it finds sessions', (key, product, file) => {
+    const env = { HOME: home, PATH: fakes.dir };
+    const over = { table: table(key), env };
+    const missing = () => notes(over).filter(line => line.startsWith(`${product} has no settings folder`));
+
+    expect(missing()).toEqual([]);
+    present(`.local/share/${key}`);
+    writeFileSync(join(home, '.local/share', key, file), '{}');
+
+    const joined = joinAgents(p, { ...over, source: { node, entry } });
+    const expected = [missingSettingsLine(product, key)];
+    expect(joined?.entries.flatMap(item => item.note ?? [])).toEqual(expected);
+    expect(missing()).toEqual(expected);
+    expect(agent(key, over)).toMatchObject({ found: 'found', entry: { mcp: 'none' } });
+  });
+});
+
 describe('the word of an entry', () => {
   const piFile = (): string => join(home, '.pi/agent/mcp.json');
   const word = (key: string, over: Partial<DoctorOptions> = {}) => agent(key, over)?.entry?.mcp;
@@ -528,9 +554,9 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
     await scan([{ ...reader, list: () => err('LOCK_BUSY') }]);
 
     expect(item()).toMatchObject({ state: 'active', stored: null, waiting: null, tooLarge: null, unknownRows: null });
-    // No `init` ran here, so the one line of Goose is about its entry.
-    expect(given().otherAgentsNotes ?? [])
-      .toEqual(db.agent === 'goose' ? ['Goose has no search entry. To add it, run: archive init'] : []);
+    const entryNote = db.agent === 'goose' ? 'Goose has no search entry. To add it, run: archive init'
+      : missingSettingsLine('OpenCode', 'opencode');
+    expect(given().otherAgentsNotes).toEqual([entryNote]);
     await scan();
     expect(item()).toMatchObject({ stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
   });

@@ -23,6 +23,7 @@ To leave one of these agents out of a project, add its name to `off` in `archive
 
 ### Changed
 
+- `archive init` and `archive doctor` report when a missing settings folder prevents an agent from getting an entry.
 - In a session of any agent, the archive drops the result of a call that names a session file of Aider, Crush or Cline.
 
 ## [0.4.0] - 2027-01-01

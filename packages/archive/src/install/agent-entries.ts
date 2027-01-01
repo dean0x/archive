@@ -835,6 +835,19 @@ function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
   }
 }
 
+function missingSettingsNote(call: Call, agent: AgentRow['key'], way: Way, folder: string): string | undefined {
+  const seen = statPath(folder);
+  if (!seen.ok || seen.value !== undefined || !isOnMachine(call.options, agent)) return undefined;
+  const { env } = call.options;
+  const moved = way.moves?.find(({ variable }) => Boolean(env[variable]));
+  let place = `~/${way.folder}`;
+  if (way.variable !== undefined && env[way.variable] !== undefined) place = `named by ${way.variable}`;
+  if (moved !== undefined) place = moved.below === '' ? `named by ${moved.variable}` : `${moved.below} in ${moved.variable}`;
+  const product = productOf(agent);
+  return `${product} has no settings folder, so it gets no entry. ` +
+    `Start ${product} once or make the folder ${place}. Then run archive init again.`;
+}
+
 /**
  * A place with no row, or with a row whose entry is gone: add our entry there, or keep the row of an entry that is what
  * we would write. `old` is that row. It keeps its file.
@@ -844,7 +857,10 @@ function make(run: Run, slot: Slot, rows: readonly MachineEntry[], old?: Machine
   if (folder === null) return state('no-place');
   if (slot.way.store === 'file') return makeOwnEntry(run, slot, folder);
   const real = realFolder(folder);
-  if (real === undefined) return state('no-folder');
+  if (real === undefined) {
+    const note = slot.kind === 'mcp' ? missingSettingsNote(run, slot.agent, slot.way, folder) : undefined;
+    return note === undefined ? state('no-folder') : { state: 'no-folder', note };
+  }
   const name = old === undefined ? fileIn(slot.way, folder) : basename(old.file);
   const file = join(real, name);
   if (!run.quiet(file)) return state('recent');
@@ -1295,7 +1311,10 @@ function agentFindings(
   }
   const real = realFolder(folder);
   // The folder of a file of our own need not be there.
-  if (real === undefined && way.store !== 'file') return { words: eachKind(way, 'none'), notes: [] };
+  if (real === undefined && way.store !== 'file') {
+    const note = missingSettingsNote(call, key, way, folder);
+    return { words: eachKind(way, 'none'), notes: note === undefined ? [] : [note] };
+  }
   // A place with no entry that can get none says why, as `init` would add nothing there.
   const free = (kind: Kind): Finding => {
     const made = freeFinding(call, { agent: key, way, kind }, folder, parts, product);

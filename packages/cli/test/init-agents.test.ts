@@ -134,6 +134,25 @@ describe('init with other active agents', () => {
     expect((await runInit(context(root))).stdout).toEqual(['already initialized']);
   });
 
+  it.each([
+    ['opencode', 'OpenCode', 'opencode.db'],
+    ['crush', 'Crush', 'projects.json'],
+  ])('names the missing settings folder of %s only when it finds sessions', async (key, product, file) => {
+    const ctx = { ...context(project()), agents: fixedTable(key) };
+    const settings = join(home, '.config', key);
+    const note = `${product} has no settings folder, so it gets no entry. ` +
+      `Start ${product} once or make the folder ~/.config/${key}. Then run archive init again.`;
+
+    expect((await runInit(ctx)).stdout).toEqual(['initialized']);
+    present(`.local/share/${key}`);
+    writeFileSync(join(home, '.local/share', key, file), '{}');
+
+    const { stdout } = await runInit(ctx);
+    expect(stdout).toContain(`Agent found: ${product}.`);
+    expect(stdout.filter(line => line.startsWith(`${product} has no settings folder`))).toEqual([note]);
+    expect(existsSync(settings)).toBe(false);
+  });
+
   it('names two agents of the machine, and the company that gets the excerpts', async () => {
     present('.codex/sessions', '.pi/agent/sessions');
     const root = project();
