@@ -16,7 +16,7 @@ const PROJECT_MAX_BYTES = 64 * 1024;
 const BAD_COMPONENT = /[\\\u0000-\u001f\u007f-\u009f]/;
 const ARCHIVE_FILES: ReadonlySet<string> = new Set([
   NAMES.state, NAMES.config, NAMES.install, NAMES.feedback, NAMES.tombstones, NAMES.heldFile, NAMES.agentsFile,
-  NAMES.agentsCache, NAMES.wakeFlag, NAMES.hookMisses,
+  NAMES.agentsCache, NAMES.agentsMarks, NAMES.wakeFlag, NAMES.hookMisses,
   // No code reads this file. A store of 0.3.0 can have it, and 0.3.0 can still write it, so it stays a known file.
   NAMES.skippedStarts,
   NAMES.lock, NAMES.maintenanceLock, NAMES.workerPid, NAMES.errorLog,

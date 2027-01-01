@@ -3,11 +3,11 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { NAMES, parseAgentKey } from '@internal/contract';
+import { NAMES, SOURCE_KEYS, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush,
+  crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush, inventedDatabase,
 } from '../../../tests/helpers/agent-databases.js';
 import type { InventedCrush } from '../../../tests/helpers/agent-databases.js';
 import { DEEP, DEEP_TEXT, TOO_DEEP, deepJson, withDeep } from '../../../tests/helpers/deep-value.js';
@@ -19,6 +19,7 @@ import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { readCache, updateCache, writeCache } from '../src/agents/cache.js';
+import { readMarks } from '../src/agents/cache-read.js';
 import { placeLines } from '../src/install/agent-places.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { ProjectPlaces } from '../src/agents/form.js';
@@ -728,7 +729,7 @@ describe('a database that another project used too', () => {
   const bothNamed = (): void => void crushList(global, [ownEntry(), { path: other, data_dir: own() }]);
   /** The other project starts with its own data folder, so Crush replaces its entry. */
   const onlyOwnNamed = (): void => void crushList(global, [{ path: other, data_dir: join(other, '.crush') }, ownEntry()]);
-  const kept = (): number => unwrap(readCache(p)).shared?.length ?? 0;
+  const kept = (): number => unwrap(readMarks(p)).shared.length;
 
   beforeEach(() => {
     other = join(outside, 'other');
@@ -743,7 +744,60 @@ describe('a database that another project used too', () => {
     db.message(id, 'user', [crushText(`Invented request of ${id}.`), crushFinish('stop')]);
   };
   const nowSeconds = (): number => Math.floor(clock / 1_000);
-  const since = (): readonly (number | undefined)[] => (unwrap(readCache(p)).shared ?? []).map(one => one.since);
+  const since = (): readonly (number | undefined)[] => unwrap(readMarks(p)).shared.map(one => one.since);
+
+  const archive = (name: string): string => join(p.storeDir, NAMES.archiveDir, name);
+  const cachePath = (): string => archive(NAMES.agentsCache);
+  const withOpenCode = () => {
+    const table = fixedTable('crush', 'opencode');
+    unwrap(coverNewAgents(p, 'hook', { table, clock: () => Date.parse(SINCE) }));
+    const open = inventedDatabase('opencode-1', outside);
+    const scan = async () => unwrap(await scanAgents(p, {
+      env: { ...env(), OPENCODE_DB: open.file }, runner: () => linearRunner, table, now: () => (clock += 1_000),
+    }));
+    return { open, scan };
+  };
+
+  it('writes the 0.4.0 cache fields after a scan with both kinds of mark', async () => {
+    const { open, scan } = withOpenCode();
+    open.add('ses_elsewhere', { folder: other, at: new Date(START * 1000).toISOString() });
+    open.prompt('ses_elsewhere', 'Invented request.');
+    await scan();
+    open.move('ses_elsewhere', p.root);
+
+    expect((await scan()).agents['opencode']?.startedElsewhere).toBe(1);
+
+    const cache = JSON.parse(readFileSync(cachePath(), 'utf8'));
+    expect(Object.keys(cache).sort()).toEqual(['counts', 'folders', 'held', 'sessions', 'stamp', 'unread', 'v']);
+    expect(Object.keys(cache.counts.opencode).sort()).toEqual([
+      'cover', 'folderGone', 'held', 'noAnswer', 'overLimit', 'stored', 'tooLarge', 'unknownRows', 'waiting',
+    ]);
+  });
+
+  it('keeps the mark when 0.4.0 replaces the cache', async () => {
+    await run();
+    writeFileSync(cachePath(), '{"v":1,"stamp":null,"folders":[],"sessions":{},"held":[]}\n');
+    onlyOwnNamed();
+
+    await run();
+
+    expect(everything().includes(OTHER)).toBe(false);
+  });
+
+  it('refuses Crush only when the marks file is damaged', async () => {
+    const { open, scan } = withOpenCode();
+    open.add('ses_ours', { folder: p.root, at: new Date(START * 1000).toISOString() });
+    open.prompt('ses_ours', 'Invented OpenCode request.');
+    onlyOwnNamed();
+    writeFileSync(archive(NAMES.agentsMarks), '{', { mode: 0o600 });
+
+    const report = await scan();
+
+    const row = TABLE.find(one => one.key === 'crush') as (typeof TABLE)[number];
+    expect(report.refused).toEqual({ crush: 1 });
+    expect([stored(), everything().includes('Invented OpenCode request.')]).toEqual([false, true]);
+    expect(placeLines(p, env(), homedir())(row).notes.join(' ')).toContain('agents-marks.json');
+  });
 
   it('gives the sessions that start after a scan saw it with this project only, and no older one', async () => {
     await run();
@@ -877,14 +931,30 @@ describe('a database that another project used too', () => {
   });
 
   it('takes no time that is no time', () => {
-    const change = { sessions: new Map(), folders: [], stamp: null, listed: new Set<string>() };
     const digest = '0'.repeat(32);
     const keptWith = (at: number) => {
-      unwrap(writeCache(p, { ...change, shared: [{ path: digest, file: digest, since: at }] }));
-      return unwrap(readCache(p)).shared?.length;
+      writeFileSync(archive(NAMES.agentsMarks), JSON.stringify({
+        v: 1, shared: [{ path: digest, file: digest, since: at }], startedElsewhere: {},
+      }), { mode: 0o600 });
+      return readMarks(p).ok;
     };
 
-    expect([keptWith(8_640_000_000_000), keptWith(8_640_000_000_001)]).toEqual([1, undefined]);
+    expect([keptWith(8_640_000_000_000), keptWith(8_640_000_000_001)]).toEqual([true, false]);
+  });
+
+  it('reads a full marks file with a time per database and a count per agent', () => {
+    const shared = Array.from({ length: 200 }, (_, at) => ({
+      path: at.toString(16).padStart(32, '0'), file: at.toString(16).padStart(32, '1'), since: 8_640_000_000_000,
+    }));
+    const startedElsewhere = Object.fromEntries(SOURCE_KEYS.map(agent => [agent, Number.MAX_SAFE_INTEGER]));
+    unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, listed: new Set(), shared, startedElsewhere }));
+    const path = archive(NAMES.agentsMarks);
+    const compact = readMarks(p);
+    writeFileSync(path, JSON.stringify(JSON.parse(readFileSync(path, 'utf8')), null, 8));
+
+    expect([compact.ok, readMarks(p).ok]).toEqual([true, true]);
+    expect([unwrap(compact).shared.length, Object.keys(unwrap(compact).startedElsewhere).length])
+      .toEqual([200, SOURCE_KEYS.length]);
   });
 
   it('keeps at most 200, and the oldest one goes first', () => {
@@ -894,7 +964,7 @@ describe('a database that another project used too', () => {
 
     unwrap(writeCache(p, { ...change, shared: [of(200)] }));
 
-    const shared = unwrap(readCache(p)).shared ?? [];
+    const { shared } = unwrap(readMarks(p));
     expect([shared.length, shared[0], shared.at(-1)]).toEqual([200, of(1), of(200)]);
   });
 

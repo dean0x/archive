@@ -204,16 +204,8 @@ describe('the cache of the scan', () => {
     expect(stored().counts).toEqual({ opencode: COUNTS });
   });
 
-  it('keeps the count of the sessions that began in another folder, which can be left out', () => {
-    const counts = { goose: { ...COUNTS, startedElsewhere: 2 }, codex: COUNTS };
-
-    unwrap(writeCache(p, change({ counts })));
-
-    expect(stored().counts).toEqual(counts);
-  });
-
   it.each([
-    ['a count of sessions begun elsewhere that is no count', { codex: { ...COUNTS, startedElsewhere: -1 } }],
+    ['a count of sessions begun elsewhere', { codex: { ...COUNTS, startedElsewhere: 2 } }],
     ['a count that is below 0', { codex: { ...COUNTS, stored: -1 } }],
     ['a count that is no whole number', { codex: { ...COUNTS, unknownRows: 1.5 } }],
     ['a count that is missing', { codex: { cover: '', stored: 1 } }],

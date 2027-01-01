@@ -1,9 +1,9 @@
 import { isUtf8 } from 'node:buffer';
-import { DECISION_LIST_MAX, isAddedAgent, ok, parseAgentKey, parseJson, parseSessionId } from '@internal/contract';
+import { DECISION_LIST_MAX, err, isAddedAgent, ok, parseAgentKey, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
-import { AGENTS_CACHE_PATH } from '../store/paths.js';
+import { AGENTS_CACHE_PATH, AGENTS_MARKS_PATH } from '../store/paths.js';
 import { isHomePath } from './table.js';
 
 /**
@@ -21,7 +21,8 @@ const MAX_NAME_CHARS = 255;
 const MAX_FROM = 8;
 /** The last second that a date can hold. */
 const MAX_SECOND = 8_640_000_000_000;
-const DIGEST = /^[0-9a-f]{32}$/u;
+const DIGEST_CHARS = 32;
+const DIGEST = new RegExp(`^[0-9a-f]{${DIGEST_CHARS}}$`, 'u');
 const DAY = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/u;
 const FILE_NAME = /^[^/\u0000-\u001f\u007f-\u009f]+$/u;
 
@@ -92,9 +93,15 @@ export interface KeptCounts {
   readonly overLimit: number;
   readonly tooLarge: number;
   readonly unknownRows: number;
-  /** The sessions that a scan saw first in another folder and whose folder is now in this project. None is 0. */
-  readonly startedElsewhere?: number;
 }
+
+export interface AgentMarks {
+  readonly shared: readonly SharedDatabase[];
+  readonly startedElsewhere: Readonly<Record<string, number>>;
+}
+
+// Allow two digests, a time and JSON fields per database, and a name and count per agent. Double for white space.
+export const MAX_MARKS_BYTES = 2 * (128 + MAX_SHARED_DATABASES * (2 * DIGEST_CHARS + 64) + DECISION_LIST_MAX * 64);
 
 export interface AgentsCache {
   readonly sessions: ReadonlyMap<string, CacheEntry>;
@@ -110,8 +117,6 @@ export interface AgentsCache {
   readonly tried?: number;
   /** The counts of each agent that the last scan covered, by its key. */
   readonly counts?: Readonly<Record<string, KeptCounts>>;
-  /** The databases that are not read, or only in part, the oldest first. */
-  readonly shared?: readonly SharedDatabase[];
 }
 
 export const emptyCache = (): AgentsCache => ({ sessions: new Map(), folders: [], stamp: null });
@@ -164,17 +169,34 @@ const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: 
 const isSecond: Check = value => count(value) && Number(value) <= MAX_SECOND;
 const isShared: Check = value => exact(value, { path: digest, file: digest, 'since?': isSecond });
 
-type RequiredCount = Exclude<keyof KeptCounts, 'startedElsewhere'>;
-
-const KEPT_COUNTS: Readonly<Record<RequiredCount | 'startedElsewhere?', Check>> = {
+const KEPT_COUNTS: Readonly<Record<keyof KeptCounts, Check>> = {
   cover: text(MAX_TEXT_CHARS), stored: count, waiting: count, folderGone: count, noAnswer: count, held: count,
-  overLimit: count, tooLarge: count, unknownRows: count, 'startedElsewhere?': count,
+  overLimit: count, tooLarge: count, unknownRows: count,
 };
 
-function isCounts(value: unknown): boolean {
-  const entries = Object.entries(fieldsOf(value) ?? {});
-  return fieldsOf(value) !== undefined && entries.length <= DECISION_LIST_MAX &&
-    entries.every(([agent, counts]) => parseAgentKey(agent).ok && exact(counts, KEPT_COUNTS));
+function agentCounts(value: unknown, check: Check): boolean {
+  const fields = fieldsOf(value);
+  if (fields === undefined) return false;
+  const entries = Object.entries(fields);
+  return entries.length <= DECISION_LIST_MAX && entries.every(([agent, counts]) => parseAgentKey(agent).ok && check(counts));
+}
+
+export function readMarks(p: ProjectRef): Result<AgentMarks> {
+  const safe = guardPath(p, AGENTS_MARKS_PATH, 'read');
+  if (!safe.ok) return safe;
+  const bytes = readPrivate(storePath(p, AGENTS_MARKS_PATH), MAX_MARKS_BYTES);
+  if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? ok({ shared: [], startedElsewhere: {} }) : bytes;
+  if (!isUtf8(bytes.value)) return err('BAD_INPUT');
+  const json = parseJson(bytes.value.toString('utf8'));
+  if (!json.ok || !exact(json.value, {
+    v: value => value === 1,
+    shared: listOf(isShared, MAX_SHARED_DATABASES),
+    startedElsewhere: value => agentCounts(value, count),
+  })) return err('BAD_INPUT');
+  return ok({
+    shared: json.value['shared'] as AgentMarks['shared'],
+    startedElsewhere: json.value['startedElsewhere'] as AgentMarks['startedElsewhere'],
+  });
 }
 
 function isEntry(value: unknown): value is CacheEntry {
@@ -201,15 +223,13 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     'unread?': count,
     'add?': isAddCount,
     'tried?': count,
-    'counts?': isCounts,
-    'shared?': listOf(isShared, MAX_SHARED_DATABASES),
+    'counts?': value => agentCounts(value, counts => exact(counts, KEPT_COUNTS)),
   })) return undefined;
   const file = json.value;
   const unread = file['unread'] as number | undefined;
   const add = file['add'] as AddCount | undefined;
   const tried = file['tried'] as number | undefined;
   const counts = file['counts'] as AgentsCache['counts'];
-  const shared = file['shared'] as AgentsCache['shared'];
   return {
     sessions: new Map(Object.entries(file['sessions'] as Readonly<Record<string, CacheEntry>>)),
     folders: file['folders'] as readonly string[],
@@ -218,7 +238,6 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     ...(add === undefined ? {} : { add }),
     ...(tried === undefined ? {} : { tried }),
     ...(counts === undefined ? {} : { counts }),
-    ...(shared === undefined ? {} : { shared }),
   };
 }
 

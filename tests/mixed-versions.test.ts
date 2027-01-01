@@ -14,7 +14,7 @@ import { NAMES } from '@internal/contract';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { activeBin } from './helpers/active-bin.js';
-import { inventedDatabase } from './helpers/agent-databases.js';
+import { crushFinish, crushList, crushText, inventedCrush, inventedDatabase } from './helpers/agent-databases.js';
 import { emptyRoot } from './helpers/archive-project.js';
 import { loggedErrors, recordErrorsUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
@@ -900,6 +900,53 @@ describe('old and new versions on one store', () => {
     expect(sessionIds(w)).not.toContain(claudeId(3));
     expect(damage(w)).toEqual([]);
   }, 120_000);
+
+  it('keeps a database mark and a held session through a full scan of 0.4.0', async () => {
+    const global = emptyRoot();
+    const other = emptyRoot(true);
+    const w = createWorld({ CRUSH_GLOBAL_DATA: global });
+    const install = makeInstall(released);
+    install.update('codex', 'crush');
+    const data = join(w.root, '.crush');
+    const crush = inventedCrush(data);
+    const otherText = 'The other project uses a violet wrench.';
+    crush.session('other-crush-session', Math.floor(Date.parse(AT) / 1000));
+    crush.message('other-crush-session', 'user', [crushText(otherText), crushFinish('stop')]);
+    const own = { path: w.root, data_dir: data };
+    crushList(global, [own, { path: other, data_dir: data }]);
+    await w.ok(install.bin, 'init');
+    w.write(1, ...PROMPTS.first);
+    await w.capture(install.bin, 1);
+    expect(storedTexts(w)).not.toContain(otherText);
+    const added = await w.add(install.bin, 'before-forget', ...PROMPTS.forgotten);
+    expect(added.status).toBe(0);
+    const [id] = sessionIds(w);
+    expect(id).toBeDefined();
+    await w.ok(install.bin, 'forget', id!);
+    const held = await w.add(install.bin, 'after-forget', ...PROMPTS.forgotten);
+    expect(held.stdout + held.stderr).toContain('held');
+    const cache = join(w.archive, NAMES.agentsCache);
+    const heldIds = () => readJson<{ held: string[] }>(cache).held;
+    const before = heldIds();
+    expect(before).toHaveLength(1);
+
+    install.old('0.4.0');
+    w.rollout(21, 'Invented Codex input for the full scan.');
+    w.readAgentsAgain();
+    w.write(1, 'Invented input for the old scan.');
+    await w.capture(install.bin, 1);
+    expect(storedTexts(w)).toContain('Invented Codex input for the full scan.');
+    expect(heldIds()).toEqual(before);
+
+    install.update('codex', 'crush');
+    crushList(global, [own]);
+    w.readAgentsAgain();
+    w.write(1, 'Invented input after the return.');
+    await w.capture(install.bin, 1);
+    expect(heldIds()).toEqual(before);
+    expect(storedTexts(w)).not.toContain(otherText);
+    expect(await w.ok(install.bin, 'doctor')).toContain('another project used this database before');
+  }, 300_000);
 
   it('keeps sessions of new agents through 0.4.0 and back', async () => {
     const folder = realpathSync(mkdtempSync(join(homedir(), 'mixed-agents-')));

@@ -33,6 +33,7 @@ const WHY: Readonly<Record<Refusal, string>> = Object.freeze({
   'no-answer': 'Git or the disk gave no answer about it',
   unlisted: 'the project list of Crush does not name it for this project. Start Crush one time in the project',
   'no-list': 'the archive can not use the project list of Crush (projects.json)',
+  'no-marks': 'the archive can not read its marks (agents-marks.json)',
 });
 
 export interface PlaceLines {

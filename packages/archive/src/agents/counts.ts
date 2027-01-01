@@ -1,7 +1,7 @@
 import { ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { recheckProject } from '../project.js';
-import { readCache } from './cache-read.js';
+import { readCache, readMarks } from './cache-read.js';
 import type { KeptCounts } from './cache-read.js';
 import { coverText, readDecision } from './decision-read.js';
 
@@ -10,7 +10,7 @@ import { coverText, readDecision } from './decision-read.js';
  * loads no redaction rules.
  */
 
-export type AgentSessionCounts = Omit<KeptCounts, 'cover'>;
+export type AgentSessionCounts = Omit<KeptCounts, 'cover'> & { readonly startedElsewhere?: number };
 
 /**
  * The counts of each agent that the decision file names and does not turn off. It is empty for a managed project, and
@@ -26,9 +26,11 @@ export function agentSessionCounts(p: ProjectRef): Result<Readonly<Record<string
   const cache = readCache(p);
   if (!cache.ok) return cache;
   const { agents, off } = decision.decision;
+  const marks = readMarks(p);
   return ok(Object.fromEntries(Object.entries(cache.value.counts ?? {}).flatMap(([agent, { cover, ...counts }]) => {
     if (off.includes(agent) || !Object.hasOwn(agents, agent)) return [];
     const waiting = coverText(agents[agent]) === cover ? counts.waiting : 0;
-    return [[agent, { ...counts, waiting }]];
+    const elsewhere = marks.ok ? marks.value.startedElsewhere[agent] : undefined;
+    return [[agent, { ...counts, waiting, ...(elsewhere === undefined ? {} : { startedElsewhere: elsewhere }) }]];
   })));
 }

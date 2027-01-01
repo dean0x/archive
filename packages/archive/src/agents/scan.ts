@@ -935,8 +935,10 @@ function countsOf(
 }
 
 /** The counts of one agent as the cache holds them: with no name of a file. */
-const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof countsOf>): KeptCounts =>
-  ({ ...counts, cover: agent.cover, tooLarge: counts.tooLarge.count, unknownRows });
+const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof countsOf>): KeptCounts => {
+  const { startedElsewhere: _elsewhere, tooLarge, ...rest } = counts;
+  return { ...rest, cover: agent.cover, tooLarge: tooLarge.count, unknownRows };
+};
 
 /**
  * List the sessions of each agent into the round. A file that changes during the round is read in the next one. `failed`
@@ -1087,9 +1089,15 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     entry.state === 'next-wake' || needsRead(round, entry, found, letIn)));
   // The sessions of `open` that wait no longer.
   const settled = new Set(open.filter(({ entry }) => tombstoned.has(entry.id)).map(({ found }) => found.key));
-  const keep = (stamp: string | null, unread: number, counts?: Readonly<Record<string, KeptCounts>>) => writeCache(p, {
+  const keep = (
+    stamp: string | null, unread: number, totals?: readonly ({ readonly agent: Agent } & ReturnType<typeof countsOf>)[],
+  ) => writeCache(p, {
     sessions: round.changed, folders: round.folders, stamp, unread, listed: new Set(round.listed.keys()),
-    ...(counts === undefined ? {} : { counts }),
+    ...(totals === undefined ? {} : {
+      counts: Object.fromEntries(totals.map(one => [one.agent.reader.agent, keptCounts(one.agent, one)])),
+      startedElsewhere: Object.fromEntries(totals.flatMap(({ agent, counts: { startedElsewhere } }) =>
+        startedElsewhere === undefined ? [] : [[agent.reader.agent, startedElsewhere]])),
+    }),
   }, options);
   // A search that waits while this round reads needs the count now. The stamp stays until the pass ends.
   const early = queue.length === 0 ? 0 : waitingCount(round, open, settled);
@@ -1236,7 +1244,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   // A look that read nothing and counts as the cache does has nothing to keep.
   const idle = knownOnly && !outdated && round.changed.size === 0 && unread === (cache.value.unread ?? 0);
   const written = idle ? ok({ limited: false })
-    : keep(stamp, unread, Object.fromEntries(totals.map(one => [one.agent.reader.agent, keptCounts(one.agent, one)])));
+    : keep(stamp, unread, totals);
   if (!written.ok) return written;
   // The marks are kept first, so that the next worker goes past these sessions.
   if (tooFaulty()) return err('UNTRUSTED_FILE');

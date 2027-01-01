@@ -32,7 +32,7 @@ export interface ProjectScope {
 
 /** Why a reader does not take a database or file of a project. */
 export type Refusal =
-  'outside' | 'shared' | 'shared-before' | 'linked' | 'tracked' | 'no-answer' | 'unlisted' | 'no-list';
+  'outside' | 'shared' | 'shared-before' | 'linked' | 'tracked' | 'no-answer' | 'unlisted' | 'no-list' | 'no-marks';
 
 export interface ProjectPlaces {
   /** The files of this project that the reader takes, each real file one time. */

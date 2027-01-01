@@ -5,7 +5,7 @@ import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { isWithin } from '../capture/source-root.js';
 import { readUserFile, statPath } from '../fsx.js';
 import { readState } from '../store/state.js';
-import { readCache } from './cache-read.js';
+import { readMarks } from './cache-read.js';
 import type { SharedDatabase } from './cache-read.js';
 import type { ProjectPlaces, ProjectScope, Refusal } from './form.js';
 import { cacheDigest } from './identity.js';
@@ -159,9 +159,12 @@ function barred(p: ProjectRef, judged: readonly Judged[], now: number | undefine
   const wouldRead = (one: Judged): boolean => one.refusal === undefined || one.refusal === 'unlisted';
   // With no database to take and none that is shared now, no file of the store is needed.
   if (!judged.some(one => wouldRead(one) || one.refusal === 'shared')) return ok({ all: judged, shared: [] });
-  const cache = readCache(p);
-  if (!cache.ok) return cache;
-  const kept = cache.value.shared ?? [];
+  const marks = readMarks(p);
+  if (!marks.ok) return ok({
+    all: judged.map(one => wouldRead(one) || one.refusal === 'shared' ? { ...one, refusal: 'no-marks' } : one),
+    shared: [],
+  });
+  const kept = marks.value.shared;
   const state = readState(p);
   // A scan needs the state too. So without one, only `doctor` comes here, and with nothing kept it needs no key.
   if (!state.ok) return state.error.code === 'NOT_FOUND' && kept.length === 0 ? ok({ all: judged, shared: [] }) : state;

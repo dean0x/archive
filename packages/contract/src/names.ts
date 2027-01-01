@@ -75,6 +75,7 @@ export const NAMES = Object.freeze({
   agentSuffix: '.agent.json',
   agentsFile: 'agents.json',
   agentsCache: 'agents-cache.json',
+  agentsMarks: 'agents-marks.json',
   heldFile: 'held.jsonl',
   wakeFlag: 'wake',
   // The count of the hook events that had no session path.
