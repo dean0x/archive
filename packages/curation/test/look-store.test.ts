@@ -4,6 +4,8 @@ import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { acceptCommand } from '../src/shell/commands.js';
 import { withTx } from '../src/shell/db.js';
 import { readReplacementAge } from '../src/shell/worker-facts.js';
+import { ITEM_STATES } from '../src/core/rules.js';
+import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import type { Store } from '../src/shell/db.js';
 import * as store from '../src/shell/store.js';
@@ -271,11 +273,20 @@ it('does not save a previous text when the original stays active', () => {
 type ChainMove = 'supersede' | 'patch' | 'keep' | 'drop' | 'accept' | 'restore' | 'retire' | 'pin' | 'maintain' | 'purge';
 const chainMoves: readonly ChainMove[] = ['supersede', 'patch', 'keep', 'drop', 'accept', 'restore', 'retire', 'pin', 'maintain', 'purge'];
 
-function runChainMove(env: StoreEnv, kind: ChainMove, step: number) {
-  const snapshot = good(store.readSnapshot(env.store, { deadline: LIMIT }));
-  const active = snapshot.items.find(note => note.state === 'active');
-  const candidate = snapshot.items.find(note => note.state === 'candidate');
-  const retired = snapshot.items.find(note => note.state === 'retired' || note.state === 'deprecated');
+function chainView(env: StoreEnv) {
+  const snapshot = good(store.readSnapshot(env.store, { deadline: LIMIT, states: ITEM_STATES }));
+  const graves = rawDb(env, db => db.prepare('SELECT item_id FROM graveyard ORDER BY id DESC').all());
+  const buried = graves.map(row => good(parseItemId(row.item_id)));
+  return { ...snapshot, buried, active: snapshot.items.find(note => note.state === 'active'),
+    candidate: snapshot.items.find(note => note.state === 'candidate'),
+    restoreId: snapshot.items.find(note => note.state === 'retired')?.id ?? buried[0] ??
+      snapshot.items.find(note => note.state === 'deprecated')?.id };
+}
+
+type ChainView = ReturnType<typeof chainView>;
+
+function runChainMove(env: StoreEnv, kind: ChainMove, step: number, view: ChainView) {
+  const { active, candidate, restoreId, identity } = view;
   const guard = { generation: 1 };
   const nowMs = T0 + 40 + step;
   switch (kind) {
@@ -289,10 +300,10 @@ function runChainMove(env: StoreEnv, kind: ChainMove, step: number) {
       if (candidate === undefined) return undefined;
       const verdict = kind === 'keep' ? { kind } : { kind, reason: 'The note does not help.' };
       return store.commitLook(env.store, { itemId: candidate.id, verdict, nowMs, guard,
-        replacementAge: { revision: snapshot.identity.revision, older: false } }, LIMIT);
+        replacementAge: { revision: identity.revision, older: false } }, LIMIT);
     }
     case 'accept': return candidate === undefined ? undefined : mutate(env, kind, candidate.id);
-    case 'restore': return retired === undefined ? undefined : mutate(env, kind, retired.id);
+    case 'restore': return restoreId === undefined ? undefined : mutate(env, kind, restoreId);
     case 'retire':
     case 'pin': return active === undefined ? undefined : mutate(env, kind, active.id);
     case 'maintain': return store.commitBuiltPlan(env.store, { guard, deadline: LIMIT }, tx => {
@@ -304,25 +315,45 @@ function runChainMove(env: StoreEnv, kind: ChainMove, step: number) {
   }
 }
 
-function assertOneActivePerChain(env: StoreEnv) {
-  const rows = rawDb(env, db => db.prepare(`SELECT id, replaces, state FROM items
-    UNION ALL SELECT item_id, replaces, 'buried' FROM graveyard`).all());
-  const active = rows.filter(row => row.state === 'active');
-  for (const item of active) {
-    const connected = new Set([item.id]);
-    for (let pass = 0; pass < rows.length; pass += 1) {
-      for (const { id, replaces } of rows) {
-        if (replaces === null || (!connected.has(id) && !connected.has(replaces))) continue;
-        connected.add(id);
-        connected.add(replaces);
-      }
-    }
-    expect(active.filter(row => connected.has(row.id))).toHaveLength(1);
+function recordChainMove(
+  chain: Map<ItemId, ItemId>, kind: ChainMove, before: ChainView, after: ChainView,
+) {
+  if ((kind === 'patch' || kind === 'supersede') && before.active !== undefined) {
+    const prior = new Set(before.items.map(note => note.id));
+    const proposal = after.items.find(note => note.state === 'candidate' && !prior.has(note.id));
+    if (proposal !== undefined) chain.set(proposal.id, before.active.id);
+  }
+  const states = new Map(after.items.map(note => [note.id, note.state]));
+  const present = new Set([...states.keys(), ...after.buried]);
+  for (const [child, parent] of chain) {
+    if (!present.has(child) || !present.has(parent) ||
+      (states.get(child) === 'candidate' && states.get(parent) !== 'active')) chain.delete(child);
   }
 }
 
-it('keeps at most one active note per chain across fixed orders of all chain operations', () => {
-  const expected = new Set(['CURATION_PINNED', 'CURATION_TRANSITION', 'CURATION_LIMIT', 'CURATION_EVIDENCE']);
+function assertOneActivePerChain(view: ChainView, chain: ReadonlyMap<ItemId, ItemId>, step: string) {
+  const active = view.items.filter(note => note.state === 'active');
+  for (const item of active) {
+    const connected = new Set([item.id]);
+    for (let pass = 0; pass < chain.size; pass += 1) {
+      for (const [child, parent] of chain) {
+        if (!connected.has(child) && !connected.has(parent)) continue;
+        connected.add(child);
+        connected.add(parent);
+      }
+    }
+    expect(active.filter(note => connected.has(note.id)).map(note => note.id), step).toEqual([item.id]);
+  }
+}
+
+it('keeps at most one active note per expected chain across fixed orders of all chain operations', () => {
+  const refusals = new Set(['CURATION_PINNED', 'CURATION_TRANSITION', 'CURATION_LIMIT', 'CURATION_EVIDENCE']);
+  const prefixes: readonly (readonly ChainMove[])[] = [
+    ['supersede', 'patch', 'accept', 'restore'],
+    ['patch', 'retire', 'accept'],
+    ['supersede', 'drop', 'restore'],
+  ];
+  const coverage = { activated: 0, exchanged: 0, restored: 0 };
   for (let seed = 1; seed <= 12; seed += 1) {
     const env = fixture();
     let random = seed;
@@ -334,12 +365,32 @@ it('keeps at most one active note per chain across fixed orders of all chain ope
       const second = order[pick];
       if (first !== undefined && second !== undefined) [order[at], order[pick]] = [second, first];
     }
-    for (const [step, kind] of order.entries()) {
-      const result = runChainMove(env, kind, step);
-      if (result !== undefined && !result.ok) expect(expected.has(result.error.code), result.error.code).toBe(true);
-      assertOneActivePerChain(env);
+    const prefix = prefixes[(seed - 1) % prefixes.length] ?? [];
+    const chain = new Map<ItemId, ItemId>();
+    const events = new Set<keyof typeof coverage>();
+    let before = chainView(env);
+    for (const [step, kind] of [...prefix, ...order].entries()) {
+      const result = runChainMove(env, kind, step, before);
+      if (result !== undefined && !result.ok) expect(refusals.has(result.error.code), result.error.code).toBe(true);
+      const after = chainView(env);
+      recordChainMove(chain, kind, before, after);
+      assertOneActivePerChain(after, chain, `Order ${seed}, step ${step}: ${kind}`);
+      if ((kind === 'accept' || kind === 'keep') && before.candidate !== undefined &&
+        after.items.some(note => note.id === before.candidate?.id && note.state === 'active')) {
+        events.add('activated');
+        const displaced = chain.get(before.candidate.id);
+        if (displaced === before.active?.id && after.items.some(note => note.id === displaced && note.state === 'deprecated')) {
+          events.add('exchanged');
+        }
+      }
+      if (kind === 'restore' && after.items.some(note => note.id === before.restoreId && note.state === 'active')) {
+        events.add('restored');
+      }
+      before = after;
     }
+    for (const event of events) coverage[event] += 1;
   }
+  for (const [event, count] of Object.entries(coverage)) expect(count, event).toBeGreaterThan(2);
 }, 9_000);
 
 function fillWaiting(env: StoreEnv, withWeak: boolean, pinned = 0) {
