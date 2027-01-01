@@ -26,6 +26,8 @@ export interface ProjectScope {
   /** The work folders of the project that are known, also ones that are gone. */
   readonly folders: readonly string[];
   readonly roots?: RootCache;
+  /** The wall clock, in milliseconds since the epoch. */
+  readonly now?: () => number;
 }
 
 /** Why a reader does not take a database or file of a project. */
@@ -39,7 +41,9 @@ export interface ProjectPlaces {
   readonly refused: readonly { readonly folder: string; readonly reason: Refusal }[];
   /** Set if a file of this project can be missing from `places`, with the code of why. */
   readonly unread?: ErrorCode;
-  /** The databases that another project used, which the cache does not hold yet. A scan keeps them there. */
+  /** Of these places, only the sessions that start after this second since 1970 are read. */
+  readonly since?: ReadonlyMap<string, number>;
+  /** The databases that another project used, as the cache does not hold them yet. A scan keeps them there. */
   readonly shared?: readonly SharedDatabase[];
 }
 

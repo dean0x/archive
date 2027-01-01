@@ -38,10 +38,9 @@ function encode({ sessions, folders, stamp, unread, add, tried, counts, shared }
   return `${JSON.stringify(file)}\n`;
 }
 
-/** The present shared databases and the new ones of a change. With too many, the oldest go first. */
+/** The present shared databases with those of a change, which win. With too many, the oldest go first. */
 const sharedOf = (present: readonly SharedDatabase[], change: readonly SharedDatabase[]): readonly SharedDatabase[] =>
-  [...present, ...change.filter(made => !present.some(old => old.path === made.path && old.file === made.file))]
-    .slice(-MAX_SHARED_DATABASES);
+  [...new Map([...present, ...change].map(one => [`${one.path} ${one.file}`, one])).values()].slice(-MAX_SHARED_DATABASES);
 
 /** The present cache and the change. `limited` is true if a folder or a session was left out. */
 function merge(present: AgentsCache, change: CacheChange): { readonly cache: AgentsCache; readonly limited: boolean } {

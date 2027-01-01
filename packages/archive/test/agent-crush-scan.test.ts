@@ -725,12 +725,6 @@ describe('a database that another project used too', () => {
   const OTHER = 'Invented words of the other project.';
   let other: string;
   let db: InventedCrush;
-  /** A session that starts later, in the same database. */
-  const later = (): void => {
-    db.session('later', START + 600);
-    db.message('later', 'user', [crushText('Invented later request.'), crushFinish('stop')]);
-  };
-
   const bothNamed = (): void => void crushList(global, [ownEntry(), { path: other, data_dir: own() }]);
   /** The other project starts with its own data folder, so Crush replaces its entry. */
   const onlyOwnNamed = (): void => void crushList(global, [{ path: other, data_dir: join(other, '.crush') }, ownEntry()]);
@@ -743,29 +737,105 @@ describe('a database that another project used too', () => {
     bothNamed();
   });
 
-  it('is not read after the other project has its own, with no old and no new session', async () => {
+  /** One session of one prompt that starts at a second of the clock, which each look of a scan moves on. */
+  const startsAt = (id: string, at: number, parent?: string): void => {
+    db.session(id, at, parent);
+    db.message(id, 'user', [crushText(`Invented request of ${id}.`), crushFinish('stop')]);
+  };
+  const nowSeconds = (): number => Math.floor(clock / 1_000);
+  const since = (): readonly (number | undefined)[] => (unwrap(readCache(p)).shared ?? []).map(one => one.since);
+
+  it('gives the sessions that start after a scan saw it with this project only, and no older one', async () => {
     await run();
+    expect(since()).toEqual([undefined]);
     onlyOwnNamed();
-    later();
+    startsAt('before', nowSeconds());
 
-    const report = await run();
+    const first = await run();
 
-    expect([report.added, report.refused, refused()]).toEqual([0, { crush: 1 }, ['shared-before']]);
-    expect([stored(), stored('later'), everything().includes(OTHER)]).toEqual([false, false, false]);
+    expect([first.added, first.refused, since()]).toEqual([0, { crush: 1 }, [expect.any(Number)]]);
+    const [from] = since() as [number];
+    startsAt('same-second', from);
+    startsAt('after', from + 1);
+    startsAt('child-of-old', from + 2, SESSION);
+    startsAt('child-of-new', from + 2, 'after');
+    await run();
+    await run();
+
+    expect([SESSION, 'before', 'same-second', 'after', 'child-of-old', 'child-of-new'].map(id => stored(id)))
+      .toEqual([false, false, false, true, false, true]);
+    expect([since(), refused(), everything().includes(OTHER)]).toEqual([[from], [], false]);
   });
 
-  it('is not read after the project moved too, and again after a further move', async () => {
+  it('starts again with no time when the other project uses it again', async () => {
     await run();
-    for (const at of ['first', 'second']) {
-      const moved = `${p.root}-${at}`;
-      renameSync(p.root, moved);
-      p = unwrap(checkActiveProject(moved));
-      onlyOwnNamed();
+    onlyOwnNamed();
+    await run();
+    const [from] = since() as [number];
+    bothNamed();
+    startsAt('of-other', from + 1);
 
-      await run();
+    await run();
 
-      expect([refused(), stored()]).toEqual([['shared-before'], false]);
-    }
+    expect([since(), refused(), stored('of-other')]).toEqual([[undefined], ['shared'], false]);
+    clock += 60_000;
+    onlyOwnNamed();
+    await run();
+    const [again] = since() as [number];
+    startsAt('after', again + 1);
+    await run();
+    expect([again > from + 1, stored('of-other'), stored('after')]).toEqual([true, false, true]);
+  });
+
+  it('keeps the time when the project moves, or when a copy is put back', async () => {
+    await run();
+    onlyOwnNamed();
+    await run();
+    const [from] = since() as [number];
+    const moved = `${p.root}-moved`;
+    renameSync(p.root, moved);
+    p = unwrap(checkActiveProject(moved));
+    onlyOwnNamed();
+    await run();
+    const bytes = readFileSync(join(own(), 'crush.db'));
+    renameSync(join(own(), 'crush.db'), join(outside, 'away'));
+    writeFileSync(join(own(), 'crush.db'), bytes);
+    settle(join(own(), 'crush.db'));
+    await run();
+
+    db = { ...db, ...inventedCrush(own(), '') };
+    startsAt('after', from + 1);
+    await run();
+
+    expect([new Set(since()), stored(), stored('after')]).toEqual([new Set([from]), false, true]);
+  });
+
+  it('gets no time while an entry of the list has no answer', async () => {
+    await run();
+    const state = join(p.root, '.state');
+    database(state);
+    // Git is asked about 100 folders at most.
+    crushList(global, [ownEntry(), ...Array.from({ length: 101 }, (_, at) => {
+      const folder = join(p.root, 'work', String(at));
+      mkdirSync(folder, { recursive: true });
+      return { path: folder, data_dir: state };
+    })]);
+
+    await run();
+
+    expect([since(), refused()]).toEqual([[undefined], ['shared-before', 'no-answer']]);
+  });
+
+  it('gives a session that a database with no time holds too from that one only', async () => {
+    await run();
+    onlyOwnNamed();
+    await run();
+    database(join(p.root, '.state'), SESSION, 'Invented request of this project.');
+    crushList(global, [ownEntry(), { path: p.root, data_dir: join(p.root, '.state') }]);
+
+    await run();
+
+    expect([texts(), everything().includes(OTHER)]).toEqual([['Invented request of this project.'], false]);
   });
 
   it('is not read when a copy of it is put back in its place', async () => {
@@ -804,6 +874,17 @@ describe('a database that another project used too', () => {
     await run();
 
     expect([kept(), unwrap(readCache(p)).tried]).toEqual([1, 1]);
+  });
+
+  it('takes no time that is no time', () => {
+    const change = { sessions: new Map(), folders: [], stamp: null, listed: new Set<string>() };
+    const digest = '0'.repeat(32);
+    const keptWith = (at: number) => {
+      unwrap(writeCache(p, { ...change, shared: [{ path: digest, file: digest, since: at }] }));
+      return unwrap(readCache(p)).shared?.length;
+    };
+
+    expect([keptWith(8_640_000_000_000), keptWith(8_640_000_000_001)]).toEqual([1, undefined]);
   });
 
   it('keeps at most 200, and the oldest one goes first', () => {
@@ -845,9 +926,17 @@ describe('a database that another project used too', () => {
     const before = snapshot(join(p.root, NAMES.dataDir));
 
     expect(lines()).toEqual([
-      'The archive does not read the Crush sessions in .crush of the project folder: another project used this database before.',
+      'The archive does not read the Crush sessions in .crush of the project folder: another project used this database ' +
+        'before. After its next scan, the archive reads sessions that start later.',
     ]);
     expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+
+    await run();
+
+    expect(lines()).toEqual([
+      `The archive reads only the Crush sessions in .crush of the project folder that started after ${
+        new Date((since()[0] as number) * 1_000).toISOString()}: another project used this database before.`,
+    ]);
   });
 });
 

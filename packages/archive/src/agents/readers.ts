@@ -34,6 +34,8 @@ export interface ListLimits {
   readonly folders: number;
   /** The most session files that one listing gives. */
   readonly files: number;
+  /** For a database of this map, only the sessions that start after this second since 1970 are listed. */
+  readonly since?: ReadonlyMap<string, number>;
 }
 
 /** The files of Kimi Code are the deepest ones: the project, the session, `agents`, the agent. */
@@ -389,7 +391,8 @@ const geminiReader = (agent: AgentKey): AgentReader => ({
 /** How the sessions of one database are listed and read. */
 interface DatabaseSessions {
   readonly version: string;
-  list(path: string, most: number): ReturnType<typeof listGooseSessions | typeof listOpencodeSessions>;
+  /** With `since`, only the sessions that start after this second. Only a reader with `projectPlaces` gets one. */
+  list(path: string, most: number, since?: number): ReturnType<typeof listGooseSessions | typeof listOpencodeSessions>;
   head(path: string, id: string): Result<SessionHead>;
   /** `all` are the databases that hold the session, `path` is the first of them. */
   source(path: string, id: string, owner: FolderOwner | undefined, all: readonly string[]): Result<FormSource>;
@@ -409,7 +412,7 @@ const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => (
     let listedOne = false;
     let failure: Result<never> | undefined;
     for (const path of places) {
-      const listed = of.list(path, limits.files - sessions.size);
+      const listed = of.list(path, limits.files - sessions.size, limits.since?.get(path));
       // One database that can not be read hides no other one.
       if (!listed.ok) {
         failure ??= listed;

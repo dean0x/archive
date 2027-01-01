@@ -54,17 +54,18 @@ const text = (column: string, as: string): string => guardedSql(column, as, 'tex
 
 /**
  * True in SQL for a parent `a` that the list leaves out: a title session, and one whose id or start time the list can
- * not take. So no child of a session that is not read is read.
+ * not take, or is not after the given second. So no child of a session that is not read is read.
  */
 const UNLISTED_SQL = `(typeof(a.id) <> 'text' OR a.id = '' OR length(a.id) > ${MAX_ID_CHARS} ` +
-  `OR substr(a.id, 1, ${TITLE_PREFIX.length}) = '${TITLE_PREFIX}' OR typeof(a.created_at) <> 'integer' OR a.created_at < 0)`;
+  `OR substr(a.id, 1, ${TITLE_PREFIX.length}) = '${TITLE_PREFIX}' OR typeof(a.created_at) <> 'integer' OR a.created_at < 0 ` +
+  'OR a.created_at <= ?)';
 const ofSession = (value: string): string => `(SELECT ${value} FROM messages m WHERE m.session_id = s.id)`;
 const LIST_SQL = `SELECT s.rowid AS at, ${text('s.id', 'id')}, ${whole('s.created_at')} AS created, ` +
   `${whole('s.updated_at')} AS updated, ${ofSession('COUNT(*)')} AS messages, ` +
   `${ofSession(`MAX(${whole('m.updated_at')})`)} AS last, ` +
   `${ofSession('IFNULL(SUM(octet_length(m.parts)), 0)')} AS bytes, ` +
   `${belowUnlistedSql('sessions', 'parent_session_id', 's.parent_session_id', UNLISTED_SQL)} AS below ` +
-  'FROM sessions s WHERE s.rowid <= ? ORDER BY s.rowid DESC';
+  'FROM sessions s WHERE s.rowid <= ? AND (s.created_at <= ?) IS NOT TRUE ORDER BY s.rowid DESC';
 const SESSION_SQL = `SELECT ${whole('created_at')} AS created, parent_session_id IS NULL AS no_parent, ` +
   `${text('parent_session_id', 'parent')} FROM sessions WHERE id = ?`;
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
@@ -115,11 +116,16 @@ function entryOf({ id, created, updated, messages, last, bytes, below }: SqlRow)
   };
 }
 
-/** The newest sessions of the database, at most `most`. A database that is not there holds none. */
-export function listCrushSessions(path: string, most: number): Result<SessionList<CrushEntry>> {
+/**
+ * The newest sessions of the database, at most `most`. A database that is not there holds none. With `since`, only those
+ * that start after this second since 1970.
+ */
+export function listCrushSessions(path: string, most: number, since?: number): Result<SessionList<CrushEntry>> {
+  // A compare with null is never true.
+  const after = since ?? null;
   return listSessions(most, {
     first: MAX_ROWID,
-    page: cursor => rowsOf(path, LIST_SQL, [cursor]),
+    page: cursor => rowsOf(path, LIST_SQL, [after, cursor, after]),
     after: ({ at }) => (typeof at === 'bigint' ? at - 1n : undefined),
     entryOf,
   });

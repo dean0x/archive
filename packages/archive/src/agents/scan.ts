@@ -947,13 +947,16 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
     failed.add(agent);
   };
   for (const agent of agents) {
-    const own = agent.reader.projectPlaces?.(agent.places, { p: round.p, folders: round.folders, roots: round.roots });
+    const own = agent.reader.projectPlaces?.(agent.places, {
+      p: round.p, folders: round.folders, roots: round.roots, now: round.options.now ?? Date.now,
+    });
     if (own !== undefined && !own.ok) {
       fail(agent, own.error.code);
       continue;
     }
     shared.push(...own?.value.shared ?? []);
-    const listing = agent.reader.list(own?.value.places ?? agent.places, limits);
+    const since = own?.value.since;
+    const listing = agent.reader.list(own?.value.places ?? agent.places, since === undefined ? limits : { ...limits, since });
     if (own !== undefined && own.value.refused.length > 0) refused[agent.reader.agent] = own.value.refused.length;
     if (!listing.ok) {
       fail(agent, listing.error.code);

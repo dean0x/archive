@@ -1,4 +1,4 @@
-import { relative } from 'node:path';
+import { dirname, relative } from 'node:path';
 import type { ProjectRef } from '@internal/contract';
 import { readCache } from '../agents/cache-read.js';
 import type { ProjectPlaces, ProjectScope, Refusal } from '../agents/form.js';
@@ -27,7 +27,8 @@ const WHY: Readonly<Record<Refusal, string>> = Object.freeze({
   outside: 'it is not in this project',
   tracked: 'Git tracks it',
   shared: 'more than one project uses it',
-  'shared-before': 'another project used this database before',
+  'shared-before':
+    'another project used this database before. After its next scan, the archive reads sessions that start later',
   linked: 'it is a link',
   'no-answer': 'Git or the disk gave no answer about it',
   unlisted: 'the project list of Crush does not name it for this project. Start Crush one time in the project',
@@ -53,12 +54,17 @@ function where(folder: string, bases: readonly string[]): string {
   return NOT_PRINTABLE.test(below) ? `in a folder below ${of}` : `in ${below} of ${of}`;
 }
 
-function linesOf(product: string, scope: ProjectScope, refused: ProjectPlaces['refused']): PlaceLines {
+function linesOf(product: string, scope: ProjectScope, { refused, since = new Map() }: ProjectPlaces): PlaceLines {
   const bases = realFolders(scope);
-  const lines = refused.slice(0, MAX_PLACE_LINES).map(one =>
-    `The archive does not read the ${product} sessions ${where(one.folder, bases)}: ${WHY[one.reason]}.`);
-  const more = refused.length - MAX_PLACE_LINES;
-  return { refused: refused.length, notes: more > 0 ? [...lines, `and ${more} more`] : lines };
+  const lines = [
+    ...refused.map(one =>
+      `The archive does not read the ${product} sessions ${where(one.folder, bases)}: ${WHY[one.reason]}.`),
+    ...[...since].map(([path, second]) =>
+      `The archive reads only the ${product} sessions ${where(dirname(path), bases)} that started after ` +
+      `${new Date(second * 1000).toISOString()}: another project used this database before.`),
+  ];
+  const more = lines.length - MAX_PLACE_LINES;
+  return { refused: refused.length, notes: more > 0 ? [...lines.slice(0, MAX_PLACE_LINES), `and ${more} more`] : lines };
 }
 
 /** With no place in the table, only a file in the project folder shows that the agent is used. */
@@ -95,6 +101,6 @@ export function placeLines(p: ProjectRef, env: NodeJS.ProcessEnv, home: string):
     const places = sessionPlaces(row, env);
     if (!places.ok) return NONE;
     const given = reader.projectPlaces(places.value ?? [], scopeOf());
-    return given.ok ? linesOf(row.product, scopeOf(), given.value.refused) : NONE;
+    return given.ok ? linesOf(row.product, scopeOf(), given.value) : NONE;
   };
 }

@@ -19,6 +19,8 @@ const MAX_PATH_CHARS = 4_096;
 const MAX_TEXT_CHARS = 200;
 const MAX_NAME_CHARS = 255;
 const MAX_FROM = 8;
+/** The last second that a date can hold. */
+const MAX_SECOND = 8_640_000_000_000;
 const DIGEST = /^[0-9a-f]{32}$/u;
 const DAY = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/u;
 const FILE_NAME = /^[^/\u0000-\u001f\u007f-\u009f]+$/u;
@@ -71,6 +73,11 @@ export interface AddCount {
 export interface SharedDatabase {
   readonly path: string;
   readonly file: string;
+  /**
+   * The second since 1970 in which a scan first saw it with this project only. Of its sessions, those that start in a
+   * later second are read. Without it, none is read.
+   */
+  readonly since?: number;
 }
 
 /** What the last scan counted for one agent. It holds no name of a file. */
@@ -103,7 +110,7 @@ export interface AgentsCache {
   readonly tried?: number;
   /** The counts of each agent that the last scan covered, by its key. */
   readonly counts?: Readonly<Record<string, KeptCounts>>;
-  /** The databases that are not read again, the oldest first. */
+  /** The databases that are not read, or only in part, the oldest first. */
   readonly shared?: readonly SharedDatabase[];
 }
 
@@ -153,7 +160,9 @@ const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check
 };
 
 const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: count, bytes: count });
-const isShared: Check = value => exact(value, { path: digest, file: digest });
+/** A second since 1970 that is a time. */
+const isSecond: Check = value => count(value) && Number(value) <= MAX_SECOND;
+const isShared: Check = value => exact(value, { path: digest, file: digest, 'since?': isSecond });
 
 type RequiredCount = Exclude<keyof KeptCounts, 'startedElsewhere'>;
 

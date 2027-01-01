@@ -142,14 +142,18 @@ interface Judged {
   readonly path: string;
   readonly folder: string;
   readonly refusal: Refusal | undefined;
+  /** Set if only the sessions that start after this second since 1970 are read. */
+  readonly since?: number;
 }
 
 /**
- * A database that another project used is not read again, also with its entry gone, as the text of that project stays in
- * it. The cache keeps keyed digests of its path and of its file, and one of the two is enough: a moved project gives a
- * new path, and a database that is copied back is a new file. `shared` are those that the cache does not hold yet.
+ * The text of another project that used a database stays in it, also with its entry gone. So the cache keeps keyed
+ * digests of the path and of the file, and one of the two is enough: a moved project gives a new path, and a database
+ * that is copied back is a new file. `now` is the second of the clock if each entry of the lists has an answer. A
+ * database that only this project uses then gets it as its time. Nothing is read in that round, and then only the
+ * sessions that start later. A new use by another project takes the time away. `shared` are the changes for the cache.
  */
-function barred(p: ProjectRef, judged: readonly Judged[]): Result<{
+function barred(p: ProjectRef, judged: readonly Judged[], now: number | undefined): Result<{
   readonly all: readonly Judged[]; readonly shared: readonly SharedDatabase[];
 }> {
   const wouldRead = (one: Judged): boolean => one.refusal === undefined || one.refusal === 'unlisted';
@@ -165,10 +169,16 @@ function barred(p: ProjectRef, judged: readonly Judged[]): Result<{
   const shared: SharedDatabase[] = [];
   const all = judged.map((one): Judged => {
     const at = { path: cacheDigest(key, ['shared path', one.path]), file: cacheDigest(key, ['shared file', one.file]) };
-    const known = wouldRead(one) && kept.some(old => old.path === at.path || old.file === at.file);
-    if (one.refusal !== 'shared' && !known) return one;
-    if (!kept.some(old => old.path === at.path && old.file === at.file)) shared.push(at);
-    return known ? { ...one, refusal: 'shared-before' } : one;
+    const fits = kept.filter(old => old.path === at.path || old.file === at.file);
+    if (one.refusal !== 'shared' && !(wouldRead(one) && fits.length > 0)) return one;
+    const times = fits.flatMap(old => old.since ?? []);
+    const last = one.refusal !== 'shared' && times.length === fits.length ? Math.max(...times) : undefined;
+    const since = last ?? (one.refusal === undefined ? now : undefined);
+    // Each record that fits gets the same time, as one with no time would hold the database back.
+    const known = fits.some(old => old.path === at.path && old.file === at.file);
+    shared.push(...[...fits.filter(old => old.since !== since), ...(known ? [] : [at])].map(({ path, file }) =>
+      ({ path, file, ...(since === undefined ? {} : { since }) })));
+    return last === undefined ? { ...one, refusal: one.refusal ?? 'shared-before' } : { ...one, since: last };
   });
   return ok({ all, shared });
 }
@@ -239,14 +249,18 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
     const made = judge(git, folders, data, facts);
     if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
   }
-  const checked = barred(scope.p, [...judged.values()]);
+  const { now = Date.now } = scope;
+  const checked = barred(scope.p, [...judged.values()], unread === undefined ? Math.floor(now() / 1000) : undefined);
   if (!checked.ok) return checked;
   const { all, shared } = checked.value;
   if (all.some(one => one.refusal === 'no-answer')) unread ??= 'GIT_FAILED';
+  const since = all.flatMap(one =>
+    (one.refusal === undefined && one.since !== undefined ? [[one.path, one.since] as const] : []));
   return ok({
     places: all.flatMap(one => (one.refusal === undefined ? [one.path] : [])).toSorted(),
     refused: all.flatMap(one => (one.refusal === undefined ? [] : [{ folder: one.folder, reason: one.refusal }])),
     ...(unread === undefined ? {} : { unread }),
+    ...(since.length === 0 ? {} : { since: new Map(since) }),
     ...(shared.length === 0 ? {} : { shared }),
   });
 }
