@@ -2,7 +2,7 @@ export const ERROR_CODES = Object.freeze([
   'NOT_A_PROJECT', 'ROOT_REFUSED', 'NOT_ACTIVE', 'UNTRUSTED_FILE', 'TRACKED_FILES',
   'NOT_IGNORED', 'SETTINGS_UNTRUSTED', 'SETTINGS_UNPARSABLE', 'FTS5_MISSING', 'NO_ANCHOR',
   'LOCK_BUSY', 'BAD_INPUT', 'UNSUPPORTED_PROJECT_RECORD', 'LIMIT_TOO_LARGE', 'INPUT_TOO_LARGE', 'AMBIGUOUS_PREFIX',
-  'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL', 'GIT_FAILED', 'CURATION_UPGRADE_MANAGED',
+  'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL', 'GIT_FAILED', 'UPGRADE_MANAGED',
 ] as const);
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -29,7 +29,7 @@ export const ERROR_MESSAGES = Object.freeze({
   CONCURRENT_CHANGE: 'The project changed during the operation. Try again.',
   INTERNAL: 'The operation could not finish.',
   GIT_FAILED: 'Git is not installed, did not run or did not answer in time. Check that Git works in this folder, then try again.',
-  CURATION_UPGRADE_MANAGED: 'This archive belongs to DevFlow. Run this command as devflow archive …, or run archive init --stand-alone to end managed mode.',
+  UPGRADE_MANAGED: 'This archive belongs to DevFlow. Run this command as devflow archive …, or run archive init --stand-alone to end managed mode.',
 } as const satisfies Record<ErrorCode, string>);
 
 export type ArchiveError = {

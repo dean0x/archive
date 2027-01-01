@@ -84,7 +84,7 @@ export async function loadCuration(): Promise<Result<void>> {
 /** Run a step of the loaded lifecycle. A call before the load, or after a failed load, is `INTERNAL`. */
 const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded === undefined ? err('INTERNAL') : run(loaded));
 
-export const install: Lifecycle['install'] = (p, upgrade) => step(lifecycle => lifecycle.install(p, upgrade));
+export const install: Lifecycle['install'] = (p, env) => step(lifecycle => lifecycle.install(p, env));
 export const checkUpgrade: Lifecycle['checkUpgrade'] = (p, env) => step(lifecycle => lifecycle.checkUpgrade(p, env));
 /** The line of `init` while no runner is set. A call before the load gives none. */
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);

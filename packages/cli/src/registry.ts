@@ -1,6 +1,6 @@
 import { doctor, handlers, install, uninstall } from '@internal/archive';
 import { NAMES } from '@internal/contract';
-import type { Doctor, ForgetParticipant, HookHandler, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, HookHandler, Install, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import {
   checkUpgrade, createHandlers, doctor as curationDoctor, forget, install as curationInstall, loadCuration, purge,
   uninstall as curationUninstall,
@@ -11,7 +11,7 @@ export interface Registration {
   readonly handlers: readonly HookHandler[];
   /** Loads what the synchronous steps below need. A command awaits it once, before it takes the install lock. */
   readonly load?: () => Promise<Result<void>>;
-  readonly install: typeof curationInstall;
+  readonly install: Install;
   readonly checkUpgrade?: typeof checkUpgrade;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor;

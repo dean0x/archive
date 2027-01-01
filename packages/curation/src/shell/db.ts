@@ -1,4 +1,4 @@
-import { isManagedProject, storePath } from '@internal/archive';
+import { isManagedOnDisk, storePath } from '@internal/archive';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
@@ -58,11 +58,12 @@ export type StoreArchive = Pick<ArchivePort, 'guardPath'>;
 
 export interface UpgradeContext {
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly standAloneInit?: boolean;
 }
 
-const blocksUpgrade = (p: ProjectRef, context: UpgradeContext): boolean =>
-  isManagedProject(p) && context.standAloneInit !== true && (context.env ?? process.env)[NAMES.consentFileEnv] === undefined;
+function blocksUpgrade(p: ProjectRef, context: UpgradeContext): Result<boolean> {
+  const managed = isManagedOnDisk(p, 'record');
+  return managed.ok ? ok(managed.value && (context.env ?? process.env)[NAMES.consentFileEnv] === undefined) : managed;
+}
 
 export interface StoreOptions extends UpgradeContext {
   readonly deadline: StoreDeadline;
@@ -335,8 +336,6 @@ function rebuildStore(db: DatabaseSync, nowMs: number): ShellResult<void> {
 }
 
 function upgradeStore(db: DatabaseSync, p: ProjectRef, options: StoreOptions): ShellResult<void> {
-  if (blocksUpgrade(p, options)) return err('CURATION_UPGRADE_MANAGED');
-
   let begun = false;
   try {
     const tables = expectedSchema(LEGACY_VERSION);
@@ -358,6 +357,9 @@ function upgradeStore(db: DatabaseSync, p: ProjectRef, options: StoreOptions): S
     const identity = JSON.stringify(db.prepare('SELECT * FROM identity').get());
     const counts = JSON.stringify(tableCounts(db, tables));
     const sources = sourceDigest(db);
+    const blocked = blocksUpgrade(p, options);
+    if (!blocked.ok) return blocked;
+    if (blocked.value) return err('UPGRADE_MANAGED');
     const rebuilt = rebuildStore(db, nowMs);
     if (!rebuilt.ok) return rebuilt;
     if (!isKnownStore(db, p, SCHEMA_VERSION) ||
@@ -575,12 +577,14 @@ export function openStoreReadOnly(p: ProjectRef, options: StoreOptions): ShellRe
 
 /** Check the upgrade of a command that must change other files first. */
 export function checkStoreUpgrade(p: ProjectRef, options: StoreOptions): ShellResult<void> {
-  if (!blocksUpgrade(p, options)) return ok(undefined);
+  const blocked = blocksUpgrade(p, options);
+  if (!blocked.ok) return blocked;
+  if (!blocked.value) return ok(undefined);
   const opened = openStoreReadOnly(p, options);
   if (!opened.ok) return opened.error.code === 'NOT_FOUND' || opened.error.code === 'NO_ANCHOR' ? ok(undefined) : opened;
   const closed = closeStore(opened.value);
   if (!closed.ok) return closed;
-  return opened.value.version === LEGACY_VERSION ? err('CURATION_UPGRADE_MANAGED') : ok(undefined);
+  return opened.value.version === LEGACY_VERSION ? err('UPGRADE_MANAGED') : ok(undefined);
 }
 
 /**

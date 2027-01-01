@@ -25,7 +25,7 @@ import type { ReadTx, Store, StoreDeadline, StoreOptions, WriteTx } from '../src
 import { curationErr } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { isPrivateStat, newFileMatches, openFileIdentities } from '../src/shell/fsguard.js';
-import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
+import { OTHER_ID, projectBytes } from '../../../tests/helpers/archive-project.js';
 import { recordBusyTimeouts } from './fixtures/busy.js';
 import { SCHEMA_SQL as SCHEMA_1, makeFormat1 } from './fixtures/schema-v1.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -438,6 +438,23 @@ function countLegacyNotesAndLinks(db: DatabaseSync) {
 }
 
 describe('format 1 upgrade', () => {
+  it.each([
+    { mode: 'now managed', record: JSON.stringify({ ...JSON.parse(projectBytes()), managed: true }), code: 'UPGRADE_MANAGED' },
+    { mode: 'unreadable', record: '{', code: 'NOT_ACTIVE' },
+  ] as const)('does not upgrade when the project record is $mode', ({ record, code }) => {
+    const { project, dbPath } = legacy();
+    const now = () => {
+      writeFileSync(join(project.storeDir, NAMES.project), record);
+      return NOW;
+    };
+
+    const result = openStore(project, { ...migrationOptions, env: {}, now });
+    if (result.ok) closeStore(result.value);
+
+    expect.soft(result).toEqual(err(code));
+    expect(rawRead(dbPath, userVersion)).toBe(1);
+  });
+
   it('preserves every row from 0.3.1 and writes all active notes to the next index', async () => {
     const env = fresh();
     mkdirSync(env.curationDir, { mode: 0o700 });

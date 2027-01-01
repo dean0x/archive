@@ -15,7 +15,7 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 const PUBLIC_API = [
   'addSession', 'agentSessionCounts', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'copyGroups', 'countHookMiss', 'currentCursor', 'doctor',
   'forgetSessions', 'guardPath', 'handlers',
-  'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
+  'hasConsentMark', 'hookEntries', 'install', 'isManagedOnDisk', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'projectFolders', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'sessionOrigins', 'settingsFile', 'showRecall',
@@ -76,6 +76,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     guardPath: [[p, proxy, 'read'], 'BAD_INPUT'],
     hookEntries: [[proxy], 'BAD_INPUT'],
     install: [[proxy], 'NOT_ACTIVE'],
+    isManagedOnDisk: [[proxy], 'NOT_ACTIVE'],
     listDeletions: [[p, proxy], 'BAD_INPUT'],
     listRecentSessions: [[p, proxy], 'BAD_INPUT'],
     listSessions: [[p, proxy], 'BAD_INPUT'],

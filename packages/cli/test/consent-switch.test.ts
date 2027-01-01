@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ERROR_MESSAGES, NAMES, err, ok, parseAgentKey, parseSessionId } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
@@ -365,8 +366,24 @@ it.each([{ args: [] }, { args: ['--purge'] }])('refuses uninstall $args before a
 
   const result = await runLifecycleCommand('uninstall', args, context);
 
-  expect.soft(result).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^CURATION_UPGRADE_MANAGED: /u)] });
+  expect.soft(result).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^UPGRADE_MANAGED: /u)] });
   expect(JSON.stringify(snapshot(p.root)) === JSON.stringify(before)).toBe(true);
+});
+
+function curationFormat(p: ProjectRef): unknown {
+  const db = new DatabaseSync(join(p.storeDir, NAMES.curationDir, 'curation.db'), { readOnly: true });
+  try { return db.prepare('PRAGMA user_version').get()?.user_version; } finally { db.close(); }
+}
+
+it('keeps format 1 if hook setup fails before init --stand-alone changes the mode', async () => {
+  const context = await managedFormat1();
+  const afterPreflight = () => writeFileSync(settingsPath(p), '{');
+
+  const result = await runLifecycleCommand('init', ['--stand-alone'], { ...context, afterPreflight });
+
+  expect(result).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^SETTINGS_UNPARSABLE: /u)] });
+  expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).toMatchObject({ managed: true });
+  expect(curationFormat(p)).toBe(1);
 });
 
 it('ends managed mode with init --stand-alone on a format 1 store', async () => {
@@ -374,4 +391,5 @@ it('ends managed mode with init --stand-alone on a format 1 store', async () => 
 
   expect(await runLifecycleCommand('init', ['--stand-alone'], context)).toMatchObject({ exitCode: 0, stderr: [] });
   expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).not.toHaveProperty('managed');
+  expect(curationFormat(p)).toBe(2);
 });

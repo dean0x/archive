@@ -1243,7 +1243,7 @@ it('refuses a stand-alone write on a managed format 1 store', async () => {
     const result = await runCommand(['pin', itemId('box')], { cwd: env.root });
 
     expect.soft(result).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(
-      /^CURATION_UPGRADE_MANAGED: .*devflow archive .*archive init --stand-alone/u,
+      /^UPGRADE_MANAGED: .*devflow archive .*archive init --stand-alone/u,
     )] });
     expect(readFileSync(dbPath).equals(before)).toBe(true);
     expect(readdirSync(env.curationDir)).toEqual(['curation.db']);

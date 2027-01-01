@@ -1,13 +1,12 @@
 import { join, relative } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
-import type { Doctor, ForgetParticipant, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../core/devflow-config.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
 import { checkStoreUpgrade, deadlineIn } from './db.js';
-import type { UpgradeContext } from './db.js';
 import { missingRunnerLine, openRunnerLine, writerLine } from '../core/report.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
@@ -63,7 +62,7 @@ export interface LifecycleOptions {
 
 /** The lifecycle of curation, typed with the contract. A curation error code is mapped to a contract code here, and only here. */
 export interface Lifecycle {
-  readonly install: (p: ProjectRef, upgrade?: UpgradeContext) => Result<void>;
+  readonly install: Install;
   readonly checkUpgrade: (p: ProjectRef, env?: EnvMap) => Result<void>;
   /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
@@ -129,8 +128,8 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     return row === undefined ? undefined : { row, record: state.value.record };
   };
   const lifecycle: Lifecycle = {
-    install: (p, upgrade) => {
-      const done = installCuration(p, upgrade === undefined ? installDeps : { ...installDeps, upgrade });
+    install: (p, supplied) => {
+      const done = installCuration(p, { ...installDeps, upgrade: { env: supplied ?? env() } });
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
     checkUpgrade: (p, supplied) => toContractResult(checkStoreUpgrade(p, {
