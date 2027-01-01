@@ -624,6 +624,22 @@ describe('the files that an agent keeps in each project', () => {
     expect(agent('crush', over)?.refused).toBe(12);
   });
 
+  it('says to start Crush for a database that its list does not name for this project', () => {
+    crushIn(join(p.root, '.crush'));
+    listCrush();
+
+    expect(placeLines(over)).toEqual([line('Crush', 'in .crush of the project folder',
+      'the project list of Crush does not name it for this project. Start Crush one time in the project')]);
+  });
+
+  it('names the project list of Crush when it can not be used', () => {
+    crushIn(join(p.root, '.crush'));
+    crushList(join(home, '.local/share/crush'), '{"projects": [');
+
+    expect(placeLines(over)).toEqual([line('Crush', 'in .crush of the project folder',
+      'the archive can not use the project list of Crush (projects.json)')]);
+  });
+
   it('gives no line for a file that is read, and no text of a file', () => {
     listCrush(crushIn(join(p.root, '.crush')));
     history(p.root, 'invented-private-words');

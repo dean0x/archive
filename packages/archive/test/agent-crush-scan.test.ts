@@ -92,6 +92,7 @@ beforeEach(() => {
   clock = Date.parse('2026-12-29T12:00:00.000Z');
   git.asked.length = 0;
   unwrap(coverNewAgents(p, 'hook', { table: TABLE, clock: () => Date.parse(SINCE) }));
+  crushList(global, [ownEntry()]);
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -118,6 +119,8 @@ function database(folder: string, id = SESSION, words = 'Invented request.'): In
   return made;
 }
 const own = (): string => join(p.root, '.crush');
+/** The entry that Crush writes for a start in the project folder. */
+const ownEntry = (): { path: string; data_dir: string } => ({ path: p.root, data_dir: own() });
 
 const env = (): NodeJS.ProcessEnv => ({ HOME: homedir(), CRUSH_GLOBAL_DATA: global });
 const run = async (): Promise<ScanReport> => unwrap(await scanAgents(p, {
@@ -145,13 +148,14 @@ const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.data
   .join('\n');
 
 describe('the databases of a project', () => {
-  it('takes each database of the project from the list, and the one in the project with no entry', () => {
+  it('takes each database of the project that the list names', () => {
     database(join(p.root, '.state'));
     database(join(p.root, 'below', '.crush'));
     database(own());
     const other = join(outside, 'other');
     database(join(other, '.crush'));
     crushList(global, [
+      ownEntry(),
       { path: p.root, data_dir: join(p.root, '.state') },
       { path: join(p.root, 'below'), data_dir: join(p.root, 'below', '.crush') },
       { path: other, data_dir: join(other, '.crush') },
@@ -179,8 +183,33 @@ describe('the databases of a project', () => {
     const tree = join(outside, 'tree');
     runGit(p.root, ['worktree', 'add', '--detach', tree]);
     database(join(tree, '.crush'));
+    crushList(global, [{ path: tree, data_dir: join(tree, '.crush') }]);
 
     expect(places()).toEqual({ places: [join(tree, '.crush', 'crush.db')], refused: [] });
+  });
+
+  it('takes the database in the project that an entry names by a link', () => {
+    database(own());
+    symlinkSync(own(), join(p.root, 'alias'));
+    crushList(global, [{ path: p.root, data_dir: join(p.root, 'alias') }]);
+
+    expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
+  });
+
+  it.each<readonly [string, () => void]>([
+    ['there is no list', () => rmSync(listFile())],
+    ['the list names no entry', () => void crushList(global, [])],
+    ['Crush keeps its list in another place', () => {
+      rmSync(listFile());
+      crushList(join(outside, 'moved'), [ownEntry(), { path: outside, data_dir: own() }]);
+    }],
+    ['only a start folder with no database is listed', () =>
+      void crushList(global, [{ path: p.root, data_dir: join(p.root, '.state') }])],
+  ])('reads no database in the project folder that no entry of it names, as %s', (_name, arrange) => {
+    database(own());
+    arrange();
+
+    expect([places().places, refused(), places().unread]).toEqual([[], ['unlisted'], undefined]);
   });
 
   it('gives nothing of another repository inside the project', () => {
@@ -281,39 +310,49 @@ describe('the databases of a project', () => {
       ['too long', () => crushList(global, Array.from({ length: 10_001 }, () => entry())), 'INPUT_TOO_LARGE'],
       ['a link', () => {
         writeFileSync(join(outside, 'list'), JSON.stringify({ projects: [entry()] }));
+        rmSync(listFile());
         symlinkSync(join(outside, 'list'), listFile());
       }, 'UNTRUSTED_FILE'],
+      ['a data folder that is not absolute', () => crushList(global, [ownEntry(), { path: p.root, data_dir: '.state' }]),
+        'BAD_INPUT'],
+      ['a data folder in no normal form',
+        () => crushList(global, [ownEntry(), { path: outside, data_dir: `${p.root}/./.crush` }]), 'BAD_INPUT'],
+      ['an entry with no data folder', () => crushList(global, `{"projects": [{"path": ${JSON.stringify(outside)}}]}`),
+        'BAD_INPUT'],
     ];
 
-    it.each(writes)('gives the database in the project only, and says so, for %s', (_name, write, code) => {
+    it.each(writes)('gives no database, says so and says why, for %s', (_name, write, code) => {
       database(own());
       database(join(p.root, '.state'));
       write();
 
-      expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [], unread: code });
+      expect(places()).toEqual({ places: [], refused: [{ folder: own(), reason: 'no-list' }], unread: code });
     });
 
-    it('takes only absolute paths in normal form', () => {
-      database(join(p.root, '.state'));
-      crushList(global, [
-        { path: p.root, data_dir: '.state' }, { path: p.root, data_dir: `${p.root}/x/../.state` },
-        { path: 'relative', data_dir: join(p.root, '.state') },
-      ]);
-
-      expect(places().places).toEqual([]);
-    });
-
-    it('is not one that is not there', () => {
+    it.each(['relative', '/a/../b'])('counts an entry with the start folder %s as one of another project', path => {
       database(own());
+      crushList(global, [ownEntry(), { path, data_dir: own() }]);
 
-      expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
+      expect([places().places, refused(), places().unread]).toEqual([[], ['shared'], undefined]);
     });
   });
 });
 
 describe('the scan of the Crush databases', () => {
   it('can run with no project list', () => {
+    rmSync(listFile());
+
     expect(canScan(p, { env: env(), table: TABLE })).toBe(true);
+  });
+
+  it('keeps the stored session, with no mark, of a database that the list names no more', async () => {
+    database(own());
+    await run();
+    crushList(global, []);
+
+    const report = await run();
+
+    expect([report.refused, stored(), texts(), undone()]).toEqual([{ crush: 1 }, true, ['Invented request.'], []]);
   });
 
   it('stores the sessions of the project, and a second full read adds no event', async () => {
@@ -322,7 +361,7 @@ describe('the scan of the Crush databases', () => {
     db.message(SESSION, 'tool', [crushResult('c1', 'parser.ts\n')]);
     const other = join(outside, 'other');
     database(join(other, '.crush'), 'elsewhere', 'Text of another project.');
-    crushList(global, [{ path: other, data_dir: join(other, '.crush') }]);
+    crushList(global, [ownEntry(), { path: other, data_dir: join(other, '.crush') }]);
 
     const first = await run();
     const before = texts();
@@ -393,7 +432,7 @@ describe('the scan of the Crush databases', () => {
   it('reads the other databases when one can not be read, and gives no count', async () => {
     database(own());
     const broken = inventedCrush(join(p.root, '.old'), undefined, 'delete');
-    crushList(global, [{ path: p.root, data_dir: join(p.root, '.old') }]);
+    crushList(global, [ownEntry(), { path: p.root, data_dir: join(p.root, '.old') }]);
 
     const report = await run();
 
@@ -416,7 +455,7 @@ describe('the scan of the Crush databases', () => {
     writeFileSync(join(copy, 'crush.db'), readFileSync(db.file));
     settle(join(copy, 'crush.db'));
     db.message(SESSION, 'user', [crushText('Invented later request.'), crushFinish('stop')]);
-    crushList(global, [{ path: p.root, data_dir: copy }]);
+    crushList(global, [ownEntry(), { path: p.root, data_dir: copy }]);
 
     await run();
 
@@ -433,7 +472,7 @@ describe('the scan of the Crush databases', () => {
     mkdirSync(second);
     writeFileSync(join(second, 'crush.db'), readFileSync(db.file));
     settle(join(second, 'crush.db'));
-    crushList(global, [{ path: p.root, data_dir: second }]);
+    crushList(global, [ownEntry(), { path: p.root, data_dir: second }]);
     const both = await run();
     rmSync(own(), { recursive: true });
 
@@ -607,7 +646,7 @@ function secondDatabase(): InventedCrush {
   const made = inventedCrush(join(p.root, '.copy'));
   made.session(SESSION, START);
   made.message(SESSION, 'user', [crushText('Invented request of the copy.'), crushFinish('stop')], { id: 'only-copy' });
-  crushList(global, [{ path: p.root, data_dir: join(p.root, '.copy') }]);
+  crushList(global, [ownEntry(), { path: p.root, data_dir: join(p.root, '.copy') }]);
   return made;
 }
 
@@ -670,7 +709,7 @@ it('marks a summary of a session of one database when the other one is there aga
   const db = database(own());
   db.message(SESSION, 'assistant', [crushText('Invented summary.'), crushFinish()], { id: 'sum', summary: true });
   const other = database(join(p.root, '.copy'), 'another', 'Invented other request.');
-  crushList(global, [{ path: p.root, data_dir: join(p.root, '.copy') }]);
+  crushList(global, [ownEntry(), { path: p.root, data_dir: join(p.root, '.copy') }]);
   await run();
 
   other.change(one => one.exec('PRAGMA journal_mode = delete'));

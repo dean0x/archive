@@ -12,10 +12,11 @@ import { fieldsOf } from './tools.js';
 
 /**
  * Which databases of Crush belong to one project. Each project has its own database, `<data folder>/crush.db`. The
- * project list of Crush, `projects.json`, names the data folder of each start folder, and a data folder `.crush` can
- * also stand in a work folder of the project with no entry. No setting and no script of a project is read. A database
- * is taken only if it is inside this project, if no entry of another project names it and if Git does not track it,
- * because no table of Crush says which project a session is of.
+ * project list of Crush, `projects.json`, names the data folder of each start folder. A data folder `.crush` in a work
+ * folder of the project is looked at also with no entry, so that the person hears of it. No setting and no script of a
+ * project is read. A database is taken only if it is inside this project, if an entry of this project names it, if no
+ * entry of another project names it and if Git does not track it, because no table of Crush says which project a
+ * session is of.
  */
 
 const DATABASE = 'crush.db';
@@ -37,7 +38,10 @@ type Side = 'here' | 'other' | 'no-answer';
 const pathOf = (value: unknown): string | undefined =>
   (typeof value === 'string' && value.length <= MAX_PATH_CHARS && isHomePath(value) ? value : undefined);
 
-/** The entries of the project list. A list that is not there has none. An entry with no usable data folder is left out. */
+/**
+ * The entries of the project list. A list that is not there has none. With an entry whose data folder is no path in
+ * normal form, the list is not used: that folder can be one of this project.
+ */
 function listEntries(file: string): Result<readonly Entry[]> {
   const read = readUserFile(file, MAX_LIST_BYTES);
   if (!read.ok) return read;
@@ -46,10 +50,9 @@ function listEntries(file: string): Result<readonly Entry[]> {
   const projects: unknown = json.ok ? fieldsOf(json.value)?.['projects'] : undefined;
   if (!Array.isArray(projects)) return err('BAD_INPUT');
   if (projects.length > MAX_LIST_ENTRIES) return err('INPUT_TOO_LARGE');
-  return ok(projects.flatMap((value: unknown) => {
-    const data = pathOf(fieldsOf(value)?.['data_dir']);
-    return data === undefined ? [] : [{ folder: pathOf(fieldsOf(value)?.['path']), data }];
-  }));
+  const entries = projects.map((value: unknown) =>
+    ({ folder: pathOf(fieldsOf(value)?.['path']), data: pathOf(fieldsOf(value)?.['data_dir']) }));
+  return entries.every((entry): entry is Entry => entry.data !== undefined) ? ok(entries) : err('BAD_INPUT');
 }
 
 /** The file that a path gives, through each link, or undefined for none. */
@@ -97,16 +100,31 @@ function tracking(git: GitQuestions, folder: string): Refusal | undefined {
   return undefined;
 }
 
-/** Why the database in `folder`, a real path, is not read, or undefined. */
+/** What the project list says about the databases, each one named by the file that it is. */
+interface ListFacts {
+  /** False for a list that can not be taken. No database is read then. */
+  readonly usable: boolean;
+  /** Those that an entry of this project names. */
+  readonly named: ReadonlySet<string | undefined>;
+  readonly taken: ReadonlyMap<string, Refusal>;
+}
+
+function listFacts(entries: readonly Entry[], sides: readonly Side[], usable: boolean): ListFacts {
+  const named = entries.flatMap(({ data }, at) => (sides[at] === 'here' ? [identityOf(join(data, DATABASE))] : []));
+  return { usable, named: new Set(named), taken: takenElsewhere(entries, sides) };
+}
+
+/** Why the database `file` in `folder`, a real path, is not read, or undefined. */
 function refusalOf(
-  git: GitQuestions, folders: readonly string[], folder: string, taken: Refusal | undefined,
+  git: GitQuestions, folders: readonly string[], folder: string, file: string, list: ListFacts,
 ): Refusal | undefined {
   if (!folders.some(work => isWithin(folder, work))) return 'outside';
   // Another repository or project inside this one has its own root.
   const owner = git.placeOwner(folder);
   if (owner === undefined) return 'no-answer';
   if (owner !== 'this-project') return 'outside';
-  return taken ?? tracking(git, folder);
+  if (!list.usable) return 'no-list';
+  return list.taken.get(file) ?? tracking(git, folder) ?? (list.named.has(file) ? undefined : 'unlisted');
 }
 
 interface Judged {
@@ -118,9 +136,7 @@ interface Judged {
 }
 
 /** The database of one data folder, or undefined for a folder with none. */
-function judge(
-  git: GitQuestions, folders: readonly string[], data: string, taken: ReadonlyMap<string, Refusal>,
-): Judged | undefined {
+function judge(git: GitQuestions, folders: readonly string[], data: string, list: ListFacts): Judged | undefined {
   const named = join(data, DATABASE);
   const found = statPath(named);
   if (found.ok && found.value === undefined) return undefined;
@@ -131,7 +147,7 @@ function judge(
   const path = join(folder, DATABASE);
   if (!found.value.isFile()) return { file: path, path, folder, refusal: 'linked' };
   const file = `${found.value.dev}:${found.value.ino}`;
-  return { file, path, folder, refusal: refusalOf(git, folders, folder, taken.get(file)) };
+  return { file, path, folder, refusal: refusalOf(git, folders, folder, file, list) };
 }
 
 /** The entries of each list, and the code of the last list that could not be taken. */
@@ -162,8 +178,8 @@ export function crushWatched(lists: readonly string[], folders: readonly string[
 }
 
 /**
- * The databases of one project. `lists` holds the path of the project list. A list that can not be taken gives the
- * databases in the work folders only, and says so.
+ * The databases of one project. `lists` holds the path of the project list. A list that can not be taken gives no
+ * database, and says so.
  */
 export function crushPlaces(lists: readonly string[], scope: ProjectScope): Result<ProjectPlaces> {
   const listed = entriesOf(lists);
@@ -178,10 +194,10 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
     ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
     ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
   ]);
-  const taken = takenElsewhere(entries, sides);
+  const facts = listFacts(entries, sides, listed.unread === undefined);
   const judged = new Map<string, Judged>();
   for (const data of candidates) {
-    const made = judge(git, folders, data, taken);
+    const made = judge(git, folders, data, facts);
     if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
   }
   const all = [...judged.values()];

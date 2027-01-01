@@ -21,6 +21,7 @@ The files of Crush and Aider are usually in your project. The archive reads such
 - The project uses Git, and Git says that the file is not tracked. In a project without Git, the archive reads no session of Crush or Aider.
 - The file is no link.
 - The file belongs to this project only. If a setting puts the sessions of all projects into one Crush database, the archive reads none of them, because Crush does not name the project of a session.
+- For Crush, the archive can use the list `projects.json`, and the list names the database for this project. If the list does not name it, for example after you move the project or after a last use before Crush 0.25.0, start Crush one time in the project.
 
 `archive doctor` names each file that it does not read for one of these reasons. In a project without Git, it gives one line for each of the two programs that it finds.
 

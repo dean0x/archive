@@ -29,6 +29,8 @@ const WHY: Readonly<Record<Refusal, string>> = Object.freeze({
   shared: 'more than one project uses it',
   linked: 'it is a link',
   'no-answer': 'Git or the disk gave no answer about it',
+  unlisted: 'the project list of Crush does not name it for this project. Start Crush one time in the project',
+  'no-list': 'the archive can not use the project list of Crush (projects.json)',
 });
 
 export interface PlaceLines {
