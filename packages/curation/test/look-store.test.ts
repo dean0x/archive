@@ -342,12 +342,12 @@ it('keeps at most one active note per chain across fixed orders of all chain ope
   }
 }, 9_000);
 
-function fillWaiting(env: StoreEnv, withWeak: boolean) {
+function fillWaiting(env: StoreEnv, withWeak: boolean, pinned = 0) {
   commitItems(env, Array.from({ length: 50 }, (_, index) => {
     const session = sessionId(index + 10);
     const tied = withWeak && index === 3;
     const item = put(`waiting${index}`, 'wish', 'Use a marked box.', {
-      state: 'candidate', activeSinceMs: null, createdAtMs: T0 + index,
+      state: 'candidate', activeSinceMs: null, createdAtMs: T0 + index, pinned: index < pinned,
       sources: [{ sessionId: session, gone: false }, ...(tied ? [{ sessionId: sessionId(10), gone: false }] : [])],
     });
     return { ...item, evidence: [{ sessionId: session, seq: 1 }, ...(tied ? [{ sessionId: sessionId(10), seq: 1 }] : [])] };
@@ -378,6 +378,35 @@ it('refuses a weak addition when every note of a full list has a class 1 source'
 
   expect(notes(env).some(note => note.fields.title === fields.title)).toBe(false);
   expect(rawDb(env, db => db.prepare('SELECT count(*) AS n FROM graveyard').get())?.n).toBe(0);
+});
+
+it('refuses an add when the only free candidate is a proposal from the same reply', () => {
+  const env = fixture();
+  commitItems(env, [put('second', 'wish', 'Use a square box.')]);
+  const waitingTrust = fillWaiting(env, false, 49);
+  const retire = { kind: 'retire', itemId: itemId('second'), reason: 'The new note covers it.', citations: supersede.citations } as const;
+  const add = { kind: 'add', fields: { ...fields, title: 'A flat choice' }, citations: supersede.citations } as const;
+
+  good(reply(env, [supersede, retire, add], 'aaaaaa', source, { waitingTrust }));
+
+  expect(notes(env).find(note => note.replaces === original)).toMatchObject({ state: 'candidate' });
+  expect(notes(env).some(note => note.fields.title === add.fields.title)).toBe(false);
+  expect(rawDb(env, db => db.prepare('SELECT state FROM items WHERE id = ?').get(retire.itemId))?.state).toBe('retired');
+  expect(rawDb(env, db => db.prepare("SELECT count(*) AS n FROM ops WHERE op = 'candidate-full'").get())?.n).toBe(1);
+});
+
+it('leaves a changed candidate in place and refuses an exchange proposal with its linked retire', () => {
+  const env = fixture();
+  commitItems(env, [put('second', 'wish', 'Use a square box.')]);
+  const waitingTrust = fillWaiting(env, false, 49);
+  const change = { kind: 'reinforce', itemId: itemId('waiting49'), citations: supersede.citations } as const;
+  const retire = { kind: 'retire', itemId: itemId('second'), reason: 'The new note covers it.', citations: supersede.citations } as const;
+
+  good(reply(env, [change, supersede, retire], 'aaaaaa', source, { waitingTrust }));
+
+  expect(notes(env).find(note => note.id === change.itemId)).toMatchObject({ state: 'candidate', look: 'ready' });
+  expect(notes(env).some(note => note.replaces === original)).toBe(false);
+  expect(notes(env).find(note => note.id === retire.itemId)?.state).toBe('active');
 });
 
 it('asks for archive classes only once a new note needs a full waiting list', () => {

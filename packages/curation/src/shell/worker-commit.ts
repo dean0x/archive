@@ -129,8 +129,11 @@ function waitingClass(item: RuleItem, input: DeltaPlanInput): number {
     input.facts.sessions.get(sessionId)?.trust ?? input.waitingTrust?.get(sessionId) ?? 1));
 }
 
-function waitingVictim(known: ReadonlyMap<ItemId, RuleItem>, evidence: readonly BoundCitation[], input: DeltaPlanInput) {
-  const waiting = [...known.values()].filter(item => item.state === 'candidate' && !item.pinned);
+function waitingVictim(
+  known: ReadonlyMap<ItemId, RuleItem>, protectedIds: ReadonlySet<ItemId>, evidence: readonly BoundCitation[], input: DeltaPlanInput,
+) {
+  const waiting = [...known.values()].filter(item => item.state === 'candidate' && !item.pinned && !protectedIds.has(item.id));
+  if (waiting.length === 0) return { kind: 'ranked' as const, item: undefined };
   if (input.waitingTrust === undefined) return { kind: 'need' as const,
     sessions: [...new Set(waiting.flatMap(item => item.sources.filter(source => !source.gone).map(source => source.sessionId)))] };
   const weak = evidence.some(cite => cite.trust !== 1);
@@ -143,6 +146,10 @@ function waitingVictim(known: ReadonlyMap<ItemId, RuleItem>, evidence: readonly 
 /** Apply the notes that stay, in order, from the live items of the start. Nothing is written here. */
 function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[], out: LeftOut): ShellResult<Pass> {
   const known = new Map<ItemId, RuleItem>(live.map(item => [item.id, item]));
+  const protectedIds = new Set<ItemId>();
+  for (const [index, delta] of input.deltas.entries()) {
+    if (delta.kind !== 'add' && !out.refused.has(index) && !out.linked.has(index)) protectedIds.add(delta.itemId);
+  }
   const before = countsOf(known.values());
   // A later note of the set sees the source links that an earlier one added, except those of a contradiction.
   const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
@@ -196,7 +203,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       return ok({ kind: 'refused', index, code: 'CURATION_PINNED', reason: RULE_REASONS.CURATION_PINNED });
     }
     if (full) {
-      const victim = waitingVictim(known, change.value.evidence, input);
+      const victim = waitingVictim(known, protectedIds, change.value.evidence, input);
       if (victim.kind === 'need' && input.onFull !== undefined) {
         input.onFull(victim.sessions);
         return curationErr('CURATION_CANDIDATE_FULL');
@@ -212,6 +219,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
     const { item, replacement } = change.value;
     if (replacement === undefined) {
       known.set(item.id, item);
+      protectedIds.add(item.id);
       links.set(item.id, [...(links.get(item.id) ?? []), ...added]);
       items.push({ kind: 'put', item, evidence });
       ops.push(opOf(input.mode, delta, item.id, current, item));
@@ -222,6 +230,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
         items.push({ kind: 'put', item: retired });
       }
       known.set(replacement.id, replacement);
+      protectedIds.add(replacement.id);
       const copied = patchActive ? links.get(item.id) ?? [] : [];
       links.set(replacement.id, [...copied, ...added]);
       items.push({ kind: 'put', item: replacement, evidence, ...(patchActive ? { copySourcesFrom: item.id } : {}) });
