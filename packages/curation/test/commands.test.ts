@@ -184,7 +184,7 @@ describe('the status command', () => {
       sourcesGone: 1,
       promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: T0 + 5, due: true, changedItems: { total: 2, ids: [itemId('alpha'), itemId('dec')] } },
+      review: { lastReviewMs: T0 + 5, due: true, next: { kind: 'due' }, changedItems: { total: 2, ids: [itemId('alpha'), itemId('dec')] } },
     });
     expect(formatStatus(report)).toContain(`items changed by the last review: 2 (${itemId('alpha')}, ${itemId('dec')})`);
   });

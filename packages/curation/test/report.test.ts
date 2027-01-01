@@ -21,7 +21,7 @@ function input(over: Partial<StatusInput> = {}): StatusInput {
     readyForLook: 0,
     notices: { total: 0, shown: [] },
     parked: { total: 0, shown: [] },
-    review: { lastReviewMs: null, due: false, changedItems: { total: 0, shown: [] } },
+    review: { lastReviewMs: null, due: false, next: { kind: 'no-active' }, changedItems: { total: 0, shown: [] } },
     ...over,
   };
 }
@@ -59,14 +59,14 @@ describe('status report', () => {
       goneSources: 2,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     }));
 
     expect(report).toMatchObject({
       installed: true, enabled: false, generation: 3, revision: 4, purgeIncomplete: true, sourcesGone: 2,
       promotedNotices: { total: 1, paths: ['.claude/skills/a/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, ids: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, ids: ['a-abc123def456', 'b-abc123def456'] } },
     });
   });
 
@@ -82,7 +82,7 @@ describe('status report', () => {
       goneSources: 1,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     })));
 
     expect(text).toContain('curation: enabled, generation 2, revision 9');
@@ -242,7 +242,7 @@ describe('stored times outside the date range', () => {
 
   it('prints the number of a time that has no date, and never throws', () => {
     const status = formatStatus(buildStatus(input({
-      review: { lastReviewMs: FAR, due: false, changedItems: { total: 0, shown: [] } },
+      review: { lastReviewMs: FAR, due: false, next: { kind: 'no-active' }, changedItems: { total: 0, shown: [] } },
     })));
     const show = formatShow(buildShow(stored({ createdAtMs: FAR, lastUsedAtMs: FAR }), { total: 0, shown: [] }));
 

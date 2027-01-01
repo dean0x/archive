@@ -6,14 +6,15 @@ import {
 } from '../core/report.js';
 import type {
   CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
-  PurgeCommandReport, ShowReport, StatusReport,
+  PurgeCommandReport, ReviewDate, ShowReport, StateCount, StatusReport,
 } from '../core/report.js';
 import type { Runner } from '../core/runners.js';
+import { nextReview } from '../core/schedule.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { withTx } from './db.js';
-import type { Store, StoreDeadline } from './db.js';
+import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
@@ -23,13 +24,14 @@ import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
+import { REVIEW_PART_CURSOR, reviewSpan } from './review-store.js';
 import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
-  applyUserMutation, countGoneSources, countReadyLooks, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
+  applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
   readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
 } from './store.js';
-import type { StoredItem } from './store.js';
+import type { StoreBudgets, StoredItem } from './store.js';
 import { readReplacementAge } from './worker-facts.js';
 
 /**
@@ -98,6 +100,23 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
+function reviewDate(
+  tx: ReadTx, enabled: boolean, budgets: StoreBudgets, counts: readonly StateCount[], nowMs: number,
+): ShellResult<ReviewDate> {
+  if (!enabled) return ok({ kind: 'disabled' });
+  if (tx.get('SELECT 1 AS present FROM cursors WHERE name = ?', REVIEW_PART_CURSOR) !== undefined) {
+    return ok({ kind: 'in-progress' });
+  }
+  if (!counts.some(row => row.state === 'active' && row.count > 0)) return ok({ kind: 'no-active' });
+  const reviewable = countReviewable(tx);
+  if (!reviewable.ok) return reviewable;
+  if (reviewable.value === 0) return ok({ kind: 'all-pinned' });
+  const { lastReviewMs, reviewClockMs: clockMs, reviewNew: newActive, reviewDue: flagged } = budgets;
+  const next = nextReview({ nowMs, lastReviewMs, clockMs, newActive, flagged, reviewable: reviewable.value });
+  if (!next.ok) return next;
+  return ok(next.value.kind === 'date' ? next.value : { kind: next.value.kind === 'due' ? 'due' : 'no-clock' });
+}
+
 function readStatus(
   store: Store, deadline: StoreDeadline, nowMs: number, curator: (waitCode: string | null) => CuratorStatus,
 ): ShellResult<StatusReport> {
@@ -118,7 +137,11 @@ function readStatus(
     if (!parked.ok) return parked;
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
-    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
+    const next = reviewDate(tx, identity.value.enabled, budgets.value, counts.value, nowMs);
+    if (!next.ok) return next;
+    const span = reviewSpan(tx);
+    if (!span.ok) return span;
+    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs, span.value);
     if (!changedItems.ok) return changedItems;
     const waiting = readWaitingText(tx, store.version);
     if (!waiting.ok) return waiting;
@@ -127,7 +150,8 @@ function readStatus(
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       readyForLook: readyForLook.value,
       notices: notices.value, parked: parked.value,
-      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
+      review: { lastReviewMs: budgets.value.lastReviewMs, next: next.value, changedItems: changedItems.value,
+        due: next.value.kind === 'due' || next.value.kind === 'in-progress' },
     }), waitingText: waiting.value, curator: curator(readRunnerWait(tx)),
     ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });

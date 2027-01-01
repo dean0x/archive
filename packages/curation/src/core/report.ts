@@ -35,6 +35,9 @@ export interface ParkedView {
   readonly code: string;
 }
 
+export type ReviewDate = { readonly kind: 'date'; readonly atMs: number } |
+  { readonly kind: 'due' | 'in-progress' | 'disabled' | 'no-active' | 'all-pinned' | 'no-clock' };
+
 export interface StatusInput {
   readonly identity: {
     readonly enabled: boolean;
@@ -52,6 +55,7 @@ export interface StatusInput {
   readonly review: {
     readonly lastReviewMs: number | null;
     readonly due: boolean;
+    readonly next: ReviewDate;
     /** The ids of the items that the last review changed. */
     readonly changedItems: Listing<string>;
   };
@@ -131,6 +135,7 @@ export interface InstalledStatus {
   readonly review: {
     readonly lastReviewMs: number | null;
     readonly due: boolean;
+    readonly next: ReviewDate;
     readonly changedItems: { readonly total: number; readonly ids: readonly string[] };
   };
 }
@@ -180,6 +185,7 @@ export function buildStatus(input: StatusInput): InstalledStatus {
     review: Object.freeze({
       lastReviewMs: input.review.lastReviewMs,
       due: input.review.due,
+      next: input.review.next,
       changedItems: Object.freeze({ total: input.review.changedItems.total, ids: input.review.changedItems.shown }),
     }),
   });
@@ -292,6 +298,24 @@ function isoOrNever(ms: number | null, never: string): string {
   return Number.isNaN(date.getTime()) ? String(ms) : date.toISOString();
 }
 
+const REVIEW_DATE = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' });
+
+function nextReviewLine(next: ReviewDate): string {
+  switch (next.kind) {
+    case 'date': {
+      const date = new Date(next.atMs);
+      return Number.isNaN(date.getTime()) ? 'date unavailable.' : `${REVIEW_DATE.format(date)} (UTC).`;
+    }
+    case 'due': return 'due now.';
+    case 'in-progress': return 'a review is in progress.';
+    case 'disabled': return 'curation is disabled.';
+    case 'no-active': return 'no active notes.';
+    case 'all-pinned': return 'all active notes are pinned.';
+    case 'no-clock': return 'the review clock has not started.';
+    default: return next satisfies never;
+  }
+}
+
 /** The terminal text of a status report. A category with no entry prints no line. */
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
@@ -330,6 +354,7 @@ export function formatStatus(report: StatusReport): string {
   const { lastReviewMs, due, changedItems } = report.review;
   lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);
+  lines.push(`Next review: ${nextReviewLine(report.review.next)}`);
   const unlisted = changedItems.total - changedItems.ids.length;
   const more = unlisted > 0 ? ` and ${unlisted} more` : '';
   const listed = changedItems.ids.length === 0 ? '' : ` (${changedItems.ids.join(', ')}${more})`;

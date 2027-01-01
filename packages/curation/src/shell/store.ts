@@ -1449,6 +1449,10 @@ export function readStateCounts(tx: ReadTx): ShellResult<readonly StateCount[]> 
   return ok(Object.freeze(counts));
 }
 
+export function countReviewable(tx: ReadTx): ShellResult<number> {
+  return countRows(tx, "SELECT count(*) AS n FROM items WHERE state = 'active' AND pinned = 0");
+}
+
 /** The source links that retention marked gone, counted once for each item and session. */
 export function countGoneSources(tx: ReadTx): ShellResult<number> {
   return countRows(tx, 'SELECT count(*) AS n FROM (SELECT DISTINCT item_id, session_id FROM item_sources WHERE gone = 1)');
@@ -1502,19 +1506,19 @@ export function readParked(tx: ReadTx): ShellResult<Listing<ParkedView>> {
 /** The status lists at most this many items of the last review. */
 export const MAX_LISTED_REVIEW_ITEMS = 20;
 
-/**
- * The items that the last review changed: each item with a review operation row at or after the time of the last
- * review, once, in the order of its first row. A store that was never reviewed lists none.
- */
-export function readReviewChanges(tx: ReadTx, lastReviewMs: number | null): ShellResult<Listing<string>> {
+/** The items changed in the last finished round, once each in the order of their first change. */
+export function readReviewChanges(
+  tx: ReadTx, lastReviewMs: number | null, span: { readonly start: number | null; readonly before: number | null },
+): ShellResult<Listing<string>> {
   if (lastReviewMs === null) return ok(Object.freeze({ total: 0, shown: Object.freeze([]) }));
-  const pattern = `${REVIEW_OP_PREFIX}%`;
-  const total = countRows(tx, `SELECT count(*) AS n FROM
-    (SELECT DISTINCT item_id FROM ops WHERE op LIKE ? AND at_ms >= ? AND item_id IS NOT NULL)`, pattern, lastReviewMs);
+  const filter = `op LIKE ? AND item_id IS NOT NULL AND (? IS NULL OR revision < ?)
+    AND ((? IS NULL AND at_ms >= ?) OR revision >= ?)`;
+  const args = [`${REVIEW_OP_PREFIX}%`, span.before, span.before, span.start, lastReviewMs, span.start];
+  const total = countRows(tx, `SELECT count(*) AS n FROM (SELECT DISTINCT item_id FROM ops WHERE ${filter})`, ...args);
   if (!total.ok) return total;
   const ids: string[] = [];
-  for (const row of tx.all(`SELECT item_id FROM ops WHERE op LIKE ? AND at_ms >= ? AND item_id IS NOT NULL
-    GROUP BY item_id ORDER BY min(id) LIMIT ?`, pattern, lastReviewMs, MAX_LISTED_REVIEW_ITEMS)) {
+  for (const row of tx.all(`SELECT item_id FROM ops WHERE ${filter}
+    GROUP BY item_id ORDER BY min(id) LIMIT ?`, ...args, MAX_LISTED_REVIEW_ITEMS)) {
     const id = text(row, 'item_id');
     if (id === undefined) return damaged();
     ids.push(id);

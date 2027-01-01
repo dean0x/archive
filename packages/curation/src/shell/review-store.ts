@@ -5,12 +5,14 @@ import { MAX_ACTIVE } from '../core/rules.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
-import type { Store, StoreDeadline, WriteTx } from './db.js';
-import { damaged } from './rows.js';
+import type { ReadTx, Store, StoreDeadline, WriteTx } from './db.js';
+import { damaged, int } from './rows.js';
 import { deleteAttempt, guardedWrite } from './store.js';
 import type { BudgetPatch, GuardedWriteOptions } from './store.js';
 
 export const REVIEW_PART_CURSOR = 'review-part';
+const ROUND_START = 'review-round-start';
+const LAST_ROUND_START = 'review-last-start';
 const QUEUED = 1;
 const IN_PART = 2;
 
@@ -31,8 +33,20 @@ export function queuedReviewIds(store: Store, deadline: StoreDeadline, part: num
   });
 }
 
-function setPart(tx: WriteTx, part: number): void {
-  tx.run('INSERT OR REPLACE INTO cursors (name, position) VALUES (?, ?)', REVIEW_PART_CURSOR, part);
+function setReviewCursor(tx: WriteTx, name: string, position: number): void {
+  tx.run('INSERT OR REPLACE INTO cursors (name, position) VALUES (?, ?)', name, position);
+}
+
+function reviewCursor(tx: ReadTx, name: string): number | null | undefined {
+  const row = tx.get('SELECT position FROM cursors WHERE name = ?', name);
+  return row === undefined ? null : int(row, 'position');
+}
+
+/** The revisions that bound the operations of the last finished round. */
+export function reviewSpan(tx: ReadTx): ShellResult<{ readonly start: number | null; readonly before: number | null }> {
+  const start = reviewCursor(tx, LAST_ROUND_START);
+  const before = reviewCursor(tx, ROUND_START);
+  return start === undefined || before === undefined ? damaged() : ok({ start, before });
 }
 
 /** Freeze the round members and the next part before any model call. */
@@ -50,7 +64,8 @@ export function reserveReviewPart(
     }
     const part = identity.revision + 1;
     if (!Number.isSafeInteger(part) || part <= 0) return damaged();
-    setPart(tx, part);
+    if (start) setReviewCursor(tx, ROUND_START, part);
+    setReviewCursor(tx, REVIEW_PART_CURSOR, part);
     return ok(part);
   });
 }
@@ -66,9 +81,12 @@ export function finishReviewPart(
   for (const id of ids) tx.run('UPDATE items SET review_member = 0 WHERE id = ? AND review_member = ?', id, IN_PART);
   tx.run('UPDATE items SET review_member = ? WHERE review_member = ?', QUEUED, IN_PART);
   if (tx.get('SELECT 1 AS queued FROM items WHERE review_member = ? LIMIT 1', QUEUED) !== undefined) {
-    setPart(tx, 0);
+    setReviewCursor(tx, REVIEW_PART_CURSOR, 0);
     return ok({});
   }
-  tx.run('DELETE FROM cursors WHERE name = ?', REVIEW_PART_CURSOR);
+  const start = reviewCursor(tx, ROUND_START);
+  if (start === undefined || start === null) return damaged();
+  setReviewCursor(tx, LAST_ROUND_START, start);
+  tx.run('DELETE FROM cursors WHERE name IN (?, ?)', REVIEW_PART_CURSOR, ROUND_START);
   return ok({ lastReviewMs: nowMs, reviewDue: false, reviewNew: 0 });
 }

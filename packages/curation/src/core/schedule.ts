@@ -242,14 +242,24 @@ export interface ReviewInput {
   readonly reviewable: number;
 }
 
+export type NextReview = { readonly kind: 'none' | 'due' } | { readonly kind: 'date'; readonly atMs: number };
+
 /** A review has its own interval and can start early when the active counts trigger it. */
-export function reviewDue(input: ReviewInput): CurationResult<boolean> {
+export function nextReview(input: ReviewInput): CurationResult<NextReview> {
   const { nowMs, lastReviewMs, clockMs, newActive, reviewable } = input;
   if (!count(nowMs, newActive, reviewable) || (lastReviewMs !== null && !count(lastReviewMs)) ||
     (clockMs !== null && !count(clockMs))) return curationErr('CURATION_SCHEMA');
   const from = clockMs === null ? lastReviewMs : Math.max(clockMs, lastReviewMs ?? clockMs);
-  const weekly = from !== null && nowMs - from >= REVIEW_INTERVAL_MS;
-  return ok(reviewable > 0 && (input.flagged || newActive >= REVIEW_NEW_TRIGGER || weekly));
+  if (reviewable === 0) return ok({ kind: 'none' });
+  if (input.flagged || newActive >= REVIEW_NEW_TRIGGER || (from !== null && nowMs - from >= REVIEW_INTERVAL_MS)) {
+    return ok({ kind: 'due' });
+  }
+  return ok(from === null ? { kind: 'none' } : { kind: 'date', atMs: from + REVIEW_INTERVAL_MS });
+}
+
+export function reviewDue(input: ReviewInput): CurationResult<boolean> {
+  const next = nextReview(input);
+  return next.ok ? ok(next.value.kind === 'due') : next;
 }
 
 const activeTotal = ({ active }: ItemCounts): number => ITEM_TYPES.reduce((sum, type) => sum + active[type], 0);

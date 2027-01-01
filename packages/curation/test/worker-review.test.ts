@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { acceptCommand } from '../src/shell/commands.js';
+import { formatStatus } from '../src/core/report.js';
+import { acceptCommand, statusCommand } from '../src/shell/commands.js';
 import type { ItemId } from '../src/core/schema.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { archive, noStages } from '../src/shell/ports.js';
@@ -10,7 +11,7 @@ import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { sessionId } from './fixtures/real-archive.js';
 import { useHomeTrap } from './fixtures/env.js';
-import { DAY, LIMIT, HOUR, MINUTE, cite, createRig, good, hang } from './fixtures/worker-rig.js';
+import { DAY, LIMIT, HOUR, MINUTE, answer, cite, createRig, good, hang } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
 
 useHomeTrap();
@@ -87,9 +88,14 @@ it('resumes an unfinished round without the deleted note or the note added later
   rig.seed(1, 2);
   write(rig, manyNotes(true));
   const before = rig.snapshot().items.filter(item => !item.pinned).map(item => item.id);
+  rig.script(answer(({ batch }) => [{ kind: 'patch', itemId: before.find(id => batch.sentItemIds.has(id))!,
+    citations: [cite(sessionId(1), 1)], fields: { line: 'Use a flat box.' } }]));
 
   expect(await rig.go()).toMatchObject({ mode: 'review', status: 'committed' });
   expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewNew: 40 });
+  expect(formatStatus(good(statusCommand.run(rig.project.project, {}, { now: () => rig.time.now })))).toContain(
+    'Next review: a review is in progress.',
+  );
   const removed = before.find(id => id.startsWith('wish-') && !reviewIds(rig)[0]?.includes(id))!;
   purge(rig, removed);
   write(rig, [put('later', 'wish', 'Use a short box.')]);
@@ -102,6 +108,10 @@ it('resumes an unfinished round without the deleted note or the note added later
 
   expect(reviewIds(rig).flat().sort()).toEqual(before.filter(id => id !== removed).sort());
   expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: rig.time.now, reviewNew: 0 });
+  const proposal = rig.snapshot().items.find(item => item.fields.line === 'Use a flat box.');
+  expect(proposal).toBeDefined();
+  const status = good(statusCommand.run(rig.project.project, {}, { now: () => rig.time.now }));
+  expect(status).toMatchObject({ review: { changedItems: { total: 1, ids: [proposal?.id] } } });
 });
 
 it('does not pay a fourth try for a part after crashes and deletion of its first note', async () => {
@@ -131,4 +141,19 @@ it('does not pay a fourth try for a part after crashes and deletion of its first
   expect(await rig.go()).toMatchObject({ mode: 'review', status: 'committed' });
   expect(reviewIds(rig)[3]?.sort()).toEqual(notes.map(item => item.id).filter(id => !firstIds.includes(id)).sort());
   expect(rig.snapshot().budgets.lastReviewMs).toBe(rig.time.now);
+});
+
+it('status gives the next review date or why it has no date', () => {
+  const rig = createRig();
+  const status = () => formatStatus(good(statusCommand.run(rig.project.project, {}, { now: () => rig.time.now })));
+  expect(status()).toContain('Next review: no active notes.');
+
+  write(rig, [put('pinned', 'lesson', 'Keep this box.', { pinned: true })]);
+  expect(status()).toContain('Next review: all active notes are pinned.');
+
+  write(rig, [put('reviewable', 'lesson', 'Use a small box.')]);
+  expect(status()).toContain('Next review: 21 November 2023 (UTC).');
+
+  rig.advance(7 * DAY);
+  expect(status()).toContain('Next review: due now.');
 });
