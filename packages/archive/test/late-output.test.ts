@@ -234,6 +234,41 @@ describe('a call that names a file in which an agent saves output', () => {
     expect(performance.now() - start).toBeLessThan(500);
   });
 
+  it.each([
+    // A glob for the database of Crush, in a data folder with any name.
+    cat('data/crush.*'),
+    { command: 'sqlite3 data/crush.* "select parts from messages"' },
+    cat('crush*'),
+    cat('/invented/state/crush.d?'),
+    cat('state/crush.{db,db-wal}'),
+    // A long output that Crush saved: in the data folder, or in the temporary folder.
+    { file_path: '/invented/state/shell-output/output-2843109876.log' },
+    cat('/invented/T/output-2843109876.log'),
+    cat('output-17.log'),
+    cat('"$TMPDIR"/output-*.log'),
+    cat('state/shell-output/*'),
+    { pattern: 'SHOP', path: '/invented/state/shell-output' },
+  ])('drops the result of a call that names a saved file of Crush: %j', input => {
+    expect(drops('crush', input)).toBe(true);
+  });
+
+  it('keeps the result of a project file with a name like a saved file of Crush', () => {
+    const files = [
+      'src/crush.ts', 'docs/crush.md', 'internal/crushed/*.go', 'crush/src/index.ts', 'src/shell-output.ts',
+      'src/shell-output/index.ts', 'logs/output-old.log', 'logs/build-output-12.log', 'out/output-12.logs/a.txt',
+      'output.log',
+    ];
+
+    expect(files.filter(path => drops('crush', cat(path)) || drops('crush', { path }))).toEqual([]);
+  });
+
+  it.each([`crush.${'*'.repeat(60_000)}`, 'crush*/'.repeat(10_000), `output-${'1'.repeat(60_000)}`])(
+    'judges a long word in a short time for Crush (case %#)', path => {
+      const start = performance.now();
+      drops('crush', { path });
+      expect(performance.now() - start).toBeLessThan(500);
+    });
+
   it('judges no such name for another agent', () => {
     expect([drops('codex', cat('/invented/T/pi-bash-0123456789abcdef.log')), drops('opencode', cat('shell-bg_1a2b3c4d.output'))])
       .toEqual([false, false]);

@@ -156,6 +156,11 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)\.crush(?:\/|$)/u,
     // The database and the copies in a data folder with another name.
     /(?:^|\/)crush\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)crush(?:\.[a-z-]{0,8})?[*?[{][^/]*$/u,
+    // A long output that Crush saved, `output-<digits>.log`: in `shell-output/` of the data folder, or else in the
+    // temporary folder.
+    /(?:^|\/)shell-output(?:\/(?:output-|[^/*?[{]*[*?[{])|$)/u,
+    /(?:^|\/)output-(?:\d{1,10}\.log(?!\.?[\w-])|\d{0,10}[*?[{])/u,
     /(?:^|\/)compaction\/[^/]+\/[^/]*\.txt(?!\.?[\w-])/u,
     /(?:^|\/)crush\.log(?!\.?[\w-])/u,
     // The global data folder, and the variables that name a data folder.
