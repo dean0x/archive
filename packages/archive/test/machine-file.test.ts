@@ -393,6 +393,16 @@ describe('the entries', () => {
   });
 });
 
+it('says that the file changes, not that it is unsafe, when each look finds it replaced', () => {
+  plant(EMPTY);
+  const replaced = (path: string) => {
+    const real = lstatSync(path, { bigint: true });
+    if (!real.isFile()) return real;
+    return Object.assign(Object.create(Object.getPrototypeOf(real)) as typeof real, real, { nlink: 0n });
+  };
+  expect(readMachineFile(home, replaced)).toEqual(err('CONCURRENT_CHANGE'));
+});
+
 it('loses no change of two processes that write at the same time', async () => {
   const barrier = makeBarrier();
   made.push(barrier);
@@ -404,7 +414,9 @@ it('loses no change of two processes that write at the same time', async () => {
   }
   release(barrier, 'first');
   release(barrier, 'second');
-  expect(await Promise.all(children.map(running => running.exit))).toEqual([0, 0]);
+  const exits = await Promise.all(children.map(running => running.exit));
+  // A child that stops writes the code of its failed change.
+  expect(children.map((running, index) => [exits[index], running.rest()])).toEqual([[0, ''], [0, '']]);
 
   const files = listed().entries.map(item => item.file);
   expect(files).toHaveLength(50);

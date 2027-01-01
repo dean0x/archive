@@ -21,6 +21,7 @@ for (let index = 0; index < 25; index += 1) {
   }, home);
   if (!written.ok) {
     process.stdout.write(written.error.code);
-    process.exit(3);
+    process.exitCode = 3;
+    break;
   }
 }
