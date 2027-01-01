@@ -177,10 +177,11 @@ export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'age
 }
 
 /** A message that the person typed: only a session of class 1 proves it. */
-const isTyped = ({ trust, mark }: EventFacts): boolean => trust === 1 && mark === 'typed';
+export const isTyped = ({ trust, mark }: Pick<EventFacts, 'trust' | 'mark'>): boolean => trust === 1 && mark === 'typed';
 
 /** A prompt that can speak for the person. A first prompt never does, and nothing of class 3. */
-export const isStrong = ({ trust, mark }: EventFacts): boolean => trust !== 3 && (mark === 'typed' || mark === 'later');
+export const isStrong = ({ trust, mark }: Pick<EventFacts, 'trust' | 'mark'>): boolean =>
+  trust !== 3 && (mark === 'typed' || mark === 'later');
 
 /** The cited messages of a main user. The other cited events speak for no one. */
 const citedUsers = (evidence: readonly BoundCitation[]): readonly BoundCitation[] => evidence.filter(isEligibleUser);
@@ -271,8 +272,9 @@ export function replacementIsOlder(
   previous: readonly SourceLink[], proposed: readonly SourceLink[], contradicting: readonly SessionId[],
 ): boolean {
   const against = new Set(contradicting);
-  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null && isStrong(facts) ? [facts] : []);
   const own = proposed.flatMap(({ facts }) => facts !== null && isStrong(facts) ? [facts] : []);
+  const supports = own.some(isTyped) ? isTyped : isStrong;
+  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null && supports(facts) ? [facts] : []);
   return newest(own) < newest(held);
 }
 

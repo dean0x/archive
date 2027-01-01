@@ -182,12 +182,12 @@ function propose(env: StoreEnv, kind: 'patch' | 'supersede', session: SessionId)
   return waiting(env);
 }
 
-function exchange(env: StoreEnv, id: ItemId, action: 'accept' | 'keep') {
-  if (action === 'accept') return acceptCommand.run(env.project, { itemId: id }, { archive: datedArchive });
+function exchange(env: StoreEnv, id: ItemId, action: 'accept' | 'keep', facts = datedArchive) {
+  if (action === 'accept') return acceptCommand.run(env.project, { itemId: id }, { archive: facts });
   const sources = good(withTx(env.store, { mode: 'read', deadline: LIMIT }, tx => store.replacementSourcesIn(tx, id)));
   if (sources === null) throw new Error('No replacement sources');
   const { identity } = good(store.readSnapshot(env.store, { deadline: LIMIT }));
-  const replacementAge = good(readReplacementAge(env.project, datedArchive, sources, identity.revision));
+  const replacementAge = good(readReplacementAge(env.project, facts, sources, identity.revision));
   return store.commitLook(env.store, { itemId: id, nowMs: T0 + 30, guard: { generation: 1 },
     replacementAge, verdict: { kind: 'keep' } }, LIMIT);
 }
@@ -216,6 +216,54 @@ it.each([['patch', 'accept'], ['patch', 'keep'], ['supersede', 'accept'], ['supe
     expect(waiting(env)).toMatchObject({ id: next.id, look: action === 'keep' ? 'wait' : 'ready' });
   },
 );
+
+it.each(['accept', 'keep'] as const)('exchanges a typed proposal with %s despite a newer untyped prompt', action => {
+  const env = fixture();
+  const next = propose(env, 'supersede', source);
+  const facts = markedArchive(false);
+
+  expect(exchange(env, next.id, action, facts)).toMatchObject({ ok: true });
+
+  expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([next.id]);
+});
+
+it.each(['accept', 'keep'] as const)('refuses %s when a newer typed event is behind a strong prompt', action => {
+  const env = fixture();
+  rawDb(env, db => db.prepare('INSERT INTO item_sources VALUES (?, ?, 2, 0)').run(original, sessionId(1)));
+  const next = propose(env, 'supersede', source);
+
+  exchange(env, next.id, action, markedArchive(true));
+
+  expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([original]);
+});
+
+it.each(['accept', 'keep'] as const)('refuses %s of a strong proposal against a newer strong prompt', action => {
+  const env = fixture();
+  const id = itemId('proposal');
+  const evidence = [source, sessionId(3)].map(sessionId => ({ sessionId, seq: 1 }));
+  commitItems(env, [{ kind: 'put', item: { id, fields, state: 'candidate', pinned: false, look: 'ready',
+    replaces: original, activeSinceMs: null, createdAtMs: T0,
+    sources: evidence.map(({ sessionId }) => ({ sessionId, gone: false })) }, evidence }]);
+
+  exchange(env, id, action, markedArchive(false, 'later'));
+
+  expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([original]);
+});
+
+function markedArchive(typedBehind: boolean, own: 'typed' | 'later' = 'typed'): typeof archive {
+  return {
+    ...datedArchive,
+    sessionOrigins: () => ok(new Map([sessionId(1), source, sessionId(3)].map(id => [id, { agent: 'codex', class: 1, notes: 'yes', imported: [],
+      undone: [], estimated: [], replaced: [], prompts: id !== sessionId(1) ? [[1, 1, own]]
+        : typedBehind ? [[1, 1, 'typed'], [2, 1, 'later']] : [[1, 1, 'later']] }]))),
+    readEvents: (project, id, options) => {
+      const page = datedArchive.readEvents(project, id, options);
+      if (!page.ok || id !== sessionId(1)) return page;
+      return ok({ ...page.value, events: page.value.events.map(event =>
+        ({ ...event, ts: new Date(T0 + 400 + event.seq).toISOString() })) });
+    },
+  };
+}
 
 it('accepts a patch with a newer typed event when the original has 60 event links', () => {
   const env = fixture();

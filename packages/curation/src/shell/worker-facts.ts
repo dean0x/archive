@@ -4,7 +4,7 @@ import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, RunMode } from '../core/curator-io.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { isStrong, replacementIsOlder } from '../core/rules.js';
+import { isStrong, isTyped, replacementIsOlder } from '../core/rules.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
@@ -207,24 +207,42 @@ export function readReplacementAge(
   const oldRows = links.get(original.id) ?? [];
   const newRows = links.get(candidate.id) ?? [];
   const shared = new Set(newRows.map(({ sessionId, seq }) => citeOf(sessionId, seq)));
-  const sides = [
-    { rows: newRows, settled: new Set<SessionId>(), dated: [] as SourceLink[], old: false },
-    { rows: oldRows, settled: new Set(original.contradictionSessions), dated: [] as SourceLink[], old: true },
-  ] as const;
-  let unreadOld = false;
-  // Alternate notes. Each note gives the newest row of each session first.
+  const marks = new Map([...origins.value].flatMap(([id, origin]) => {
+    if (origin.prompts === null) return [];
+    const spans = promptSpans(origin, Number.MAX_SAFE_INTEGER);
+    return [[id, new Map(origin.prompts.filter(([seq]) => spans.has(seq)).map(([seq, , mark]) => [seq, mark]))] as const];
+  }));
+  const sideOf = (rows: readonly StoredLink[]) => ({ rows, strong: new Set<SessionId>(), typed: new Set<SessionId>(),
+    support: [] as SourceLink[] });
+  const next = sideOf(newRows);
+  const previous = sideOf(oldRows);
+  const sides = [next, previous];
+  const against = new Set(original.contradictionSessions);
+  let typedNew = false;
+  let unreadStrong = false;
+  let unreadTyped = false;
+  // Alternate notes. Find the first dated strong and the first dated typed row of each session.
   for (let i = 0; i < Math.max(oldRows.length, newRows.length); i++) {
-    for (const { rows, settled, dated, old } of sides) {
-      const row = rows[i];
-      if (row === undefined || settled.has(row.sessionId)) continue;
+    for (const side of sides) {
+      const row = side.rows[i];
+      if (row === undefined) continue;
+      const old = side === previous;
       const { sessionId, seq } = row;
+      if (old && against.has(sessionId)) continue;
       const origin = origins.value.get(sessionId);
-      if (origin === undefined || origin.class === 3) continue;
-      if (origin.prompts !== null && !promptSpans(origin, Number.MAX_SAFE_INTEGER).has(seq)) continue;
+      if (origin === undefined) continue;
+      const mark = origin.prompts === null ? 'typed' : marks.get(sessionId)?.get(seq) ?? null;
+      const possible = { trust: origin.class, mark };
+      const seekTyped = isTyped(possible) && !side.typed.has(sessionId);
+      const seekStrong = isStrong(possible) && !side.strong.has(sessionId) && !(old && typedNew);
+      if (!seekTyped && !seekStrong) continue;
       const key = citeOf(sessionId, seq);
       if (!read.has(key)) {
         if (read.size >= MAX_SOURCE_READS) {
-          if (old && !shared.has(key)) unreadOld = true;
+          if (old && !shared.has(key)) {
+            unreadStrong ||= seekStrong;
+            unreadTyped ||= seekTyped;
+          }
           continue;
         }
         const facts = rowFacts(p, archive, origin, sessionId, seq);
@@ -232,12 +250,16 @@ export function readReplacementAge(
         read.set(key, facts.value);
       }
       const facts = read.get(key);
-      if (facts === undefined || facts === null || facts.atMs === null || !isStrong(facts)) continue;
-      settled.add(sessionId);
-      dated.push({ sessionId, seq, facts });
+      if (facts === undefined || facts === null || !isStrong(facts)) continue;
+      side.support.push({ sessionId, seq, facts });
+      if (!old && isTyped(facts)) typedNew = true;
+      if (facts.atMs === null) continue;
+      side.strong.add(sessionId);
+      if (isTyped(facts)) side.typed.add(sessionId);
     }
   }
-  return ok({ revision, older: unreadOld || replacementIsOlder(sides[1].dated, sides[0].dated, []) });
+  const unreadOld = unreadTyped || (!typedNew && unreadStrong);
+  return ok({ revision, older: unreadOld || replacementIsOlder(previous.support, next.support, []) });
 }
 
 /** The classes of the sources of a full waiting list. A source with no origin says nothing. */
