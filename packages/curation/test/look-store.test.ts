@@ -158,7 +158,7 @@ it('refuses to exchange notes when the user pins the original after the proposal
 
 const datedArchive: typeof archive = {
   ...archive,
-  sessionOrigins: (_, ids) => ok(new Map(ids.map(id => [id, { agent: 'claude-code', class: 1, notes: 'yes',
+  sessionOrigins: () => ok(new Map([sessionId(1), source].map(id => [id, { agent: 'claude-code', class: 1, notes: 'yes',
     prompts: null, imported: [], undone: [], estimated: [], replaced: [] }]))),
   readEvents: (_, id, { afterSeq }) => {
     const seq = (afterSeq ?? 0) + 1;
