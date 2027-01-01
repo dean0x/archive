@@ -246,6 +246,26 @@ describe('the folder of the search', () => {
   });
 });
 
+describe('a search line that ends with the marker', () => {
+  it.each([
+    ['a numbered line', `.env:3:words ${DROP}`, `.env:3:${DROP}`],
+    ['a line with no number', `.env:KEY=words ${DROP}`, `.env:${DROP}`],
+    ['a numbered `git grep` line with a revision', `HEAD~1:.env:3:words ${DROP}`, `HEAD~1:.env:3:${DROP}`],
+    ['a `git grep` line with a revision and no number', `HEAD:.env:words ${DROP}`, `HEAD:.env:${DROP}`],
+  ])('is cut like each other line: %s', (_name, line, kept) => {
+    expect(cut([line])).toEqual([kept]);
+  });
+
+  it('stays if the marker is all that it holds after its place, also where each short path is listed', () => {
+    const folder = '/home/a/.codex/sessions';
+    const written = [DROP, `abc:${DROP}`, `a.jsonl:2:${DROP}`, `a.jsonl-3-${DROP}`];
+
+    stays(written, folder);
+    stays([`HEAD:.env:${DROP}`, `.env:${DROP}`]);
+    expect(cut([`a.jsonl:2:words ${DROP}`, `abc:words ${DROP}`], folder)).toEqual([`a.jsonl:2:${DROP}`, `abc:${DROP}`]);
+  });
+});
+
 describe('the time of the cut', () => {
   it.each(['-1', ':1', '.env ', '--- /a ---\n', 'diff --git a b\n', 'x'])('is linear for many of `%j`', unit => {
     // The listed name at the end keeps the fast way out away.

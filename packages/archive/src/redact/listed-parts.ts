@@ -171,11 +171,13 @@ export function withoutListedParts(text: string, folder: string): string {
       drop(foundEnd);
       continue;
     }
-    // A line that the cut wrote has no text left, also in a folder where each short path is listed.
-    const cutBefore = line.endsWith(LISTED_FILE_DROP);
-    const search = cutBefore ? undefined : searchLine(line, listed);
-    // A path that stands alone, with numbered lines below it, is a heading, also if it reads as a search line.
-    const heading = !cutBefore && NUMBERED.test(lineAt(lines, at + 1)) && listed(line);
+    // A line that the cut wrote has no text left: it is the marker, or a place and the marker. It stays as it is, also
+    // in a folder where each short path is listed.
+    const read = line === LISTED_FILE_DROP ? undefined : searchLine(line, listed);
+    const search = read !== undefined && line.slice(read.place.length) === LISTED_FILE_DROP ? undefined : read;
+    // A path that stands alone, with numbered lines below it, is a heading, also if it reads as a search line. A line
+    // that ends with the marker is none.
+    const heading = !line.endsWith(LISTED_FILE_DROP) && NUMBERED.test(lineAt(lines, at + 1)) && listed(line);
     if (search === undefined) keep(at);
     else if (search.path !== cutPath) {
       out.push(`${search.place}${LISTED_FILE_DROP}`);
