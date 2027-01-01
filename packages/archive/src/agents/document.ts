@@ -119,10 +119,14 @@ const bytesOfRow = (row: FormRow): number => {
 };
 
 /**
- * The files of a chunk have the form of a database reader, with the size of the document as the place, so that a scan
- * counts the bytes that were read. No read goes on from such a place.
+ * The read of rows that are at hand, from the start. The files of a chunk have the form of a database reader, with the
+ * size of the document as the place, so that a scan counts the bytes that were read. No read goes on from such a place.
+ * A listed file with a `signal` gives size 0, as a scan counts its listed size.
  */
-function readOf({ size, mtimeMs }: Held, rows: DocumentRows, chunkBytes: number): FormRead {
+export function documentRead(
+  { size, mtimeMs }: Pick<StableFile, 'mtimeMs'> & { readonly size: number }, rows: DocumentRows,
+  chunkBytes: number = CHUNK_BYTES,
+): FormRead {
   const main = { ...DATABASE_FILES['main']!, offset: size, size, mtime_ms: mtimeMs };
   let index = 0;
   let partial = false;
@@ -169,7 +173,7 @@ export function documentSource(options: DocumentOptions): FormSource {
       const document = load();
       if (!document.ok) return document;
       const rows = options.rows(document.value.value);
-      return rows.ok ? ok(readOf(document.value, rows.value, chunkBytes)) : rows;
+      return rows.ok ? ok(documentRead(document.value, rows.value, chunkBytes)) : rows;
     },
   };
 }
