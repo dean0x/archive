@@ -200,7 +200,7 @@ export interface CuratorRequest {
   readonly checkLaunch: () => ShellResult<string | void>;
   /** Check the grant again just before the call log write. */
   readonly canRecord?: () => boolean;
-  /** Return an unpaid try after the call log write. Free its slot unless `freeSlot` is false. */
+  /** Report an unpaid try after the call log write. Its slot counts only if `freeSlot` is false. */
   readonly refund?: (freeSlot?: boolean) => void;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
 }

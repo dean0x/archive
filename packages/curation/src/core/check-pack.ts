@@ -1,4 +1,5 @@
 import { ok } from '@internal/contract';
+import type { SessionId } from '@internal/contract';
 import { MAX_INPUT_CHARS, clipEventText, factsOf, minuteOf } from './curator-io.js';
 import type { PackEntry, PackedBatch, SentCitation } from './curator-io.js';
 import { curationErr } from './errors.js';
@@ -85,6 +86,7 @@ export function packCheck(
   notes: readonly CheckNote[], active: readonly RuleItem[], counts: ItemCounts, nowMs: number, scan: SecretScan,
 ): CurationResult<PackedBatch> {
   const accepted: CheckNote[] = [];
+  const supportSessionIds = new Set<SessionId>();
   const byId = activeById(active);
   const context = notes.length === 0 ? [] : active.filter(({ fields }) => !hasSecretText(scan, fields.line));
   const reserved = new Set<ItemId>();
@@ -108,6 +110,9 @@ export function packCheck(
       break;
     }
     accepted.push(next);
+    if (item.state === 'candidate') {
+      for (const { sessionId } of eligible) supportSessionIds.add(sessionId);
+    }
     trust = strongest;
     packed = proposed;
     reserved.add(affected);
@@ -117,5 +122,5 @@ export function packCheck(
       available = { ...available, active: { ...available.active, [type]: available.active[type] + 1 } };
     }
   }
-  return ok(packed);
+  return ok({ ...packed, supportSessionIds: [...supportSessionIds] });
 }

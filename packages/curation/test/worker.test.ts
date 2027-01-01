@@ -1,9 +1,11 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { storePath } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
+import { AGENTS_PATH } from '../../archive/src/store/paths.js';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
@@ -2603,6 +2605,27 @@ describe('a review of notes with sources of more than one class', () => {
     expect([citesOf(rig, 0), citesOf(rig, 1)]).toEqual([[`${strong}#1`], [`${weak}#1`]]);
     expect(rig.requests[0]?.batch.stdin).not.toContain(weak);
     expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, lastReviewMs: rig.time.now });
+  });
+
+  it.each(['off', 'citation', 'prompt'] as const)('reviews the live note when a second source is unavailable (%s)', async fault => {
+    const weak = agentId(1);
+    const strong = sessionId(1);
+    const weakCitation = `${weak}#1`;
+    const resolve = vi.fn<typeof archive.resolveCitation>((p, cite) =>
+      cite === weakCitation && fault !== 'prompt' ? err('IO_ERROR') : archive.resolveCitation(p, cite));
+    const rig = createRig({ archive: { resolveCitation: resolve, readEvents: (p, id, options) =>
+      id === weak && fault === 'prompt' ? err('IO_ERROR') : archive.readEvents(p, id, options) } });
+    rig.writer.capture(strong, recentPrompts(rig, texts('Mine', 1)));
+    otherSession(rig, weak, texts('Other', 2), { prompts: [[1, 2, 'later']] });
+    if (fault === 'off') {
+      writeFileSync(storePath(rig.project.project, AGENTS_PATH), JSON.stringify({ v: 1, agents: {}, off: ['codex'] }), { mode: 0o600 });
+    }
+
+    expect(await review(rig, [sourced('live', strong, 1), sourced('missing', weak, 1)]))
+      .toMatchObject({ status: 'committed', mode: 'review' });
+    expect(citesOf(rig, 0)).toEqual([`${strong}#1`]);
+    if (fault === 'off') expect(resolve).not.toHaveBeenCalledWith(rig.project.project, weakCitation);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
   it('omits a marked note from extract context', async () => {

@@ -232,22 +232,19 @@ export function triesSpent(store: Store, deadline: StoreDeadline, work: AttemptW
   });
 }
 
-/** Return a charge once. A used slot may still count in the daily report. */
+/** Return a charge in the owner's write transaction. A used slot may still count in the daily report. */
 export function refundTry(
-  store: Store, handle: ClaimHandle, deadline: StoreDeadline,
-  work: AttemptWork, nowMs: number, charge: TryCharge, free: boolean,
+  tx: WriteTx, token: ClaimHandle['token'], work: AttemptWork, nowMs: number, charge: TryCharge, freeSlot: boolean,
 ): ShellResult<void> {
-  return asOwner(store, handle, deadline, tx => {
-    const count = countAttempts(tx, work);
-    if (!count.ok) return count;
-    for (const key of work.keys) {
-      const taken = takeBackAttempt(tx, work.mode, key, nowMs, charge.previousRanges);
-      if (!taken.ok) return taken;
-    }
-    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', charge.previousSideRuns);
-    if (free) tx.run("UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'used'", handle.token);
-    return ok(undefined);
-  });
+  const count = countAttempts(tx, work);
+  if (!count.ok) return count;
+  for (const key of work.keys) {
+    const taken = takeBackAttempt(tx, work.mode, key, nowMs, charge.previousRanges);
+    if (!taken.ok) return taken;
+  }
+  tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', charge.previousSideRuns);
+  if (freeSlot) tx.run("UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'used'", token);
+  return ok(undefined);
 }
 
 export interface DispatchBudget {

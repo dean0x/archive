@@ -97,6 +97,8 @@ export interface PackedBatch {
   /** The JSON for stdin. At most 40,000 characters. */
   readonly stdin: string;
   readonly citations: readonly SentCitation[];
+  /** The source sessions used to assess support for candidates in a check. */
+  readonly supportSessionIds?: readonly SessionId[];
   /** The evidence that a citation can bind to. The code builds it from the stream, never from the model. */
   readonly batch: ReadonlyMap<string, BatchEvidence>;
   /** The notes that the input names. A delta may name no other note. */

@@ -4,7 +4,7 @@ import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, RunMode } from '../core/curator-io.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { isStrong, isTyped, replacementIsOlder } from '../core/rules.js';
+import { isEligible, isStrong, isTyped, replacementIsOlder } from '../core/rules.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
@@ -48,6 +48,20 @@ export function storedEntry(
   }
   const [entry] = sessionEntries({ sessionId, origin, events, eventCount: Number.MAX_SAFE_INTEGER, complete: true });
   return ok(entry?.excluded === true ? undefined : entry);
+}
+
+/** Read a usable citation. `null` means an absent row. `undefined` means the source stays out. */
+export function readCitationEntry(
+  p: ProjectRef, archive: Pick<ArchivePort, 'readEvents' | 'resolveCitation'>, origin: OriginFacts | undefined,
+  sessionId: SessionId, seq: number,
+): ShellResult<PackEntry | null | undefined> {
+  if (origin?.notes !== 'yes') return ok(undefined);
+  const found = archive.resolveCitation(p, citeOf(sessionId, seq));
+  if (!found.ok) return UNREADABLE_ROW.has(found.error.code) ? ok(null) : found;
+  if ('deleted' in found.value) return ok(null);
+  const entry = storedEntry(p, archive, origin, sessionId, found.value);
+  if (!entry.ok) return UNREADABLE_ROW.has(entry.error.code) ? ok(null) : entry;
+  return ok(entry.value !== undefined && isEligible(entry.value.event) ? entry.value : undefined);
 }
 
 /** The facts of one stored row, or `null` when the row can not be read. */

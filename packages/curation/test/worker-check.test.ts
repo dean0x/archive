@@ -169,6 +169,30 @@ it('leaves a wish to wait if an agent is off and the remaining source is not eno
   expect(attempts(rig)).toEqual([]);
 });
 
+it.each(['before launch', 'during the call'] as const)('keeps a candidate ready if its other support is turned off %s', async when => {
+  const rig = createRig();
+  const weak = prompt(rig, 1);
+  typedSource(rig);
+  const fields = ruleItem('mixed', 'lesson', 'Use a small box.').fields;
+  write(rig, [{ ...note('mixed', { fields, sources: liveSources(source, weak.sessionId) }), evidence: [cite(source, 1), weak] }]);
+  const turnOff = () => writeFileSync(storePath(rig.project.project, AGENTS_PATH), JSON.stringify({ v: 1, agents: {}, off: ['codex'] }), { mode: 0o600 });
+  const { curator } = rig.deps();
+  rig.script(request => {
+    if (when === 'during the call') turnOff();
+    return checkReply()(request);
+  });
+
+  expect(await rig.go({ curator: (request, runner) => {
+    if (when === 'before launch') turnOff();
+    return curator(request, runner);
+  } })).toMatchObject({ reason: 'sources-changed' });
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
+  expect(rig.requests.map(({ batch }) => [...batch.batch.keys()])).toEqual(when === 'before launch' ? [] : [[`${source}#1`]]);
+  rig.advance(pace);
+  await rig.go();
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+});
+
 it.each(['title', 'line', 'body', 'why'] as const)('leaves a due note to wait if its stored %s fails the current scan', async field => {
   const marked = 'A marked test phrase.';
   const rig = createRig({ archive: { scanSecrets: (text: string) => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });

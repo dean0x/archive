@@ -2,10 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
-import { isEligible } from '../core/rules.js';
 import type { SourceGroup } from '../core/rules.js';
 import { hasSecretText } from '../core/text.js';
 import type { SecretScan } from '../core/text.js';
@@ -19,7 +18,7 @@ import {
   MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, advanceDelivery, decideTrigger, failureKindOf, isWeak, maintenanceDue,
   modelGate, recordFailure, recordPaidFailure, reviewDue,
 } from '../core/schedule.js';
-import type { FailureKind, FailureState } from '../core/schedule.js';
+import type { FailureKind, FailureOutcome, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, refundTry, releaseClaim, triesSpent } from './claims.js';
 import type { AttemptWork, ClaimHandle, TryCharge } from './claims.js';
@@ -52,7 +51,7 @@ import type {
 import { prepareCheck } from './worker-check.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import type { TrustClass } from '../core/session-entries.js';
-import { maintenanceSources, readMaintenanceGroups, readReplacementAge, readReplyFacts, readWaitingTrust, storedEntry } from './worker-facts.js';
+import { maintenanceSources, readCitationEntry, readMaintenanceGroups, readReplacementAge, readReplyFacts, readWaitingTrust } from './worker-facts.js';
 import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
@@ -359,22 +358,31 @@ function passChargedRanges(
  * A weak pack parks on its first paid fault. A busy or stale code records nothing.
  */
 function recordRunFailure(
-  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
-  spent?: { readonly count: number; readonly ranges?: readonly ChargedRange[] },
+  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined,
+  { ofRunner = false, spent, freeUnpaidSlot }: {
+    readonly ofRunner?: boolean;
+    readonly spent?: { readonly count: number; readonly ranges?: readonly ChargedRange[] };
+    readonly freeUnpaidSlot?: boolean;
+  } = {},
 ): WorkerOutcome {
-  const { run } = held;
+  const { run, charge } = held;
   logCode(run, code);
   const kind: FailureKind | 'none' = failureKindOf(code);
-  if (kind === 'none') return outcome('stale', code);
-  if (kind === 'busy') return outcome('failed', code);
+  const status = kind === 'none' ? 'stale' : 'failed';
+  const record = kind !== 'none' && kind !== 'busy';
+  const refund = charge === undefined || freeUnpaidSlot === undefined ? undefined : { charge, freeUnpaidSlot };
+  if (!record && refund === undefined) return outcome(status, code);
   const nowMs = run.deps.now();
   const prior = failureState(snapshot);
   const part = job?.reviewPart;
-  const key = held.charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
-  const tries = spent?.count ?? held.charge?.count;
-  const next = tries !== undefined && key !== null
-    ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent !== undefined || kind === 'batch')))
-    : recordFailure(prior, 'environment', null, nowMs);
+  const key = charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
+  const tries = freeUnpaidSlot === undefined ? spent?.count ?? charge?.count : undefined;
+  let next: ShellResult<FailureOutcome> = ok({ state: prior, park: false });
+  if (record) {
+    next = tries !== undefined && key !== null
+      ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent !== undefined || kind === 'batch')))
+      : recordFailure(prior, 'environment', null, nowMs);
+  }
   if (!next.ok) return outcome('failed', code);
   const { state, park } = next.value;
   const budget: BudgetPatch = {
@@ -383,8 +391,9 @@ function recordRunFailure(
   const parking = park && job?.mode === 'extract' ? job : undefined;
   const ranges = spent?.ranges;
   const plan: CommitPlan = {
-    nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision, noPendingPurge: ranges !== undefined }), budget,
-    ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
+    nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision, noPendingPurge: ranges !== undefined }),
+    ...(record ? { budget } : {}),
+    ...(record && ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
     ...(parking === undefined || ranges !== undefined ? {} : {
       cursors: cursorsOf(parking),
       parked: parking.batch.ranges.slice(0, MAX_PARKED)
@@ -392,7 +401,12 @@ function recordRunFailure(
     }),
   };
   let written: ShellResult<CommitReceipt>;
-  if (parking !== undefined && ranges !== undefined && key !== null) {
+  if (refund !== undefined) {
+    written = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: plan.guard }, tx => {
+      const returned = refundTry(tx, held.handle.token, refund.charge.work, nowMs, refund.charge, refund.freeUnpaidSlot);
+      return returned.ok ? ok(plan) : returned;
+    });
+  } else if (parking !== undefined && ranges !== undefined && key !== null) {
     written = passChargedRanges(run, plan, key, ranges, code);
   } else if (park && part !== undefined && job !== undefined) {
     written = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
@@ -403,7 +417,7 @@ function recordRunFailure(
     written = commitPlan(run.store, plan, run.deadline());
   }
   if (!written.ok) return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
-  return outcome('failed', code, { parked: park });
+  return outcome(status, code, { parked: park });
 }
 
 /** Free the slot of a run that made no model call. A slot that the dispatch used stays spent. */
@@ -447,12 +461,9 @@ function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
   return idle(reason);
 }
 
-/**
- * May each session of another agent whose text is in the pack still give notes? A person can take the agent back, or
- * delete a session, while the run goes on. A pack of Claude Code alone takes no read.
- */
-function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean> {
-  const others = [...new Set(citations.map(sent => sent.sessionId))].filter(isOtherAgent);
+/** May each session that gives text or support still give notes? Claude Code alone takes no read. */
+function sourcesStand(run: Run, { citations, supportSessionIds = [] }: PackedBatch): ShellResult<boolean> {
+  const others = [...new Set([...citations.map(sent => sent.sessionId), ...supportSessionIds])].filter(isOtherAgent);
   if (others.length === 0) return ok(true);
   const origins = run.deps.archive.sessionOrigins(run.p, others);
   return origins.ok ? ok(others.every(id => origins.value.get(id)?.notes === 'yes')) : origins;
@@ -469,15 +480,10 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   };
   const spent = triesSpent(store, run.deadline(), work);
   if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);
-  if (spent.value !== null) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, false, spent.value);
-  const refund = (free = true): void => {
-    if (held.charge === undefined) return;
-    const returned = refundTry(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), work, deps.now(), held.charge, free);
-    if (returned.ok) delete held.charge;
-    else logCode(run, returned.error.code);
-  };
+  if (spent.value !== null) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, { spent: spent.value });
+  let freeUnpaidSlot: boolean | undefined;
   const bound = boundRunner(run.p, deps.archive, deps.runners);
-  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, true);
+  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, { ofRunner: true });
   if (bound.value === undefined) return notStarted(held, job, 'no-runner');
   let withdrawn = false;
   const child = deps.curator({
@@ -500,7 +506,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
-    refund,
+    refund: (free = true) => { freeUnpaidSlot = free; },
   }, bound.value);
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
@@ -522,7 +528,9 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
-    return recordRunFailure(held, snapshot, code, job, true);
+    return recordRunFailure(held, snapshot, code, job, {
+      ofRunner: true, ...(freeUnpaidSlot === undefined ? {} : { freeUnpaidSlot }),
+    });
   }
   if (job.mode === 'check' && 'mode' in reply.value) return commitCheckReply(held, snapshot, job, reply.value);
   if (job.mode === 'check' || 'mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
@@ -689,9 +697,6 @@ async function sendPack(
 
 function commitCheckReply(held: Held, snapshot: StoreSnapshot, job: Job, reply: CheckReply): WorkerOutcome {
   const { run } = held;
-  const stand = sourcesStand(run, job.batch);
-  if (!stand.ok) return recordRunFailure(held, snapshot, stand.error.code, job);
-  if (!stand.value) return outcome('stale', 'sources-changed');
   const changes: LookChange[] = [];
   // Follow pack order. Only a verdict that can activate a replacement needs its age.
   for (const sent of job.batch.sentItemIds) {
@@ -713,6 +718,9 @@ function commitCheckReply(held: Held, snapshot: StoreSnapshot, job: Job, reply: 
     if (!age.ok) return recordRunFailure(held, snapshot, age.error.code, job);
     changes.push({ itemId: id.value, verdict, replacementAge: age.value });
   }
+  const stand = sourcesStand(run, job.batch);
+  if (!stand.ok) return recordRunFailure(held, snapshot, stand.error.code, job);
+  if (!stand.value) return outcome('stale', 'sources-changed');
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
   const nowMs = run.deps.now();
   const saved = commitLook(run.store, { nowMs, guard, changes, answered: true }, run.deadline());
@@ -729,36 +737,17 @@ interface Evidence {
   readonly entries: readonly PackEntry[];
 }
 
-interface Source {
-  readonly sessionId: SessionId;
-  readonly event: ArchiveEvent;
-}
-
-/**
- * The pack entries of the live sources, under the same rules as a delivery, with the strongest class first. A pack
- * holds one class, so it holds the strongest one that is there.
- */
-function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readonly PackEntry[]> {
-  const origins = run.deps.archive.sessionOrigins(run.p, sources.map(source => source.sessionId));
-  if (!origins.ok) return origins;
-  const entries: PackEntry[] = [];
-  for (const { sessionId, event } of sources) {
-    const origin = origins.value.get(sessionId);
-    if (origin?.notes !== 'yes') continue;
-    const entry = storedEntry(run.p, run.deps.archive, origin, sessionId, event);
-    if (!entry.ok) return entry;
-    if (entry.value !== undefined && isEligible(entry.value.event)) entries.push(entry.value);
-  }
-  return ok(entries.toSorted((a, b) => a.trust - b.trust));
-}
-
-/** The active index with the two newest sources of each item, and the events of those sources through the archive. */
+/** Read the two newest sources of each note. Order the usable events by trust, strongest first. */
 function reviewEvidence(held: Held, reviewable: readonly StoredItem[]): ShellResult<Evidence> {
   const { run } = held;
   const sources = readReviewSources(run.store, reviewable.map(item => item.id), REVIEW_SOURCES_PER_ITEM, run.deadline());
   if (!sources.ok) return sources;
-  const live: Source[] = [];
+  const ids = [...new Set([...sources.value.values()].flatMap(rows => rows.filter(row => !row.gone).map(row => row.sessionId)))];
+  const { p, deps: { archive } } = run;
+  const origins = archive.sessionOrigins(p, ids);
+  if (!origins.ok) return origins;
   const items: ContextItem[] = [];
+  const entries: PackEntry[] = [];
   let resolves = 0;
   for (const item of reviewable) {
     const resolved: { sessionId: SessionId; seq: number; gone: boolean }[] = [];
@@ -768,16 +757,15 @@ function reviewEvidence(held: Held, reviewable: readonly StoredItem[]): ShellRes
         continue;
       }
       resolves += 1;
-      const found = run.deps.archive.resolveCitation(run.p, `${sessionId}#${seq}`);
-      if (!found.ok && found.error.code !== 'NOT_FOUND') return found;
-      const deleted = !found.ok || 'deleted' in found.value;
-      resolved.push({ sessionId, seq, gone: deleted });
-      if (found.ok && !('deleted' in found.value)) live.push({ sessionId, event: found.value });
+      const found = readCitationEntry(p, archive, origins.value.get(sessionId), sessionId, seq);
+      if (!found.ok) return found;
+      if (found.value === undefined) continue;
+      resolved.push({ sessionId, seq, gone: found.value === null });
+      if (found.value !== null) entries.push(found.value);
     }
     items.push({ id: item.id, type: item.fields.type, state: item.state, title: item.fields.title, line: item.fields.line, pinned: item.pinned, sources: resolved });
   }
-  const entries = sourceEntries(run, live);
-  return entries.ok ? ok({ items, entries: entries.value }) : entries;
+  return ok({ items, entries: entries.toSorted((a, b) => a.trust - b.trust) });
 }
 
 const MAX_REVIEW_ITEMS = Math.floor(MAX_REVIEW_RESOLVES / REVIEW_SOURCES_PER_ITEM);

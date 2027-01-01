@@ -88,6 +88,31 @@ it.each([undefined, { input_tokens: 0, output_tokens: 0 }])('restores side runs 
   expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'used' }]);
 });
 
+it.each(['sign-out', 'no start'] as const)('returns the try for %s after the store becomes writable', async fault => {
+  const rig = createRig({ recordUsage: false });
+  const source = agentId(1);
+  const at = new Date(rig.time.now - 13 * HOUR).toISOString();
+  rig.writer.capture(source, [{ kind: 'system', text: 'Keep the box small.', at }]);
+  rig.writer.side(source, { prompts: [[1, 1, 'later']] });
+  const reason = fault === 'sign-out' ? 'CURATION_SIGNED_OUT' : 'IO_ERROR';
+  rig.script(request => rig.raw(db => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (fault === 'sign-out') return fail('CURATION_SIGNED_OUT')(request);
+      request.refund?.();
+      return failArchive('IO_ERROR')(request);
+    } finally {
+      db.exec('ROLLBACK');
+    }
+  }));
+
+  expect(await rig.go({ busyMs: 20 })).toMatchObject({ status: 'failed', reason, parked: false });
+  expect(rig.requests).toHaveLength(1);
+  expect(attempts(rig)).toEqual([]);
+  expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'freed' }]);
+  expect(rig.snapshot([source]).sessions).toMatchObject([{ deliverSeq: 0 }]);
+});
+
 it('clears a paid try when the same work succeeds', async () => {
   const rig = createRig();
   rig.seed(1, 6);

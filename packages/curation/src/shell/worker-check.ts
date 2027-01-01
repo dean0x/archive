@@ -5,7 +5,7 @@ import type { CheckNote } from '../core/check-pack.js';
 import { factsOf } from '../core/curator-io.js';
 import type { PackEntry, PackedBatch } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
-import { hasSupport, isEligible } from '../core/rules.js';
+import { hasSupport } from '../core/rules.js';
 import type { BoundCitation, SessionFacts } from '../core/rules.js';
 import type { ItemId } from '../core/schema.js';
 import { MAX_CHECK_ITEMS, PARK_AFTER_FAILURES } from '../core/schedule.js';
@@ -15,7 +15,7 @@ import type { Store, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
 import { readAttempt, readSourceLinks } from './store.js';
 import type { StoreSnapshot, StoredLink } from './store.js';
-import { UNREADABLE_ROW, readSessionGroups, storedEntry } from './worker-facts.js';
+import { readCitationEntry, readSessionGroups } from './worker-facts.js';
 
 type CheckArchive = Pick<ArchivePort, 'copyGroups' | 'readEvents' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins'>;
 
@@ -32,18 +32,13 @@ function checkEntries(
     const sources: PackEntry[] = [];
     for (const { sessionId, seq } of rows) {
       const cite = `${sessionId}#${seq}`;
-      const origin = origins.value.get(sessionId);
-      if (origin?.notes !== 'yes') continue;
       if (!cache.has(cite)) {
-        const resolved = archive.resolveCitation(p, cite);
-        if (!resolved.ok && !UNREADABLE_ROW.has(resolved.error.code)) return resolved;
-        const entry = resolved.ok && !('deleted' in resolved.value)
-          ? storedEntry(p, archive, origin, sessionId, resolved.value) : ok(undefined);
-        if (!entry.ok && !UNREADABLE_ROW.has(entry.error.code)) return entry;
-        cache.set(cite, entry.ok ? entry.value : undefined);
+        const entry = readCitationEntry(p, archive, origins.value.get(sessionId), sessionId, seq);
+        if (!entry.ok) return entry;
+        cache.set(cite, entry.value ?? undefined);
       }
       const entry = cache.get(cite);
-      if (entry !== undefined && entry.excluded !== true && isEligible(entry.event)) sources.push(entry);
+      if (entry !== undefined) sources.push(entry);
     }
     result.set(id, sources);
   }
