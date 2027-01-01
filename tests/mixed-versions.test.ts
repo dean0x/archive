@@ -920,7 +920,7 @@ describe('old and new versions on one store', () => {
     expect(storedTexts(w)).not.toContain(otherText);
     const added = await w.add(install.bin, 'before-forget', ...PROMPTS.forgotten);
     expect(added.status).toBe(0);
-    const [id] = sessionIds(w);
+    const id = sessionIds(w).find(one => sideOf(w, one)?.native_id === 'before-forget');
     expect(id).toBeDefined();
     await w.ok(install.bin, 'forget', id!);
     const held = await w.add(install.bin, 'after-forget', ...PROMPTS.forgotten);
