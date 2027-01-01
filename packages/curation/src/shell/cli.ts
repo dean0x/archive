@@ -85,7 +85,8 @@ async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: Pro
     });
     case 'list': return execute(commands.list, rest, p, options, (report, args) =>
       printed(args.json ? JSON.stringify(report, null, 2) : formatList(report)));
-    case 'show': return execute(commands.show, rest, p, options, report => printed(formatShow(report)));
+    case 'show': return execute(commands.show, rest, p, options, (report, args) =>
+      printed(args.json ? JSON.stringify(report, null, 2) : formatShow(report)));
     case 'purge': return execute(commands.purge, rest, p, options, report => printed(formatPurge(report)));
     case 'pin': return execute(commands.pin, rest, p, options, report => printed(formatMutation(report)));
     case 'unpin': return execute(commands.unpin, rest, p, options, report => printed(formatMutation(report)));

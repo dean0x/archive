@@ -537,26 +537,27 @@ function sourceText(source: SourceView): string {
 
 /** The terminal text of a show report. */
 export function formatShow(report: ShowReport): string {
-  const { item } = report;
-  if (item.state === 'buried') {
-    return [item.id, item.title, item.line, item.body, item.why].join('\n');
-  }
+  const { item, grave } = report;
+  const count = report.citations.length + report.moreCitations;
   const lines = [
-    `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${item.pinned ? ', pinned' : ''})`,
-    `title: ${item.title}`,
-    `line: ${item.line}`,
-    `why: ${item.why}`,
-    'body:',
+    `Do: ${item.line}`,
+    'When:',
     ...item.body.split('\n').map(line => `  ${line}`),
-    `created: ${isoOrNever(item.createdAtMs, '-')}`,
-    `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
-    `updated: ${isoOrNever(item.updatedAtMs, '-')}`,
-    `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
-    `revision: ${item.revision}`,
-    `sources: ${report.citations.length + report.moreCitations}`,
+    `Why: ${item.why}`,
+    `From: ${count} citation${count === 1 ? '' : 's'}`,
     ...report.citations.map(({ citation, source }) => `  ${citation} ${sourceText(source)}`),
   ];
   if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
+  const pinned = item.state !== 'buried' && item.pinned ? ', pinned' : '';
+  lines.push('', `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${pinned})`, `title: ${item.title}`);
+  if (item.state !== 'buried') {
+    lines.push(`created: ${isoOrNever(item.createdAtMs, '-')}`, `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
+      `updated: ${isoOrNever(item.updatedAtMs, '-')}`, `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
+      `revision: ${item.revision}`, `look: ${item.look}`);
+  }
+  if (grave !== undefined) lines.push(`removed: ${isoOrNever(grave.removedAtMs, '-')}`, `reason: ${grave.reason}`);
+  const replaces = item.state === 'buried' ? grave?.replaces : item.replaces;
+  if (replaces != null) lines.push(`replaces: ${replaces}`);
   return lines.join('\n');
 }
 

@@ -365,15 +365,28 @@ function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: C
   return Object.freeze({ total: listing.total, shown: Object.freeze(shown) });
 }
 
+export interface ShowArgs extends NoteCommandArgs {
+  readonly json?: true;
+}
+
+function parseShowArgs(input: unknown): ShellResult<ShowArgs> {
+  if (!Array.isArray(input) || input.length !== 2) return parseNoteArgs(input);
+  const args = positional(input, 2);
+  if (!args.ok) return args;
+  if (!args.value.includes('--json')) return err('BAD_INPUT');
+  const ref = parseNoteArgs(args.value.filter(arg => arg !== '--json'));
+  return ref.ok ? ok({ ...ref.value, json: true }) : ref;
+}
+
 /**
  * Show one item: its fields, its source citations and the head commit of each cited event that the archive
  * still holds. A deleted or unavailable source prints as such, with a code and never event text.
  * An unknown item changes nothing. The archive is asked after the store is closed.
  */
-export const showCommand: CommandDescriptor<NoteCommandArgs, ShowReport> = Object.freeze({
+export const showCommand: CommandDescriptor<ShowArgs, ShowReport> = Object.freeze({
   name: 'show',
-  parse: parseNoteArgs,
-  run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+  parse: parseShowArgs,
+  run: (p: ProjectRef, args: ShowArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
     const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'command');
     if (!read.ok) return read;

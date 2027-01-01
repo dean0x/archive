@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { runCommand } from '../src/shell/cli.js';
+import { commands } from '../src/shell/commands.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
 import { commitPlan } from '../src/shell/store.js';
@@ -102,4 +103,16 @@ it('rechecks the code after the promotion plan is prepared and before it creates
   expect(result).toMatchObject({ exitCode: 1, stderr: expect.arrayContaining([`${itemId('tray')}  Use a flat tray.`]) });
   expect(existsSync(join(rig.project.root, '.claude', 'skills'))).toBe(false);
   expect(rig.snapshot().items.map(item => item.state)).toEqual(['active', 'active']);
+});
+
+it('shows all report fields in JSON, including the look, replacement and sources', async () => {
+  const rig = createRig();
+  write(rig, put('box', 'lesson', 'Use a small box.', { look: 'ready', replaces: itemId('earlier') }));
+  const expected = good(commands.show.run(rig.project.project, { itemId: itemId('box') }));
+
+  const result = await runCommand(['show', '--json', 'f456'], { cwd: rig.project.root });
+  expect(result).toMatchObject({ exitCode: 0 });
+  const json: unknown = JSON.parse(result.stdout[0] ?? 'null');
+  expect(json).toEqual(expected);
+  expect(json).toMatchObject({ item: { id: itemId('box'), look: 'ready', replaces: itemId('earlier'), body: 'Body box' } });
 });
