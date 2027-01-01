@@ -17,7 +17,7 @@ import { put } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
 import { CODEX_ROW, PI_ROW, TABLE, standIns } from './fixtures/stand-ins.js';
 import type { ProgramName, StandIns } from './fixtures/stand-ins.js';
-import { LIMIT, T0, createRig, good, startEnv } from './fixtures/worker-rig.js';
+import { DAY, LIMIT, T0, createRig, good, startEnv } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
 
 useHomeTrap();
@@ -214,7 +214,7 @@ describe('a worker with the open choice', () => {
     const store = good(openStore(rig.project.project, { deadline: LIMIT }));
     try {
       good(commitPlan(store, {
-        nowMs: T0, guard: { generation: 1 }, items: [put('review', 'lesson', 'Review this note.')],
+        nowMs: T0 - 7 * DAY, guard: { generation: 1 }, items: [put('review', 'lesson', 'Review this note.')],
       }, LIMIT));
     } finally {
       closeStore(store);
@@ -222,7 +222,7 @@ describe('a worker with the open choice', () => {
 
     expect(await run(rig, programs)).toMatchObject({ status: 'idle', reason: 'no-runner' });
 
-    // The weekly maintenance ran, and the review that it made due waits.
+    // Maintenance and the review have separate clocks. The due review waits for a runner.
     expect(rig.snapshot().budgets).toMatchObject({ maintenanceMs: T0, lastReviewMs: null, reviewDue: true });
   });
 });

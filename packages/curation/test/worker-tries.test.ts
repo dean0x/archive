@@ -90,11 +90,13 @@ it('ends a review part after three paid faults', async () => {
   addDueReview(rig);
   rig.script(fail('CURATION_SCHEMA'), fail('CURATION_TIMEOUT'), failArchive('IO_ERROR'));
   for (const [index, wait] of [HOUR, 6 * HOUR, 31 * MINUTE].entries()) {
-    expect(await rig.go()).toMatchObject({ parked: index === 2 });
-    expect(attempts(rig)).toMatchObject([{ mode: 'review', count: index + 1 }]);
+    const lastTry = index === 2;
+    expect(await rig.go()).toMatchObject({ parked: lastTry });
+    expect(attempts(rig)).toMatchObject(lastTry ? [] : [{ mode: 'review', count: index + 1 }]);
     rig.advance(wait);
   }
-  expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, lastReviewMs: rig.time.now - 31 * MINUTE });
+  await rig.go();
   expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['review', 'review', 'review']);
 });
 
