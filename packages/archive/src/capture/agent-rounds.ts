@@ -3,7 +3,7 @@ import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { readCache } from '../agents/cache.js';
 import { canScan, scanAgents } from '../agents/scan.js';
 import type { ScanOptions, ScanReport } from '../agents/scan.js';
-import { SCAN_INTERVAL_MS, clearWake, scanDueIn, wakeRaised } from '../agents/wake.js';
+import { SCAN_INTERVAL_MS, clearWake, raiseWake, scanDueIn, wakeRaised } from '../agents/wake.js';
 import { logError } from '../errlog.js';
 import { recheckProject } from '../project.js';
 import { touchWorkerPid } from './pid.js';
@@ -23,11 +23,13 @@ export interface AgentRounds {
   more: boolean;
   /** A scan or the flag failed. This worker tries no other one. */
   failed: boolean;
+  /** The worker must raise one wake after its first complete full scan. */
+  watch: boolean;
   /** The new events of the scans. */
   added: number;
 }
 
-export const newAgentRounds = (): AgentRounds => ({ more: false, failed: false, added: 0 });
+export const newAgentRounds = (watch: boolean): AgentRounds => ({ more: false, failed: false, watch, added: 0 });
 
 export interface AgentHost {
   readonly p: ProjectRef;
@@ -149,6 +151,11 @@ export async function runAgentRound(host: AgentHost, state: AgentRounds): Promis
   if (!scanned.ok) return scanned;
   // With no progress, a next round would do the same.
   state.more = scanned.value !== undefined && scanned.value.more && scanned.value.progress;
+  if (state.watch && scanned.value?.outcome === 'ran' && !scanned.value.more) {
+    state.watch = false;
+    const raisedAgain = raiseWake(host.p);
+    if (!raisedAgain.ok) fail(host, state, raisedAgain.error.code);
+  }
   return ok(undefined);
 }
 

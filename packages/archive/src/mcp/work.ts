@@ -61,6 +61,7 @@ export interface AgentWork {
 
 export function createAgentWork(context: WorkContext, options: WorkOptions): AgentWork {
   const { p, row, table, served, after } = context;
+  const serverReason = row.endsHard ? 'watch' : 'server';
   const internal = options.env[NAMES.internalEnv] !== undefined;
   const began = (options.now ?? Date.now)();
   let started = false;
@@ -122,7 +123,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       quietLooks = changed ? 0 : Math.min(quietLooks + 1, QUIET_WAKES + 1);
       // An agent can make its session file after the start of the server, where no look has seen it yet. The looks
       // go on, so a file that comes later is a change.
-      if (changed || (quietLooks <= QUIET_WAKES && !newSessionKnown())) wake('server');
+      if (changed || (quietLooks <= QUIET_WAKES && !newSessionKnown())) wake(serverReason);
     }
     stopLook = after(LOOK_MS, look);
   }
@@ -140,7 +141,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       if (internal || started || ended || !served()) return;
       started = true;
       seen = sources();
-      wake('server');
+      wake(serverReason);
       note('SessionStart');
       stopLook = after(LOOK_MS, look);
     },
@@ -152,7 +153,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       ended = true;
       stopLook?.();
       if (internal || !served()) return;
-      wake('server');
+      wake(serverReason);
       note('SessionEnd');
     },
   };

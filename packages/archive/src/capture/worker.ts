@@ -831,12 +831,12 @@ function machineWork(context: Context): void {
   }
 }
 
-/** A worker that ends at its round limit with more to scan starts the next one, with its own reason. */
+/** A successor can finish a wake from `watch`, but it does not raise one of its own. */
 function startNext(context: Context, host: AgentHost): void {
-  const { p, options } = context;
+  const { p, options, reason } = context;
   if (options.entry === undefined || !needsNextWorker(host, context.agents)) return;
   const started = spawnWorker(p, {
-    entry: options.entry, env: context.input, reason: context.reason,
+    entry: options.entry, env: context.input, reason: reason === 'watch' ? 'server' : reason,
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.table === undefined ? {} : { table: options.table }),
   });
@@ -987,10 +987,11 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const tally = { done: 0, refused: 0, tombstoned: 0, invalid: 0, skippedSummaries: 0 };
   if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, ...tally });
 
+  const reason = parseStartReason(env[NAMES.startReasonEnv]);
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
-    env, input, reason: parseStartReason(env[NAMES.startReasonEnv]), agents: newAgentRounds(),
+    env, input, reason, agents: newAgentRounds(reason === 'watch'),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),

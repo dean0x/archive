@@ -287,6 +287,44 @@ describe('the time of a scan', () => {
   });
 });
 
+describe('a watch start', () => {
+  it.each([
+    ['watch', 2, [true, true], 60_000],
+    ['server', 1, [true, false], 0],
+  ] as const)('with reason %s scans the expected number of times, then ends', async (reason, full, saved, delay) => {
+    init();
+    mine(1);
+    const count = scans();
+    during = () => { if (sleeps === 1) mine(2); };
+
+    const report = await run({}, env(reason));
+
+    expect([report.rounds, count.full(), stored(1, 2), clock - NOW, flagged()]).toEqual([full, full, saved, delay, false]);
+  });
+
+  it('raises no flag until the full scan is complete', async () => {
+    init();
+    mine(1);
+    mine(2);
+    const flags: boolean[] = [];
+
+    await run({ scanLimits: { files: 1 }, between: step => {
+      if (step === 'before-pid-release') flags.push(flagged());
+    } }, env('watch'));
+
+    expect(flags).toEqual([false, true, false]);
+  });
+
+  it('raises no flag after a failed full scan', async () => {
+    init();
+    vi.spyOn(scanModule, 'scanAgents').mockResolvedValue(err('IO_ERROR'));
+
+    const report = await run({}, env('watch'));
+
+    expect([report.rounds, flagged(), sleeps, errorCodes(p)]).toEqual([1, false, 0, ['IO_ERROR']]);
+  });
+});
+
 describe('the wake flag', () => {
   it('gives the known sessions that changed at once, then one full scan after the wait', async () => {
     init();
@@ -582,6 +620,15 @@ describe('the next worker', () => {
     });
 
     expect([calls.length, flagged()]).toEqual([1, true]);
+  });
+
+  it('continues a watch wake with server rights and no new watch', async () => {
+    init();
+    const { calls, spawn } = spawned();
+
+    await run({ entry: ENTRY, spawn, maxRounds: 1 }, env('watch'));
+
+    expect([flagged(), calls.map(call => call.env[NAMES.startReasonEnv])]).toEqual([true, ['server']]);
   });
 
   it('is not started with no progress and no flag', async () => {

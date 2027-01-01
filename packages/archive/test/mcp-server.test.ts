@@ -676,6 +676,19 @@ it('raises the flag and starts the worker after initialize and at the end of the
   expect(live.timers.armed(LOOK_MS)).toBe(0);
 });
 
+it('uses watch only for Crush server wakes, and still uses tool for a search', async () => {
+  const served = servedHistory();
+  const made = starts();
+  const live = liveServer(served, { ...made.over, table: CRUSH_TABLE }, 'crush');
+  await live.say(hello, search2);
+  live.timers.fire(LOOK_MS);
+  await live.say();
+  await live.end();
+
+  expect(made.reasons()).toEqual(['watch', 'tool', 'watch', 'watch']);
+  expect(AGENT_TABLE.filter(row => row.endsHard).map(row => row.key)).toEqual(['crush']);
+});
+
 it.each([
   ['a search', search2],
   ['a search that fails', call(2, 'search', { query: '' })],

@@ -23,14 +23,16 @@ export interface StartRights {
   readonly writesDecision: boolean;
 }
 
+const SERVER_RIGHTS = Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: false });
 const RIGHTS = Object.freeze({
   hook: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: true }),
   command: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: true }),
-  server: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: false }),
+  server: SERVER_RIGHTS,
+  watch: SERVER_RIGHTS,
   tool: Object.freeze({ readsSessions: true, changesSettings: false, writesDecision: false }),
 }) satisfies Readonly<Record<string, StartRights>>;
 
-/** Who started a worker: a hook of Claude Code, an `archive` command, the MCP server, or anything else. */
+/** Who started a worker. An MCP server can request one extra scan with `watch`. */
 export type StartReason = keyof typeof RIGHTS;
 
 /** The reason in the variable of a worker. A missing or unknown word is `tool`, which has the least rights. */

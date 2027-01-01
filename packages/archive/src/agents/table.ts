@@ -33,6 +33,8 @@ export interface AgentRow {
   readonly mcp: 'command' | 'insert' | 'file' | 'none' | null;
   /** Our hook in the agent. `present`: the hooks that `init` installs in Claude Code. */
   readonly hook: 'present' | 'insert' | 'file' | 'none' | null;
+  /** The agent stops its servers without a warning. */
+  readonly endsHard?: true;
   /** Only an active agent is read and set up. */
   readonly active: boolean;
   /** The version of the agent that passed the checks. Absent: none did yet. */
@@ -96,7 +98,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     key: 'crush', product: 'Crush',
     variables: [at('CRUSH_GLOBAL_DATA', 'projects.json'), at('XDG_DATA_HOME', 'crush/projects.json')],
     place: ['.local/share/crush/projects.json'], emptyIsUnset: true, class: 3, wayOut: 'instructions', mcp: 'insert',
-    hook: 'none', active: false,
+    hook: 'none', endsHard: true, active: false,
   },
   {
     key: 'cline', product: 'Cline',
