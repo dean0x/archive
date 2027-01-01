@@ -35,7 +35,7 @@ import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js';
 import type { PurgeDeps } from './purge.js';
-import { REVIEW_PART_CURSOR, finishReviewPart, queuedReviewIds, reserveReviewPart } from './review-store.js';
+import { REVIEW_PART_CURSOR, finishReviewPart, queuedReviewIds, reserveReviewPart, reviewAttemptKey } from './review-store.js';
 import { readRunnerState } from './runner-choice.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
@@ -331,7 +331,8 @@ function recordRunFailure(
   if (kind === 'busy') return outcome('failed', code);
   const nowMs = run.deps.now();
   const prior = failureState(snapshot);
-  const key = held.charge?.work.keys[0] ?? job?.batch.key ?? null;
+  const part = job?.reviewPart;
+  const key = held.charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
   const unpaid = code === 'CURATION_SIGNED_OUT' || code === 'CURATION_USAGE_LIMIT';
   const tries = unpaid ? undefined : spent ? PARK_AFTER_FAILURES : held.charge?.count;
   const next = tries !== undefined && key !== null
@@ -351,9 +352,11 @@ function recordRunFailure(
       parked: parking.batch.ranges.slice(0, MAX_PARKED).map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
     }),
   };
-  const written = park && job?.reviewPart !== undefined
-    ? commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx =>
-      ok({ ...plan, budget: { ...budget, ...finishReviewPart(tx, job.batch.sentItemIds, nowMs) } }))
+  const written = park && part !== undefined && job !== undefined
+    ? commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
+      const finished = finishReviewPart(tx, part, job.batch.sentItemIds, nowMs);
+      return finished.ok ? ok({ ...plan, budget: { ...budget, ...finished.value } }) : finished;
+    })
     : commitPlan(run.store, plan, run.deadline());
   if (!written.ok) return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
   return outcome('failed', code, { parked: park });
@@ -414,8 +417,7 @@ function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
-  const firstItem = job.batch.sentItemIds.values().next().value;
-  const key = job.mode === 'review' && firstItem !== undefined ? `${firstItem}#${snapshot.budgets.lastReviewMs ?? 0}` : job.batch.key;
+  const key = job.reviewPart === undefined ? job.batch.key : reviewAttemptKey(job.reviewPart);
   if (key === null) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
   const work = { mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key] } as const;
   const spent = triesSpent(store, run.deadline(), work);
@@ -520,19 +522,22 @@ async function commitReply(
       });
       if (!planned.ok) return planned;
       const work = held.charge?.work;
-      if (work !== undefined) {
+      if (work !== undefined && work.mode !== 'review') {
         for (const key of work.keys) {
           const cleared = deleteAttempt(tx, work.mode, key);
           if (!cleared.ok) return cleared;
         }
       }
+      const finished = job.reviewPart === undefined ? ok({})
+        : finishReviewPart(tx, job.reviewPart, job.batch.sentItemIds, nowMs);
+      if (!finished.ok) return finished;
       const { items, signals, ops } = planned.value;
       refusals = planned.value.refusals;
       return ok<CommitPlan>({
         nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
         budget: {
           failureCount: 0, failureKey: null, backoffUntilMs: 0,
-          ...(job.reviewPart === undefined ? {} : finishReviewPart(tx, job.batch.sentItemIds, nowMs)),
+          ...finished.value,
         },
       });
     });

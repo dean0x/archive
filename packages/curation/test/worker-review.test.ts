@@ -1,14 +1,16 @@
 import { expect, it } from 'vitest';
 import { acceptCommand } from '../src/shell/commands.js';
+import type { ItemId } from '../src/core/schema.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { purgeItems } from '../src/shell/purge-tx.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { sessionId } from './fixtures/real-archive.js';
 import { useHomeTrap } from './fixtures/env.js';
-import { DAY, LIMIT, MINUTE, cite, createRig, good } from './fixtures/worker-rig.js';
+import { DAY, LIMIT, HOUR, MINUTE, cite, createRig, good, hang } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
 
 useHomeTrap();
@@ -20,6 +22,15 @@ function write(rig: Rig, items: readonly ItemWrite[], budget?: CommitPlan['budge
   try {
     good(commitPlan(store, { nowMs: rig.time.now, guard: { generation: 1 }, items,
       ...(budget === undefined ? {} : { budget }) }, LIMIT));
+  } finally {
+    closeStore(store);
+  }
+}
+
+function purge(rig: Rig, id: ItemId): void {
+  const store = good(openStore(rig.project.project, { deadline: LIMIT }));
+  try {
+    good(purgeItems(store, { archive, stages: noStages, now: () => rig.time.now, busyMs: 2_000 }, [id]));
   } finally {
     closeStore(store);
   }
@@ -80,12 +91,7 @@ it('resumes an unfinished round without the deleted note or the note added later
   expect(await rig.go()).toMatchObject({ mode: 'review', status: 'committed' });
   expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewNew: 40 });
   const removed = before.find(id => id.startsWith('wish-') && !reviewIds(rig)[0]?.includes(id))!;
-  const store = good(openStore(rig.project.project, { deadline: LIMIT }));
-  try {
-    good(purgeItems(store, { archive, stages: noStages, now: () => rig.time.now, busyMs: 2_000 }, [removed]));
-  } finally {
-    closeStore(store);
-  }
+  purge(rig, removed);
   write(rig, [put('later', 'wish', 'Use a short box.')]);
 
   for (const _ of [1, 2, 3]) {
@@ -96,4 +102,33 @@ it('resumes an unfinished round without the deleted note or the note added later
 
   expect(reviewIds(rig).flat().sort()).toEqual(before.filter(id => id !== removed).sort());
   expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: rig.time.now, reviewNew: 0 });
+});
+
+it('does not pay a fourth try for a part after crashes and deletion of its first note', async () => {
+  const rig = createRig();
+  rig.writer.capture(sessionId(1), ['Use a small box.', 'Store it on the top shelf.'].map(text => ({
+    kind: 'user' as const, text, at: new Date(rig.time.now).toISOString(),
+  })));
+  write(rig, manyNotes());
+  const notes = rig.snapshot().items;
+  for (const _ of [1, 2, 3]) {
+    const child = hang();
+    rig.script(child.behaviour);
+    const running = rig.go();
+    expect(child.started()).toBe(true);
+    rig.timers.fire(WATCHDOG_MS);
+    expect(await running).toMatchObject({ status: 'watchdog' });
+    rig.advance(HOUR);
+  }
+  const firstIds = reviewIds(rig)[0] ?? [];
+  const first = notes.find(item => item.id === firstIds[0])!;
+  purge(rig, first.id);
+
+  expect(await rig.go()).toMatchObject({ parked: true });
+  expect(reviewIds(rig)).toEqual([firstIds, firstIds, firstIds]);
+  expect(rig.snapshot().budgets.lastReviewMs).toBeNull();
+  rig.advance(pace);
+  expect(await rig.go()).toMatchObject({ mode: 'review', status: 'committed' });
+  expect(reviewIds(rig)[3]?.sort()).toEqual(notes.map(item => item.id).filter(id => !firstIds.includes(id)).sort());
+  expect(rig.snapshot().budgets.lastReviewMs).toBe(rig.time.now);
 });

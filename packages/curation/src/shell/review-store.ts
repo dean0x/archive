@@ -7,12 +7,14 @@ import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged } from './rows.js';
-import { guardedWrite } from './store.js';
+import { deleteAttempt, guardedWrite } from './store.js';
 import type { BudgetPatch, GuardedWriteOptions } from './store.js';
 
 export const REVIEW_PART_CURSOR = 'review-part';
 const QUEUED = 1;
 const IN_PART = 2;
+
+export const reviewAttemptKey = (part: number): string => `review-${part}`;
 
 export function queuedReviewIds(store: Store, deadline: StoreDeadline, part: number): ShellResult<readonly ItemId[]> {
   return withTx(store, { mode: 'read', deadline }, tx => {
@@ -54,13 +56,19 @@ export function reserveReviewPart(
 }
 
 /** Drop the sent members. Members that did not fit go back in the round. */
-export function finishReviewPart(tx: WriteTx, ids: ReadonlySet<string>, nowMs: number): BudgetPatch {
+export function finishReviewPart(
+  tx: WriteTx, part: number, ids: ReadonlySet<string>, nowMs: number,
+): ShellResult<BudgetPatch> {
+  if (part > 0) {
+    const cleared = deleteAttempt(tx, 'review', reviewAttemptKey(part));
+    if (!cleared.ok) return cleared;
+  }
   for (const id of ids) tx.run('UPDATE items SET review_member = 0 WHERE id = ? AND review_member = ?', id, IN_PART);
   tx.run('UPDATE items SET review_member = ? WHERE review_member = ?', QUEUED, IN_PART);
   if (tx.get('SELECT 1 AS queued FROM items WHERE review_member = ? LIMIT 1', QUEUED) !== undefined) {
     setPart(tx, 0);
-    return {};
+    return ok({});
   }
   tx.run('DELETE FROM cursors WHERE name = ?', REVIEW_PART_CURSOR);
-  return { lastReviewMs: nowMs, reviewDue: false, reviewNew: 0 };
+  return ok({ lastReviewMs: nowMs, reviewDue: false, reviewNew: 0 });
 }
