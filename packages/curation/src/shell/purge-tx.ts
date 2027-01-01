@@ -10,7 +10,7 @@ import { deadlineIn, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline, WriteTx } from './db.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { damaged, flag, text } from './rows.js';
-import { guardedWrite, purgeWrite, readIdentity, settleDebt, writeOp } from './store.js';
+import { clearReviewClockIfEmpty, guardedWrite, purgeWrite, readIdentity, settleDebt, writeOp } from './store.js';
 import type { StoreIdentity, WriteGuard } from './store.js';
 
 /** What the purge and the debt steps need from their caller. */
@@ -252,6 +252,7 @@ export function purgeCopies(
     notices += noted.value;
     items += had ? 1 : 0;
   }
+  if (items > 0) clearReviewClockIfEmpty(tx);
   const history = removeCopies(tx, 'history', 'history_sources', scope.sessions, ids.value);
   if (!history.ok) return history;
   const graveyard = removeCopies(tx, 'graveyard', 'graveyard_sources', scope.sessions, ids.value);

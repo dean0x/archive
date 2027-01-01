@@ -87,6 +87,15 @@ it.each([false, true])('purges a patch and its text copies with a gone source (b
   expect(copies()).toEqual([]);
 });
 
+it('clears the review clock when the last active note is purged', () => {
+  const env = fixture();
+  rawDb(env, db => db.prepare('UPDATE budgets SET review_clock_ms = ?').run(T0));
+
+  good(purgeItems(env.store, { archive, stages: noStages, now: () => T0 + 40, busyMs: 2_000 }, [original]));
+
+  expect(good(store.readSnapshot(env.store, { deadline: LIMIT })).budgets.reviewClockMs).toBeNull();
+});
+
 it('keeps a retired proposal in the chain when a newer one takes its place', () => {
   const env = fixture();
   good(reply(env, [supersede], 'aaaaaa'));

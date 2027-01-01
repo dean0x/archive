@@ -53,12 +53,14 @@ it('activates a wish from one typed message after one extract and one check at l
 
   expect(await rig.go()).toMatchObject({ mode: 'extract' });
   expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
+  expect(rig.snapshot().budgets.reviewClockMs).toBeNull();
   rig.advance(pace - 1);
   await rig.go();
   expect(rig.requests).toHaveLength(1);
   rig.advance(1);
   expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'check' });
   expect(notes(rig)).toMatchObject([{ state: 'active', look: 'kept' }]);
+  expect(rig.snapshot().budgets.reviewClockMs).toBe(rig.time.now);
   expect(attempts(rig)).toEqual([]);
 });
 

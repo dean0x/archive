@@ -873,6 +873,11 @@ function pruneGraveyard(tx: WriteTx): void {
   tx.run(`DELETE FROM graveyard WHERE id NOT IN (${NEWEST_GRAVES})`, MAX_GRAVEYARD_ROWS);
 }
 
+export function clearReviewClockIfEmpty(tx: WriteTx): void {
+  tx.run(`UPDATE budgets SET review_clock_ms = NULL WHERE id = 1 AND review_clock_ms IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM items WHERE state = 'active')`);
+}
+
 function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   const writes = plan.items ?? [];
   for (const write of writes) {
@@ -886,7 +891,13 @@ function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   // Check the caps against the rows in this transaction.
   const counts = readCounts(tx);
   if (!counts.ok) return counts;
-  return withinCaps(counts.value) ? ok(undefined) : curationErr('CURATION_LIMIT');
+  if (!withinCaps(counts.value)) return curationErr('CURATION_LIMIT');
+  if (ITEM_TYPES.some(type => counts.value.active[type] > 0)) {
+    tx.run('UPDATE budgets SET review_clock_ms = ? WHERE id = 1 AND review_clock_ms IS NULL', plan.nowMs);
+  } else {
+    clearReviewClockIfEmpty(tx);
+  }
+  return ok(undefined);
 }
 
 function applyFeedback(tx: WriteTx, plan: CommitPlan): ShellResult<void> {

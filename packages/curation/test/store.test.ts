@@ -1161,6 +1161,10 @@ describe('applyUserMutation', () => {
     good(run(env, 'accept'));
 
     expect(rows(env, 'SELECT active_since_ms FROM items')).toEqual([{ active_since_ms: T0 + 20 }]);
+    expect(good(readSnapshot(env.store, { deadline: limit })).budgets.reviewClockMs).toBe(T0 + 20);
+
+    good(run(env, 'retire'));
+    expect(good(readSnapshot(env.store, { deadline: limit })).budgets.reviewClockMs).toBeNull();
   });
 
   it('changes nothing and records no operation when the pin state already matches', () => {
