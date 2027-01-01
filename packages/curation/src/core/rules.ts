@@ -80,8 +80,6 @@ export const MAX_ACTIVE = 40;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
-/** The places that a pack of class 2 or 3 may fill. The rest stays for class 1. */
-export const MAX_WEAK_CANDIDATES = 25;
 export const MAX_WEAK_SOURCE_SESSIONS = 10;
 // Retention bounds of the store: versions per item, buried items, queued feedback rows, operation records
 // and the durable keys of sent signals.
@@ -291,9 +289,8 @@ function createItem(
   const sources = extendSources(copied, evidence);
   if (!sources.ok) return sources;
   const { nowMs, sessions, counts } = context;
-  const places = isWeakPack(evidence) ? MAX_WEAK_CANDIDATES : MAX_CANDIDATES;
-  if (counts.candidates >= places) return curationErr('CURATION_CANDIDATE_FULL');
-  const ready = original !== null || hasSupport(fields.type, sources.value, [], evidence, sessions);
+  if (counts.candidates >= MAX_CANDIDATES) return curationErr('CURATION_CANDIDATE_FULL');
+  const ready = hasSupport(fields.type, sources.value, copySources ? context.links : [], evidence, sessions);
   return ok({ id, fields: { ...fields }, sources: sources.value, state: 'candidate', pinned: false,
     createdAtMs: nowMs, activeSinceMs: null, look: ready ? 'ready' : 'none', replaces: original?.id ?? null });
 }

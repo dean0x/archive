@@ -126,6 +126,16 @@ describe('the stored rows that a commit reads', () => {
     expect(facts).toMatchObject({ ok: true });
   });
 
+  it('reads the stored typed evidence of a wish that waits', async () => {
+    const id = session(4, 1);
+    const { archive } = archiveOf(new Map([[id, CLAUDE]]));
+    const facts = await readReplyFacts(fixtureProjectRef(), archive, new Map([[ITEM, linksTo(id, 1)]]), [], {
+      mode: 'extract', deltas: [change('reinforce')], waitingWishes: new Set([ITEM]),
+    });
+
+    expect(facts.ok && facts.value.links.get(ITEM)?.[0]?.facts).toMatchObject({ trust: 1, mark: 'typed' });
+  });
+
   it('reads a row of class 2 for a reinforce', async () => {
     const other = session(8, 1);
     const { archive, reads } = archiveOf(new Map([[other, CODEX]]));

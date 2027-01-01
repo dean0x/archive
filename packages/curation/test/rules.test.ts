@@ -134,12 +134,14 @@ describe('item transitions and evidence', () => {
     },
   );
 
-  test.each([changes[1], changes[2]])('$kind leaves the active note and proposes a ready replacement', delta => {
-    const original = item('active');
-    expect(apply(delta, original)).toMatchObject({
-      ok: true, value: { item: original, replacement: { id: newItemId, state: 'candidate', look: 'ready', replaces: id } },
-    });
-  });
+  test.each([[changes[1], 'ready'], [changes[2], 'none']] as const)(
+    '$kind leaves the active note and sets the look of its candidate to %s', (delta, look) => {
+      const original = item('active');
+      expect(apply(delta, original)).toMatchObject({
+        ok: true, value: { item: original, replacement: { id: newItemId, state: 'candidate', look, replaces: id } },
+      });
+    },
+  );
 });
 
 describe('item caps', () => {
@@ -523,7 +525,7 @@ describe('the places that a weak pack may take', () => {
 
   test.each([
     ['class 1', typed, 24, true], ['class 1', typed, 25, true], ['class 1', typed, 49, true], ['class 1', typed, 50, false],
-    ['class 2', weak, 24, true], ['class 2', weak, 25, false], ['class 2', weak, 50, false],
+    ['class 2', weak, 24, true], ['class 2', weak, 25, true], ['class 2', weak, 50, false],
   ] as const)('%s adds a candidate at %#', (_, sent, count, fits) => {
     expect(apply(addOf(1), null, sent, candidates(count), { sessions })).toMatchObject(
       fits ? { ok: true } : error('CURATION_CANDIDATE_FULL'),

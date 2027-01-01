@@ -1166,6 +1166,7 @@ describe('applyUserMutation', () => {
   it('changes nothing and records no operation when the pin state already matches', () => {
     const env = setup();
     seed(env, [{ slug: 'les-a', state: 'active', pinned: true, sources: [[SESSION_A, false]] }]);
+    raw(env, db => db.prepare("UPDATE items SET look = 'kept' WHERE id = ?").run(itemId('les-a')));
     const before = dump(env);
 
     expect(good(run(env, 'pin'))).toMatchObject({ changed: false, revision: 0 });
@@ -1607,7 +1608,7 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
 
 it('writes and reads the new fields without changes from a patch that omits them', () => {
   const env = setup();
-  good(commit(env, { items: [put('old')] }));
+  good(commit(env, { items: [put('old', { state: 'active', activeSinceMs: T0 })] }));
   const move = { sessionId: sid(1), scanSeq: 2, deliverSeq: 1, userEvents: 1 };
   good(commit(env, {
     items: [{ ...put('new'), kind: 'put', item: ruleItem('new'), look: 'ready', replaces: itemId('old') }],

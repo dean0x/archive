@@ -45,7 +45,7 @@ The first run reads only the ten newest sessions in the archive, by their start 
 | Candidate that never becomes active | Retired after 60 days |
 | Active note with no use | Retired after 90 days |
 
-If the active list is full, a note can wait as a candidate. If the candidate list is full, the curator leaves out a note that needs a place. A note that two of its sessions contradict is retired. The curator never retires a pinned active note.
+A new note starts as a candidate. When the list has 50 candidates, the curator makes room by moving one to the graveyard. It selects by weakest best source, then by earliest date. A weak pack cannot displace a candidate with a class 1 source. The curator does not displace a pinned candidate. A note that two of its sessions contradict is retired. The curator never retires a pinned active note.
 
 The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
 
@@ -65,16 +65,15 @@ Only a proven mark makes a message `typed`. Only class 1 has one, so no Codex pr
 
 A message is strong if it is `typed`, or if it is a message to an agent of class 2. In Codex, the first message of a session is not strong, and no message of `codex exec` is. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. So a message that a script sends to them counts as yours. A message from `archive add` is never strong.
 
-A note becomes active in one of two ways:
+A supported candidate is ready for approval. A wish needs one `typed` message or strong messages from two sources. The other kinds have two ways to get support:
 
 - One change cites strong messages from two sources.
-- One change cites a `typed` message, and the note has two sources. Each one is a session of Claude Code or has a strong message.
+- One change cites a `typed` message, and the note has two sources. Each source is a session of Claude Code or has a strong message.
 
-So a note from agents of class 2 becomes active only if one change cites strong messages of two sources. To change an active note, a change cites a `typed` message, or strong messages of two sources. A source is one session, and copies of a session count as one.
+A source is one session. Copies of a session count as one. A change to an active note needs a `typed` message or strong messages from two sources. A patch or replacement leaves the old note active until the new note passes approval. Use `accept` to approve a candidate. Use `restore` to bring back a note and take its replacement out of the active list.
 
 One call holds sessions of one class only, and class 1 goes first. Classes 2 and 3 have more limits:
 
-- They add a new candidate only while there are fewer than 25 candidates.
 - They add no source to a note that has 10 sources.
 - If the project has sessions of Claude Code, their calls leave 5 of the 10 calls and the tokens of one full call free.
 

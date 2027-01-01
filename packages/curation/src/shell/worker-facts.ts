@@ -8,7 +8,7 @@ import { replacementIsOlder } from '../core/rules.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
-import type { OriginFacts } from '../core/session-entries.js';
+import type { OriginFacts, TrustClass } from '../core/session-entries.js';
 import type { ArchivePort } from './ports.js';
 import type { ReplacementAge, ReplacementSources, StoredItem, StoredLink } from './store.js';
 
@@ -137,28 +137,29 @@ async function liveSessions(p: ProjectRef, archive: FactsArchive, ids: readonly 
 export interface JudgedReply {
   readonly mode: RunMode;
   readonly deltas: readonly CuratorDelta[];
+  readonly waitingWishes?: ReadonlySet<ItemId>;
 }
 
 /** What the rules ask of the stored rows of a note: its time, or only its support. */
-type RowUse = 'time' | 'support';
+type RowUse = 'time' | 'support' | 'wish';
 
 /**
  * The use of the rows of each named note. A change of the text of a note and a contradiction ask for its time, and a
  * `reinforce` for its support. A review asks no rule for a fact of a stored row.
  */
-function rowUses({ mode, deltas }: JudgedReply): ReadonlyMap<ItemId, RowUse> {
+function rowUses({ mode, deltas, waitingWishes }: JudgedReply): ReadonlyMap<ItemId, RowUse> {
   const uses = new Map<ItemId, RowUse>();
   if (mode === 'review') return uses;
   for (const delta of deltas) {
     if (delta.kind === 'add' || delta.kind === 'applied') continue;
     if (delta.kind !== 'reinforce') uses.set(delta.itemId, 'time');
-    else if (!uses.has(delta.itemId)) uses.set(delta.itemId, 'support');
+    else if (!uses.has(delta.itemId)) uses.set(delta.itemId, waitingWishes?.has(delta.itemId) ? 'wish' : 'support');
   }
   return uses;
 }
 
-/** A row of class 1 supports with no read, and a row of class 3 says nothing that a rule asks for. */
-const needsRead = (trust: OriginFacts['class'], use: RowUse): boolean => trust === 2 || (trust === 1 && use === 'time');
+/** Read class 1 rows for dates and for the typed message of a wish. Class 3 rows do not count. */
+const needsRead = (trust: OriginFacts['class'], use: RowUse): boolean => trust === 2 || (trust === 1 && use !== 'support');
 
 /**
  * The facts for the commit of one reply: the sessions of the stored sources of the named notes and the cited ones, and
@@ -223,4 +224,14 @@ export function readReplacementAge(
   }
   return ok({ revision, older: replacementIsOlder(dated.get(original.id) ?? [], dated.get(candidate.id) ?? [],
     original.contradictionSessions) });
+}
+
+/** The classes of the sources of a full waiting list. A source with no origin says nothing. */
+export function readWaitingTrust(
+  p: ProjectRef, archive: Pick<FactsArchive, 'sessionOrigins'>, sessions: readonly SessionId[],
+): ShellResult<ReadonlyMap<SessionId, TrustClass>> {
+  if (sessions.length > MAX_ASKED_SESSIONS) return curationErr('CURATION_LIMIT');
+  if (sessions.length === 0) return ok(new Map());
+  const origins = archive.sessionOrigins(p, sessions);
+  return origins.ok ? ok(new Map([...origins.value].map(([id, origin]) => [id, origin.class]))) : origins;
 }

@@ -8,11 +8,12 @@ import type { LinkFacts } from '../core/links.js';
 import { deriveSlug } from '../core/promote.js';
 import { MAX_REASONS, refusal } from '../core/refusal.js';
 import type { Check, Refusal, Refusals } from '../core/refusal.js';
-import { REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
+import { MAX_CANDIDATES, REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
 import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
 import { crossedReviewThreshold } from '../core/schedule.js';
 import { generateItemId, itemCountsByType, linkFactsOf } from '../core/schema.js';
 import type { CuratorDelta, ItemFields, ItemId } from '../core/schema.js';
+import type { TrustClass } from '../core/session-entries.js';
 import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite, StoredItem } from './store.js';
@@ -54,8 +55,10 @@ export interface DeltaPlanInput {
   /** What the archive says about the sources of the named notes and the cited sessions. */
   readonly facts: ReplyFacts;
   readonly nowMs: number;
-  /** Six lowercase letters or digits, the end of a new item id. */
+  /** Twelve lowercase letters or digits, the end of a new item id. */
   readonly suffix: () => string;
+  readonly waitingTrust?: ReadonlyMap<SessionId, TrustClass>;
+  readonly onFull?: (sessions: readonly SessionId[]) => void;
 }
 
 export interface DeltaPlan {
@@ -85,7 +88,8 @@ function newId(tx: ReadTx, known: ReadonlyMap<ItemId, RuleItem>, fields: ItemFie
   for (let attempt = 0; attempt < MAX_ID_ATTEMPTS; attempt += 1) {
     const id = generateItemId(base, suffix);
     if (!id.ok) return id;
-    if (!known.has(id.value) && tx.get('SELECT 1 AS taken FROM items WHERE id = ?', id.value) === undefined) return ok(id.value);
+    if (!known.has(id.value) && tx.get(`SELECT 1 AS taken WHERE EXISTS (SELECT 1 FROM items WHERE id = ?)
+      OR EXISTS (SELECT 1 FROM graveyard WHERE item_id = ?)`, id.value, id.value) === undefined) return ok(id.value);
   }
   return curationErr('CURATION_LIMIT');
 }
@@ -117,6 +121,23 @@ type Pass =
 interface LeftOut {
   readonly refused: ReadonlyMap<number, Refused>;
   readonly linked: ReadonlySet<number>;
+}
+
+function waitingClass(item: RuleItem, input: DeltaPlanInput): number {
+  const live = item.sources.filter(source => !source.gone);
+  return Math.min(3, ...live.map(({ sessionId }) =>
+    input.facts.sessions.get(sessionId)?.trust ?? input.waitingTrust?.get(sessionId) ?? 1));
+}
+
+function waitingVictim(known: ReadonlyMap<ItemId, RuleItem>, evidence: readonly BoundCitation[], input: DeltaPlanInput) {
+  const waiting = [...known.values()].filter(item => item.state === 'candidate' && !item.pinned);
+  if (input.waitingTrust === undefined) return { kind: 'need' as const,
+    sessions: [...new Set(waiting.flatMap(item => item.sources.filter(source => !source.gone).map(source => source.sessionId)))] };
+  const weak = evidence.some(cite => cite.trust !== 1);
+  const ordered = waiting.map(item => ({ item, trust: waitingClass(item, input) }))
+    .filter(({ trust }) => !weak || trust > 1)
+    .sort((a, b) => b.trust - a.trust || a.item.createdAtMs - b.item.createdAtMs);
+  return { kind: 'ranked' as const, item: ordered[0]?.item };
 }
 
 /** Apply the notes that stay, in order, from the live items of the start. Nothing is written here. */
@@ -152,14 +173,16 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       ? [...known.values()].find(item => item.state === 'candidate' && item.replaces === current?.id)
       : undefined;
     const counts = countsOf(known.values());
+    const priorFreesPlace = prior !== undefined && !prior.pinned;
+    const full = fields !== undefined && counts.candidates === MAX_CANDIDATES && !priorFreesPlace;
     if (fields !== undefined) {
       const made = newId(tx, known, fields, input.suffix);
       if (!made.ok) return made;
       newItemId = made.value;
     }
     const change = applyCuratorDelta(delta, current, {
-      mode: input.mode, batch: input.batch, counts: prior === undefined || prior.pinned
-        ? counts : { ...counts, candidates: counts.candidates - 1 }, nowMs: input.nowMs,
+      mode: input.mode, batch: input.batch, counts: priorFreesPlace || full
+        ? { ...counts, candidates: counts.candidates - 1 } : counts, nowMs: input.nowMs,
       sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
       contradicting: current === null ? [] : contradicting.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
@@ -168,6 +191,21 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       const { code } = change.error;
       if (!isRuleCode(code)) return change;
       return ok({ kind: 'refused', index, code, reason: refusalsIn(change)?.reasons[0] ?? RULE_REASONS[code] });
+    }
+    if (prior?.pinned && change.value.replacement !== undefined) {
+      return ok({ kind: 'refused', index, code: 'CURATION_PINNED', reason: RULE_REASONS.CURATION_PINNED });
+    }
+    if (full) {
+      const victim = waitingVictim(known, change.value.evidence, input);
+      if (victim.kind === 'need' && input.onFull !== undefined) {
+        input.onFull(victim.sessions);
+        return curationErr('CURATION_CANDIDATE_FULL');
+      }
+      if (victim.kind !== 'ranked' || victim.item === undefined) {
+        return ok({ kind: 'refused', index, code: 'CURATION_CANDIDATE_FULL', reason: RULE_REASONS.CURATION_CANDIDATE_FULL });
+      }
+      known.set(victim.item.id, { ...victim.item, state: 'retired' });
+      items.push({ kind: 'bury', itemId: victim.item.id, reason: 'The waiting list is full.' });
     }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
     const added = delta.kind === 'contradicted' ? [] : linksOf(change.value.evidence);
@@ -178,7 +216,6 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       items.push({ kind: 'put', item, evidence });
       ops.push(opOf(input.mode, delta, item.id, current, item));
     } else {
-      if (prior?.pinned) return ok({ kind: 'refused', index, code: 'CURATION_PINNED', reason: RULE_REASONS.CURATION_PINNED });
       if (prior !== undefined) {
         const retired = { ...prior, state: 'retired' as const, replaces: null };
         known.set(prior.id, retired);

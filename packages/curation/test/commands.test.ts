@@ -676,7 +676,7 @@ describe('the item mutation commands', () => {
 
   it('changes nothing and records no operation when a pin already holds or an unpin has nothing to do', () => {
     const env = setup();
-    commit(env, { items: [put('alpha', 'lesson', [1], { pinned: true }), put('beta', 'lesson', [2])] });
+    commit(env, { items: [put('alpha', 'lesson', [1], { pinned: true, look: 'kept' }), put('beta', 'lesson', [2])] });
     const revision = revisionOf(env);
     const before = readFileSync(env.dbPath);
 

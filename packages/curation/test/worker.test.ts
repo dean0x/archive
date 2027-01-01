@@ -13,7 +13,7 @@ import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
 import { curatorNotice } from '../src/shell/call-history.js';
-import { pinCommand } from '../src/shell/commands.js';
+import { acceptCommand, pinCommand } from '../src/shell/commands.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { doctor } from '../src/shell/doctor.js';
 import { runCommand } from '../src/shell/cli.js';
@@ -81,7 +81,12 @@ async function withLesson(rig: Rig): Promise<{ readonly ids: readonly SessionId[
   await rig.go();
   const [item] = rig.snapshot().items;
   if (item === undefined) throw new Error('The first run stored no item');
+  approve(rig, item.id);
   return { ids, itemId: item.id };
+}
+
+function approve(rig: Rig, id: ItemId): void {
+  good(acceptCommand.run(rig.project.project, { itemId: id }, { now: () => rig.time.now }));
 }
 
 function seedDevflow(root: string, text: string): string {
@@ -1384,7 +1389,7 @@ describe('AC-20 the known lessons are found and the one-off noise stays out of t
     }
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
-      state: entry.expect.result === 'lesson' ? 'active' : 'candidate',
+      state: 'candidate', look: entry.expect.result === 'lesson' ? 'ready' : 'none',
       fields: { type: entry.expect.type, title: entry.reply[0]?.fields.title },
     });
   });
@@ -1450,7 +1455,7 @@ describe('TP-84 each item, session and signal kind has one durable key across th
     expect(sink.calls).toHaveLength(2);
     expect(countOf(rig, 'signal_keys')).toBe(2);
     expect(countOf(rig, 'outbox')).toBe(0);
-    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['add', 'applied', 'contradicted', 'applied']);
+    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['add', 'accept', 'applied', 'contradicted', 'applied']);
   });
 });
 
@@ -1573,9 +1578,9 @@ describe('the commit of a model reply', () => {
 
     expect(outcome).toMatchObject({ status: 'committed', mode: 'extract', deltas: 1 });
     const [item] = rig.snapshot().items;
-    expect(item).toMatchObject({ state: 'active', fields: { type: 'lesson', title: 'Use the real store' } });
+    expect(item).toMatchObject({ state: 'candidate', look: 'ready', fields: { type: 'lesson', title: 'Use the real store' } });
     expect(item?.id).toMatch(/^use-the-real-store-[a-z0-9]{12}$/);
-    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'active' }]);
+    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'candidate' }]);
     expect(rows(rig, 'SELECT session_id, seq FROM item_sources ORDER BY session_id')).toEqual([
       { session_id: ids[0], seq: 1 }, { session_id: ids[1], seq: 2 },
     ]);
@@ -1605,7 +1610,7 @@ describe('the commit of a model reply', () => {
     expect(rig.snapshot().items.find(item => item.fields.title === 'Wait for space')?.state).toBe('candidate');
   });
 
-  it.each(['add', 'supersede'] as const)('skips a full candidate %s and commits the rest of the reply', async kind => {
+  it.each(['add', 'supersede'] as const)('makes room for a full-list %s and the rest of the reply', async kind => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const original = put('original', 'lesson', 'Keep the original.');
@@ -1614,7 +1619,7 @@ describe('the commit of a model reply', () => {
         { state: 'candidate', activeSinceMs: null }))],
       budget: { maintenanceMs: T0, lastReviewMs: T0 },
     });
-    const skipped = addLesson([cite(ids[1]!, 1)], 'No candidate place');
+    const skipped = addLesson([cite(ids[1]!, 1)], 'Another new note');
     if (skipped.kind !== 'add') throw new Error('The helper makes an add delta');
     rig.script(answer(() => [
       kind === 'add' ? skipped : { ...skipped, kind, itemId: itemId('original') },
@@ -1623,21 +1628,23 @@ describe('the commit of a model reply', () => {
 
     expect(await rig.go()).toMatchObject({ status: 'committed', reason: 'committed' });
     const { items } = rig.snapshot();
-    expect(items).toHaveLength(52);
+    expect(items).toHaveLength(51);
     expect(items.find(item => item.id === itemId('original'))).toMatchObject({
       state: 'active', sources: [{ sessionId: ids[0], gone: false }],
     });
-    expect(items.find(item => item.fields.title === 'No candidate place')).toBeUndefined();
-    expect(items.find(item => item.fields.title === 'Still store this')?.state).toBe('active');
-    expect(rows(rig, 'SELECT op, item_id, to_state FROM ops ORDER BY id')).toEqual([
-      { op: 'candidate-full', item_id: null, to_state: null },
-      { op: 'add', item_id: expect.any(String), to_state: 'active' },
+    expect(items.find(item => item.fields.title === 'Another new note')?.state).toBe('candidate');
+    expect(items.find(item => item.fields.title === 'Still store this')).toMatchObject({ state: 'candidate', look: 'ready' });
+    expect(rows(rig, 'SELECT reason FROM graveyard ORDER BY id')).toEqual([
+      { reason: 'The waiting list is full.' }, { reason: 'The waiting list is full.' },
+    ]);
+    expect(rows(rig, 'SELECT op, to_state FROM ops ORDER BY id')).toEqual([
+      { op: kind, to_state: 'candidate' }, { op: 'add', to_state: 'candidate' },
     ]);
     expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
     expect(failureOf(rig).count).toBe(0);
   });
 
-  it('supersedes an active item with a replacement and records one op', async () => {
+  it('keeps the active item while a replacement waits and records one op', async () => {
     const rig = createRig();
     const { ids, itemId } = await withLesson(rig);
     for (const id of ids) rig.writer.capture(id, ['A new rule.', 'Another new rule.', 'A third new rule.']);
@@ -1649,9 +1656,15 @@ describe('the commit of a model reply', () => {
     await rig.go();
 
     const byState = Object.fromEntries(rig.snapshot().items.map(item => [item.state, item.fields.title]));
-    expect(byState).toEqual({ deprecated: expect.any(String), active: 'A better rule' });
+    expect(byState).toEqual({ active: expect.any(String), candidate: 'A better rule' });
     expect(rows(rig, 'SELECT op, from_state, to_state FROM ops ORDER BY id').at(-1))
-      .toEqual({ op: 'supersede', from_state: 'active', to_state: 'deprecated' });
+      .toEqual({ op: 'supersede', from_state: null, to_state: 'candidate' });
+    const ready = rig.snapshot().items.find(note => note.replaces === itemId);
+    expect(ready).toMatchObject({ look: 'ready' });
+
+    if (ready !== undefined) approve(rig, ready.id);
+
+    expect(rig.snapshot().items.filter(note => note.state === 'active').map(note => note.id)).toEqual([ready?.id]);
   });
 
   it('leaves out a note that the spawn step refuses, commits the others and logs the check', async () => {
@@ -1693,14 +1706,17 @@ describe('the commit of a model reply', () => {
     expect(failureOf(rig).count).toBe(1);
   });
 
-  it('writes the index file after a commit that changed items', async () => {
+  it('refreshes the index without a new candidate', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
-    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Show me in the index')]));
+    storeWrites(rig, { items: [put('existing', 'lesson', 'An active line.')], budget: { lastReviewMs: T0 } });
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for approval')]));
 
     await rig.go();
 
-    expect(readFileSync(join(rig.project.curationDir, INDEX_FILE), 'utf8')).toContain('Show me in the index');
+    const index = readFileSync(join(rig.project.curationDir, INDEX_FILE), 'utf8');
+    expect(index).toContain('An active line.');
+    expect(index).not.toContain('Wait for approval');
   });
 
   it('keeps the commit and logs a code when the index file cannot be written', async () => {
@@ -1726,6 +1742,10 @@ describe('the commit of a model reply', () => {
     rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
 
     await rig.go();
+    const ready = rig.snapshot().items.find(item => item.look === 'ready');
+    expect(ready).toBeDefined();
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+    if (ready !== undefined) approve(rig, ready.id);
 
     expect(rig.snapshot().budgets.reviewDue).toBe(true);
   });
@@ -1758,8 +1778,8 @@ describe('a note that the commit step refuses', () => {
     if (added.kind !== 'add') throw new Error('The helper makes an add delta');
     return { kind: 'supersede', itemId: itemId(slug), citations: added.citations, fields: added.fields };
   };
-  const candidates = (count: number): ItemWrite[] => Array.from({ length: count }, (_, index) =>
-    put(`pending${index}`, 'lesson', `Line ${index}.`, { state: 'candidate', activeSinceMs: null }));
+  const candidates = (count: number, pinned = false): ItemWrite[] => Array.from({ length: count }, (_, index) =>
+    put(`pending${index}`, 'lesson', `Line ${index}.`, { state: 'candidate', activeSinceMs: null, pinned }));
   const active = (slug: string, over: Parameters<typeof put>[3] = {}): ItemWrite => put(slug, 'lesson', `Keep ${slug}.`, over);
 
   /** An item with 20 source sessions. It has room for the first session of the rig, but not for the second. */
@@ -1784,10 +1804,9 @@ describe('a note that the commit step refuses', () => {
       ids => applied(itemId('waiting'), [cite(ids[0]!, 1)])],
     ['CURATION_PINNED', 'rule-pinned', () => [active('fixed', { pinned: true })], ids => retire('fixed', ids)],
     ['CURATION_LIMIT', 'rule-limit', () => [wide()], ids => applied(itemId('wide'), [cite(ids[1]!, 1)])],
-    ['CURATION_CANDIDATE_FULL', 'rule-full', () => candidates(50), ids => oneSession(ids, 'No candidate place')],
   ];
 
-  it.each(CASES)('saves the good note beside a note with %s and logs %s', async (code, check, items, note) => {
+  it.each(CASES)('saves the good note beside a note with %s and logs %s', async (_code, check, items, note) => {
     const { rig, ids } = rigWith(items());
     const before = itemRows(rig);
     rig.script(answer(() => [note(ids), kept(ids)]));
@@ -1797,7 +1816,7 @@ describe('a note that the commit step refuses', () => {
     const after = itemRows(rig);
     expect(after).toHaveLength(before.length + 1);
     expect(after.filter(row => !row.startsWith('keep-this-one-')).join()).toBe(before.join());
-    expect(opNames(rig)).toEqual(code === 'CURATION_CANDIDATE_FULL' ? ['candidate-full', 'add'] : ['add']);
+    expect(opNames(rig)).toEqual(['add']);
     expect(callLog(rig)).toEqual([commitLine(1, check)]);
     expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
     expect(failureOf(rig).count).toBe(0);
@@ -1839,20 +1858,15 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(2, 'rule-evidence', 'note-linked')]);
   });
 
-  it('saves a merge beside an add that finds no candidate place', async () => {
-    const { rig, ids } = rigWith([...candidates(50), active('first'), active('other')]);
-    const merge = kept(ids);
-    if (merge.kind !== 'add') throw new Error('The helper makes an add delta');
-    rig.script(answer(() => [
-      { kind: 'supersede', itemId: itemId('first'), citations: merge.citations, fields: merge.fields },
-      retire('other', ids), oneSession(ids, 'No candidate place'),
-    ]));
+  it('leaves out a linked merge when the full list has no place for its replacement', async () => {
+    const { rig, ids } = rigWith([...candidates(50, true), active('first'), active('other')]);
+    rig.script(answer(() => [replace('first', ids), retire('other', ids)]));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
 
-    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['deprecated', 'retired']);
-    expect(rows(rig, "SELECT state FROM items WHERE title = 'Keep this one'")).toEqual([{ state: 'active' }]);
-    expect(callLog(rig)).toEqual([commitLine(1, 'rule-full')]);
+    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['active', 'active']);
+    expect(countOf(rig, 'graveyard')).toBe(0);
+    expect(callLog(rig)).toEqual([commitLine(2, 'rule-full', 'note-linked')]);
   });
 
   it('plans again from the start, so a note fits the candidate place of a note that was left out', async () => {
@@ -1874,7 +1888,7 @@ describe('a note that the commit step refuses', () => {
   const ALL_REFUSED: readonly Refused[] = [
     ['with the code of the first note', 'CURATION_PINNED', ['rule-pinned', 'rule-evidence'], () => [active('fixed', { pinned: true })],
       ids => [retire('fixed', ids), unsent(ids)]],
-    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', ['rule-full', 'rule-evidence'], () => candidates(50),
+    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', ['rule-full', 'rule-evidence'], () => candidates(50, true),
       ids => [oneSession(ids, 'No candidate place'), unsent(ids)]],
   ];
 
@@ -1950,7 +1964,7 @@ describe('a note that the commit step refuses', () => {
   });
 
   it('commits and logs when every note only needed a candidate place', async () => {
-    const { rig, ids } = rigWith(candidates(50));
+    const { rig, ids } = rigWith(candidates(50, true));
     rig.script(answer(() => [oneSession(ids, 'No place one'), oneSession(ids, 'No place two')]));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
@@ -2188,7 +2202,10 @@ describe('AC-19 the review run', () => {
     for (const title of ['Title alpha', 'Title beta', 'Title gamma']) expect(rig.requests[0]?.batch.stdin).toContain(title);
     expect(rig.requests[0]?.batch.batch.has(`${sessionOne}#1`)).toBe(true);
     expect(rig.tap.calls.resolveCitation).toBe(3);
-    expect(rig.snapshot().items.find(item => item.id === itemId('alpha'))?.fields.line).toBe('A better alpha line.');
+    expect(rig.snapshot().items.find(item => item.id === itemId('alpha'))?.fields.line).toBe('Alpha line.');
+    expect(rig.snapshot().items.find(item => item.replaces === itemId('alpha'))).toMatchObject({
+      state: 'candidate', look: 'none', fields: { line: 'A better alpha line.' },
+    });
     expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['review-patch']);
     expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: T0, reviewDue: false });
     expect(deliveryCursor(rig) ?? 0).toBe(0);
@@ -2909,7 +2926,9 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     otherSession(rig, agentId(2), texts('Second', 2));
     rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
     await rig.go();
-    expect(rig.snapshot().items.map(item => item.state)).toEqual(['active']);
+    const [ready] = rig.snapshot().items;
+    expect(ready).toMatchObject({ state: 'candidate', look: 'ready' });
+    if (ready !== undefined) approve(rig, ready.id);
     rig.advance(7 * DAY);
     rig.writer.capture(sessionId(1), texts('Mine', 5));
 
@@ -2987,9 +3006,9 @@ describe('what can support or change a note', () => {
   });
 
   it.each([
-    ['becomes active over two runs', {}, 'active'],
-    ['stays a candidate over two runs when the two sessions are copies', SAME_NATIVE, 'candidate'],
-  ] as const)('a note of class 2 %s', async (_, facts, state) => {
+    ['becomes ready over two runs', {}, 'ready'],
+    ['has no support over two runs when the two sessions are copies', SAME_NATIVE, 'none'],
+  ] as const)('a note of class 2 %s', async (_, facts, look) => {
     const rig = createRig();
     otherSession(rig, agentId(1), texts('One', 5), facts);
     rig.script(answer(() => [addLesson([cite(agentId(1), 1)], 'Shared')]));
@@ -3006,15 +3025,15 @@ describe('what can support or change a note', () => {
     await runLater(rig);
 
     expect(rig.requests).toHaveLength(2);
-    expect(rig.snapshot().items.map(item => item.state)).toEqual([state]);
+    expect(rig.snapshot().items).toMatchObject([{ state: 'candidate', look }]);
   });
 
   it.each([
-    ['of a session that is there', agentId(1), () => undefined, 'active'],
-    ['of another agent whose session was deleted', agentId(1), (rig: Rig) => { rig.writer.remove(agentId(1), 'forget'); }, 'candidate'],
-    ['of another agent whose side file is lost', agentId(1), (rig: Rig) => { rig.writer.loseSide(agentId(1)); }, 'candidate'],
-    ['of Claude Code whose session was deleted', sessionId(1), (rig: Rig) => { rig.writer.remove(sessionId(1), 'forget'); }, 'candidate'],
-  ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, state) => {
+    ['of a session that is there', agentId(1), () => undefined, 'ready'],
+    ['of another agent whose session was deleted', agentId(1), (rig: Rig) => { rig.writer.remove(agentId(1), 'forget'); }, 'none'],
+    ['of another agent whose side file is lost', agentId(1), (rig: Rig) => { rig.writer.loseSide(agentId(1)); }, 'none'],
+    ['of Claude Code whose session was deleted', sessionId(1), (rig: Rig) => { rig.writer.remove(sessionId(1), 'forget'); }, 'none'],
+  ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, look) => {
     const rig = createRig();
     await rig.go();
     rig.writer.capture(source, recentPrompts(rig, ['A recent rule.']));
@@ -3031,7 +3050,7 @@ describe('what can support or change a note', () => {
     await runLater(rig);
 
     expect(classes(rig)).toEqual([1]);
-    expect(stateOf(rig, 'kept')).toBe(state);
+    expect(rig.snapshot().items.find(note => note.id === itemId('kept'))).toMatchObject({ state: 'candidate', look });
   });
 
   it('gives the second change of one reply the source that the first one added', async () => {
@@ -3141,6 +3160,7 @@ describe('what can support or change a note', () => {
     rig.script(answer(request => [addLesson(userCitations(request, 6))]));
     await rig.go();
     const [note] = rig.snapshot().items;
+    if (note !== undefined) approve(rig, note.id);
     storeWrites(rig, { budget: { reviewDue: true } });
     rig.script(answer(() =>
       [{ kind: 'retire', itemId: note!.id, reason: 'Use another option.', citations: [cite(sessionId(1), 3)] }]));

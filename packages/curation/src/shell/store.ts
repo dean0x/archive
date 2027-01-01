@@ -11,6 +11,7 @@ import {
   MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, freeActivePlace, withinCaps,
 } from '../core/rules.js';
 import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
+import { crossedReviewThreshold } from '../core/schedule.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
@@ -1097,6 +1098,14 @@ function approvalWrites({ item, deprecated, reason }: Approval): readonly ItemWr
   return [...(deprecated ?? []).map(previous => ({ kind: 'put', item: previous } as const)), next];
 }
 
+function approvalBudget(before: ItemCounts, from: ItemState, { item, deprecated }: Approval): Partial<CommitPlan> {
+  if (item.state !== 'active' || from === 'active') return {};
+  const active = { ...before.active };
+  for (const old of deprecated ?? []) active[old.fields.type] -= 1;
+  active[item.fields.type] += 1;
+  return crossedReviewThreshold(before, { ...before, active }) ? { budget: { reviewDue: true } } : {};
+}
+
 export interface LookCommit {
   readonly itemId: ItemId;
   readonly verdict: LookVerdict;
@@ -1119,7 +1128,7 @@ export function commitLook(store: Store, request: LookCommit, deadline: StoreDea
     if (!replacement.ok) return replacement;
     const result = applyLook(item, verdict, counts.value, nowMs, replacement.value);
     if (!result.ok) return result;
-    return applyPlan(tx, identity, { nowMs, guard, items: approvalWrites(result.value),
+    return applyPlan(tx, identity, { nowMs, guard, items: approvalWrites(result.value), ...approvalBudget(counts.value, item.state, result.value),
       ops: [{ op: `look-${verdict.kind}`, itemId, fromState: item.state, toState: result.value.item.state }] });
   });
 }
@@ -1171,9 +1180,8 @@ function lastHistoryFields(tx: ReadTx, itemId: ItemId): ShellResult<ItemFields |
 }
 
 /**
- * A restore of a live item. A retired or deprecated item becomes active again. A candidate or an active item has
- * nothing to reactivate, so the restore puts back its last history version; the text that it replaces becomes
- * the newest history version, so a second restore undoes the first. An item with no history refuses.
+ * Restore the last history version of an active item or candidate. The current text goes into history.
+ * An item without history cannot restore its text.
  */
 function restoreLive(tx: ReadTx, item: StoredItem): ShellResult<RuleItem> {
   if (item.state !== 'candidate' && item.state !== 'active') return curationErr('CURATION_TRANSITION');
@@ -1283,6 +1291,7 @@ function restoreBuried(
   const planned = applyPlan(tx, identity, {
     nowMs: request.nowMs, guard: { generation: request.generation },
     items: [...approvalWrites(restored.value).slice(0, -1), { kind: 'put', item: restored.value.item, evidence }],
+    ...approvalBudget(counts, 'retired', restored.value),
     ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.item.state }],
   });
   if (!planned.ok) return planned;
@@ -1318,6 +1327,7 @@ export function userMutationIn(
   }
   const planned = applyPlan(tx, identity, {
     nowMs: request.nowMs, guard: { generation: request.generation }, items: approvalWrites({ ...changed.value, item: next }),
+    ...approvalBudget(counts.value, current.state, changed.value),
     ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.state }],
   });
   return planned.ok ? ok({ item: next, changed: true, revision: planned.value.revision }) : planned;

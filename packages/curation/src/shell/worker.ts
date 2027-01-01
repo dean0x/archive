@@ -45,7 +45,8 @@ import type {
   StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
-import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
+import type { TrustClass } from '../core/session-entries.js';
+import { maintenanceSources, readMaintenanceGroups, readReplyFacts, readWaitingTrust, storedEntry } from './worker-facts.js';
 import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
@@ -475,7 +476,9 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
 }
 
 /** The facts that the rules need for a reply. A reply with only signals of use needs none, so it takes no read. */
-async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]): Promise<ShellResult<ReplyFacts>> {
+async function factsForReply(
+  run: Run, job: Job, deltas: readonly CuratorDelta[], items: readonly StoredItem[],
+): Promise<ShellResult<ReplyFacts>> {
   const judged = deltas.filter(delta => delta.kind !== 'applied');
   if (judged.length === 0) return ok({ sessions: new Map(), links: new Map() });
   const named = [...new Set(judged.flatMap(delta => (delta.kind === 'add' ? [] : [delta.itemId])))];
@@ -484,7 +487,8 @@ async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]
   // A signal of use adds its sources too, so a later change of the reply must find their sessions.
   const cited = deltas.flatMap(delta => delta.citations
     .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
-  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
+  const waitingWishes = new Set(items.filter(item => item.fields.type === 'wish' && item.look === 'wait').map(item => item.id));
+  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas, waitingWishes });
 }
 
 /** `answered` says that the runner gave this reply, so its commit removes the reason why the lessons waited. */
@@ -493,7 +497,7 @@ async function commitReply(
 ): Promise<WorkerOutcome> {
   const { run } = held;
   // The archive is read before the write transaction. The revision guard keeps the sources as they are read.
-  const facts = await run.control.until(factsForReply(run, job, deltas));
+  const facts = await run.control.until(factsForReply(run, job, deltas, snapshot.items));
   const ended = run.control.reason();
   if (facts === undefined || ended !== undefined) return endedOutcome(ended);
   if (!facts.ok) return recordRunFailure(held, snapshot, facts.error.code, job);
@@ -501,28 +505,37 @@ async function commitReply(
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
   const review = job.mode === 'review';
   let refusals: Refusals = { leftOut: 0, reasons: [] };
-  const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
-    const planned = planDeltas(tx, {
-      mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
-    });
-    if (!planned.ok) return planned;
-    const work = held.charge?.work;
-    if (work !== undefined) {
-      for (const key of work.keys) {
-        const cleared = deleteAttempt(tx, work.mode, key);
-        if (!cleared.ok) return cleared;
+  let needed: readonly SessionId[] | undefined;
+  const commit = (waitingTrust?: ReadonlyMap<SessionId, TrustClass>) =>
+    commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
+      const planned = planDeltas(tx, {
+        mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
+        ...(waitingTrust === undefined ? { onFull: sessions => { needed = sessions; } } : { waitingTrust }),
+      });
+      if (!planned.ok) return planned;
+      const work = held.charge?.work;
+      if (work !== undefined) {
+        for (const key of work.keys) {
+          const cleared = deleteAttempt(tx, work.mode, key);
+          if (!cleared.ok) return cleared;
+        }
       }
-    }
-    const { items, signals, ops, reviewCrossed } = planned.value;
-    refusals = planned.value.refusals;
-    return ok<CommitPlan>({
-      nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
-      budget: {
-        failureCount: 0, failureKey: null, backoffUntilMs: 0,
-        ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),
-      },
+      const { items, signals, ops, reviewCrossed } = planned.value;
+      refusals = planned.value.refusals;
+      return ok<CommitPlan>({
+        nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
+        budget: {
+          failureCount: 0, failureKey: null, backoffUntilMs: 0,
+          ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),
+        },
+      });
     });
-  });
+  let committed = commit();
+  if (!committed.ok && needed !== undefined) {
+    const trust = readWaitingTrust(run.p, run.deps.archive, needed);
+    if (!trust.ok) return recordRunFailure(held, snapshot, trust.error.code, job);
+    committed = commit(trust.value);
+  }
   if (!committed.ok) {
     // Only a plan that left out every note names its reasons. A store error has none.
     const refusedAll = refusalsIn(committed);

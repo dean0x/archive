@@ -24,13 +24,16 @@ function fixture(): StoreEnv {
   return env;
 }
 
-function reply(env: StoreEnv, deltas: DeltaPlanInput['deltas'], suffix: string, session: SessionId = source) {
+function reply(env: StoreEnv, deltas: DeltaPlanInput['deltas'], suffix: string, session: SessionId = source,
+  options: Partial<Pick<DeltaPlanInput, 'waitingTrust' | 'onFull'>> & { readonly trust?: 1 | 2 | 3 } = {}) {
+  const { trust = 1, ...waiting } = options;
   const guard = { generation: 1 };
   return store.commitBuiltPlan(env.store, { deadline: LIMIT, guard }, tx => {
     const input: DeltaPlanInput = {
       mode: 'extract', deltas, nowMs: T0 + 20, suffix: () => suffix.repeat(2),
-      batch: new Map([[`${session}#1`, { kind: 'user', agent: 'main', trust: 1, mark: 'typed', atMs: T0 + 20 }]]),
-      facts: { sessions: new Map([[session, { group: session, claude: true, trust: 1 }]]), links: new Map() },
+      batch: new Map([[`${session}#1`, { kind: 'user', agent: 'main', trust, mark: 'typed', atMs: T0 + 20 }]]),
+      facts: { sessions: new Map([[session, { group: session, claude: trust === 1, trust }]]), links: new Map() },
+      ...waiting,
     };
     const planned = planDeltas(tx, input);
     return planned.ok ? { ok: true, value: { ...planned.value, guard, nowMs: input.nowMs } } : planned;
@@ -239,3 +242,58 @@ it('keeps at most one active note per chain across fixed orders of all chain ope
     }
   }
 }, 9_000);
+
+function fillWaiting(env: StoreEnv, withWeak: boolean) {
+  commitItems(env, Array.from({ length: 50 }, (_, index) => {
+    const session = sessionId(index + 10);
+    const tied = withWeak && index === 3;
+    const item = put(`waiting${index}`, 'wish', 'Use a marked box.', {
+      state: 'candidate', activeSinceMs: null, createdAtMs: T0 + index,
+      sources: [{ sessionId: session, gone: false }, ...(tied ? [{ sessionId: sessionId(10), gone: false }] : [])],
+    });
+    return { ...item, evidence: [{ sessionId: session, seq: 1 }, ...(tied ? [{ sessionId: sessionId(10), seq: 1 }] : [])] };
+  }));
+  return new Map(Array.from({ length: 50 }, (_, index) =>
+    [sessionId(index + 10), withWeak && index >= 2 && index <= 4 ? (index === 2 ? 2 : 3) : 1] as const));
+}
+
+it('buries the oldest note of the weakest best source when a full list gets an addition', () => {
+  const env = fixture();
+  const waitingTrust = fillWaiting(env, true);
+  const add = { kind: 'add', fields, citations: supersede.citations } as const;
+
+  expect(reply(env, [add], 'aaaaaa', source, { waitingTrust })).toMatchObject({ ok: true });
+
+  expect(notes(env).filter(note => note.state === 'candidate')).toHaveLength(50);
+  expect(rawDb(env, db => db.prepare('SELECT item_id, reason FROM graveyard').get())).toMatchObject({
+    item_id: itemId('waiting4'), reason: expect.stringMatching(/waiting list/),
+  });
+});
+
+it('refuses a weak addition when every note of a full list has a class 1 source', () => {
+  const env = fixture();
+  const waitingTrust = fillWaiting(env, false);
+  const add = { kind: 'add', fields, citations: supersede.citations } as const;
+
+  good(reply(env, [add], 'aaaaaa', source, { waitingTrust, trust: 2 }));
+
+  expect(notes(env).some(note => note.fields.title === fields.title)).toBe(false);
+  expect(rawDb(env, db => db.prepare('SELECT count(*) AS n FROM graveyard').get())?.n).toBe(0);
+});
+
+it('asks for archive classes only once a new note needs a full waiting list', () => {
+  const env = fixture();
+  const calls: Array<readonly SessionId[]> = [];
+  const onFull = (ids: readonly SessionId[]) => calls.push(ids);
+  const add = { kind: 'add', fields, citations: supersede.citations } as const;
+  good(reply(env, [add], 'aaaaaa', source, { onFull }));
+  expect(calls).toHaveLength(0);
+  const waiting = notes(env).find(note => note.state === 'candidate');
+  expect(waiting).toBeDefined();
+  if (waiting === undefined) return;
+  good(mutate(env, 'retire', waiting.id));
+  fillWaiting(env, false);
+
+  expect(reply(env, [add], 'bbbbbb', source, { onFull })).toMatchObject({ ok: false, error: { code: 'CURATION_CANDIDATE_FULL' } });
+  expect(calls[0]).toHaveLength(50);
+});
