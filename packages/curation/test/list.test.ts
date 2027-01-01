@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { runCommand } from '../src/shell/cli.js';
 import { closeStore, openStore } from '../src/shell/db.js';
@@ -114,14 +114,19 @@ it('lists the kept graves but not the note that a full graveyard drops', async (
   expect(result.stdout[0]?.includes(`Use tray number ${MAX_GRAVEYARD_ROWS}.`)).toBe(true);
 });
 
-it('upgrades a format 1 store and lists its note', async () => {
+it.each([
+  { flags: [], state: 'active' },
+  { flags: ['--waiting'], state: 'candidate' },
+  { flags: ['--removed'], state: 'retired' },
+])('lists $state notes from format 1 without a write', async ({ flags, state }) => {
   const rig = createRig({ format1: true });
   rig.raw(db => db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
-    VALUES (?, 'lesson', 'active', 'A box', 'Use a small box.', 'On a shelf.', 'Save space.', ?, ?)`)
-    .run(itemId('box'), rig.time.now, rig.time.now));
+    VALUES (?, 'lesson', ?, 'A box', 'Use a small box.', 'On a shelf.', 'Save space.', ?, ?)`)
+    .run(itemId('box'), state, rig.time.now, rig.time.now));
+  const before = readFileSync(rig.dbPath);
 
-  expect(await list(rig)).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining('Use a small box.')] });
-  expect(rig.raw(db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
+  expect(await list(rig, ...flags)).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining('Use a small box.')] });
+  expect(readFileSync(rig.dbPath).equals(before)).toBe(true);
 });
 
 it('lists notes while curation is off without changing the store', async () => {

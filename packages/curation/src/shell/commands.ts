@@ -186,7 +186,7 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
     const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
-    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'command');
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
     if (!report.ok) return report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
     // Read after the store is closed, so no read of these files lies inside its transaction.
     return ok(withFileFacts(p, report.value, deps.archive));
@@ -335,7 +335,7 @@ export const listCommand: CommandDescriptor<ListArgs, ListReport> = Object.freez
   parse: parseListArgs,
   run: (p: ProjectRef, args: ListArgs, options?: CommandOptions): ShellResult<ListReport> => {
     const deps = depsOf(options);
-    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'command');
+    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'read');
     if (!snapshot.ok) return snapshot.error.code === 'NOT_FOUND' ? ok(emptyList(args.part)) : snapshot;
     return ok(args.part === 'removed' ? removedReport(p, snapshot.value, deps.archive)
       : listReport(p, snapshot.value, deps.archive, args.part === 'waiting'));
@@ -393,7 +393,7 @@ export const showCommand: CommandDescriptor<ShowArgs, ShowReport> = Object.freez
   parse: parseShowArgs,
   run: (p: ProjectRef, args: ShowArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
-    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'command');
+    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'read');
     if (!read.ok) return read;
     if ('item' in read.value) return ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps)));
     const { id, fields, graveId, removedAtMs, reason, replaces, citations } = read.value;

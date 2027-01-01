@@ -9,6 +9,11 @@ The curator reads your past sessions in the background. It keeps a short list of
 | Trap | `pitfall` | A mistake to prevent, and what to do instead |
 | Way to work | `lesson` | A method that works in this project |
 
+`archive curation status`, `list`, `show`, and `archive doctor` read both store formats without a change.
+Session start and `archive notes` read notes from the index.
+The first write to an old store upgrades it to format 2.
+If DevFlow manages the project, run that write with `devflow archive …`, or end managed mode with `archive init --stand-alone`.
+
 ## What curation needs
 
 Claude Code writes the lessons, for all agents together. Without a Claude Code that is signed in, for example if you use only Codex, you get history and search, but no new lessons yet.

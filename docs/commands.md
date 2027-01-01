@@ -113,7 +113,10 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 ### From 0.3.x to 0.4.0
 
 - Update DevFlow and the `archive` command together on each machine that uses both.
+- `archive curation status`, `list`, `show`, and `archive doctor` read both store formats. They do not upgrade the store.
+- Session start and `archive notes` read notes from the index and do not upgrade the store.
 - The first run that can write the curation store changes it to format 2. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
+- For a DevFlow-managed project, use `devflow archive …` for a write that needs an upgrade. To end managed mode, use `archive init --stand-alone`.
 - If a lock or a running curator blocks the update, the worker or a later curation command can try again. Read commands can still show the old notes while the update waits.
 
 ### From 0.2.x to 0.3.0

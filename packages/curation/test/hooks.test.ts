@@ -13,6 +13,8 @@ import { archive } from '../src/shell/ports.js';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { closeAll, commitItems, openFixtureStore, put } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
+import { makeFormat1 } from './fixtures/schema-v1.js';
+
 import { hookFs } from './fixtures/fs-spy.js';
 import { LOADED_TEXT, T0, hookArchive as realArchive, makeRig as makeFixtureRig, setPublished, writeIndex } from './fixtures/hook-rig.js';
 import type { Outcome, Rig, RigOptions } from './fixtures/hook-rig.js';
@@ -781,4 +783,15 @@ describe('the start of the note job by the server of another agent', () => {
     expect(rig.launches).toEqual([]);
     expect(existsSync(hintPath(rig))).toBe(false);
   });
+});
+
+it('loads the index at session start without a store write', () => {
+  const project = createTestProject();
+  makeFormat1(project.curationDir, project.project.projectId);
+  const rig = ready(0, { project });
+  const path = join(project.curationDir, 'curation.db');
+  const before = readFileSync(path);
+
+  expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
+  expect(readFileSync(path).equals(before)).toBe(true);
 });

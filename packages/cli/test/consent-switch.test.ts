@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,8 @@ import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { makeFormat1 } from '../../curation/test/fixtures/schema-v1.js';
+
 import { appendSourceFile, inProcessRunner, jsonl, uuid } from '../../../tests/helpers/transcript.js';
 import { encodeFolderName } from '../../archive/src/capture/source-root.js';
 import { errorCodes, queue, runWorker, runWorkerOk, sourceFolderFor, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
@@ -345,4 +347,31 @@ it('waits for a live capture worker and leaves setup unchanged at the limit', as
   }
   expect(unwrap(lifecycle.installFingerprint(p.root))).toBe(fingerprint);
   expect(files.map(path => readFileSync(path, 'utf8'))).toEqual(contents);
+});
+
+async function managedFormat1() {
+  const env = managedEnv(p);
+  const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry, terminal: true };
+  expect(await runInit(context)).toMatchObject({ exitCode: 0 });
+  const dir = join(p.storeDir, NAMES.curationDir);
+  renameSync(dir, join(p.root, 'fixture-old-curation'));
+  makeFormat1(dir, p.projectId);
+  return { ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } };
+}
+
+it.each([{ args: [] }, { args: ['--purge'] }])('refuses uninstall $args before a change on a managed format 1 store', async ({ args }) => {
+  const context = await managedFormat1();
+  const before = snapshot(p.root);
+
+  const result = await runLifecycleCommand('uninstall', args, context);
+
+  expect.soft(result).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^CURATION_UPGRADE_MANAGED: /u)] });
+  expect(JSON.stringify(snapshot(p.root)) === JSON.stringify(before)).toBe(true);
+});
+
+it('ends managed mode with init --stand-alone on a format 1 store', async () => {
+  const context = await managedFormat1();
+
+  expect(await runLifecycleCommand('init', ['--stand-alone'], context)).toMatchObject({ exitCode: 0, stderr: [] });
+  expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).not.toHaveProperty('managed');
 });

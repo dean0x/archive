@@ -132,6 +132,11 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
   const p = project.value;
   const modules = await loadRegistrations(context.registry);
   if (!modules.ok) return failure(modules.error.code);
+  for (const registration of context.registry) {
+    const allowed = registration.checkUpgrade?.(p, context.env);
+    if (allowed?.ok === false) return failure(allowed.error.code);
+  }
+
   let recallNotes: readonly string[] = [];
   let machineNotes: readonly string[] = [];
   const removeRecall = (): Result<void> => {

@@ -8,7 +8,7 @@ import type { RunnerAgent } from '../core/runner-record.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { closeStore, createStore, withTx } from './db.js';
-import type { Store, StoreDeadline, WriteTx } from './db.js';
+import type { Store, StoreDeadline, UpgradeContext, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
 import { checkRecorded, locateProgram } from './executable.js';
@@ -28,6 +28,7 @@ import type { StoreIdentity } from './store.js';
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
 export interface InstallDeps extends SwitchEnv {
+  readonly upgrade?: UpgradeContext;
   readonly archive: Pick<ArchivePort,
     'guardPath' | 'projectFolders' | 'readAnchorSibling' | 'removeAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
   /** The search path and the consent file variable are read from it. */

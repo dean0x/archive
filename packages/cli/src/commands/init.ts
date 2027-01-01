@@ -140,7 +140,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
       curatorChanged = chosen.value;
     }
     for (const registration of context.registry) {
-      const installed = registration.install(project.value);
+      const installed = registration.install(project.value, { env, standAloneInit: standAlone });
       if (!installed.ok) return installed;
     }
     runnerNote = openRunnerNote(project.value);

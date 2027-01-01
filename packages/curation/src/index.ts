@@ -1,5 +1,5 @@
 import { err, ok } from '@internal/contract';
-import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import type { CuratorModel } from './core/model.js';
 import type { CliContext, CliResult } from './shell/cli.js';
 import { hookArchive } from './shell/hook-archive.js';
@@ -84,7 +84,8 @@ export async function loadCuration(): Promise<Result<void>> {
 /** Run a step of the loaded lifecycle. A call before the load, or after a failed load, is `INTERNAL`. */
 const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded === undefined ? err('INTERNAL') : run(loaded));
 
-export const install: Install = p => step(lifecycle => lifecycle.install(p));
+export const install: Lifecycle['install'] = (p, upgrade) => step(lifecycle => lifecycle.install(p, upgrade));
+export const checkUpgrade: Lifecycle['checkUpgrade'] = (p, env) => step(lifecycle => lifecycle.checkUpgrade(p, env));
 /** The line of `init` while no runner is set. A call before the load gives none. */
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
 /** The line of `init` about the runner that is set. A call before the load gives none. */

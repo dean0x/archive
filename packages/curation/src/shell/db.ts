@@ -1,4 +1,4 @@
-import { storePath } from '@internal/archive';
+import { isManagedProject, storePath } from '@internal/archive';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
@@ -56,7 +56,15 @@ export interface StoreDeadline {
 
 export type StoreArchive = Pick<ArchivePort, 'guardPath'>;
 
-export interface StoreOptions {
+export interface UpgradeContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly standAloneInit?: boolean;
+}
+
+const blocksUpgrade = (p: ProjectRef, context: UpgradeContext): boolean =>
+  isManagedProject(p) && context.standAloneInit !== true && (context.env ?? process.env)[NAMES.consentFileEnv] === undefined;
+
+export interface StoreOptions extends UpgradeContext {
   readonly deadline: StoreDeadline;
   readonly now?: () => number;
   /** The archive guard. Tests can script it; production uses the bound public export. */
@@ -327,6 +335,8 @@ function rebuildStore(db: DatabaseSync, nowMs: number): ShellResult<void> {
 }
 
 function upgradeStore(db: DatabaseSync, p: ProjectRef, options: StoreOptions): ShellResult<void> {
+  if (blocksUpgrade(p, options)) return err('CURATION_UPGRADE_MANAGED');
+
   let begun = false;
   try {
     const tables = expectedSchema(LEGACY_VERSION);
@@ -563,14 +573,14 @@ export function openStoreReadOnly(p: ProjectRef, options: StoreOptions): ShellRe
   return openExisting(p, options, 'read');
 }
 
-/** A person can read the old format if a reader or a live claim blocks the upgrade. */
-export function openStoreForReadCommand(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
-  const reader = openStoreReadOnly(p, options);
-  if (!reader.ok || reader.value.version === SCHEMA_VERSION) return reader;
-  const writer = openStore(p, options);
-  if (!writer.ok && (writer.error.code === 'LOCK_BUSY' || writer.error.code === 'CURATION_CLAIM_HELD')) return reader;
-  closeStore(reader.value);
-  return writer;
+/** Check the upgrade of a command that must change other files first. */
+export function checkStoreUpgrade(p: ProjectRef, options: StoreOptions): ShellResult<void> {
+  if (!blocksUpgrade(p, options)) return ok(undefined);
+  const opened = openStoreReadOnly(p, options);
+  if (!opened.ok) return opened.error.code === 'NOT_FOUND' || opened.error.code === 'NO_ANCHOR' ? ok(undefined) : opened;
+  const closed = closeStore(opened.value);
+  if (!closed.ok) return closed;
+  return opened.value.version === LEGACY_VERSION ? err('CURATION_UPGRADE_MANAGED') : ok(undefined);
 }
 
 /**

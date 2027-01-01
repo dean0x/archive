@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 **Before you update:** Update DevFlow and the `archive` command together. The first run that can write the curation store changes its format. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
 
+`archive curation status`, `list`, `show`, and `archive doctor` read both store formats without an upgrade. Session start and `archive notes` read notes from the index. In a managed project, run a write that needs an upgrade with `devflow archive …`, or end managed mode with `archive init --stand-alone`.
+
 **Unified long-term memory.** One memory for all your coding agents.
 
 - A new note kind records what you want. One clear message that you type in Claude Code can qualify it for a second look.

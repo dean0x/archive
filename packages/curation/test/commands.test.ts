@@ -4,9 +4,9 @@ import {
   existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { err, ok, parseSessionId } from '@internal/contract';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as index from '../src/index.js';
 import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
 import type { MutationReport, PromoteReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
@@ -17,6 +17,7 @@ import type { Sha256, SkillPlan } from '../src/core/promote.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
+import { runCommand } from '../src/shell/cli.js';
 import { commands } from '../src/shell/commands.js';
 import type { CommandOptions } from '../src/shell/commands.js';
 import { closeStore, createStore } from '../src/shell/db.js';
@@ -30,11 +31,13 @@ import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
-import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { createArchiveStub } from './fixtures/archive-stub.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 import { stoppedClock } from './fixtures/busy.js';
+import { makeFormat1 } from './fixtures/schema-v1.js';
+
 
 useHomeTrap();
 
@@ -1159,7 +1162,7 @@ describe('the package exports', () => {
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(index).sort()).toEqual([
       // `init` takes a curator by name, and names the program that writes the lessons.
-      'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install',
+      'checkUpgrade', 'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install',
       'loadCuration', 'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker',
       'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
@@ -1184,7 +1187,7 @@ describe('the package exports', () => {
   });
 });
 
-it('reads a format 1 store while a live claim holds it, then upgrades it when the claim ends', async () => {
+it('reports status from format 1 with and without a live claim, without a write', async () => {
   const { SCHEMA_SQL } = await import('./fixtures/schema-v1.js');
   const { APPLICATION_ID } = await import('../src/shell/db.js');
   const env = createTestProject();
@@ -1198,12 +1201,83 @@ it('reads a format 1 store while a live claim holds it, then upgrades it when th
     db.prepare('INSERT INTO identity VALUES (1, ?, 1, 1, 0, 0)').run(env.project.projectId);
     db.prepare('INSERT INTO claims VALUES (1, ?, 1, 42, ?, ?, 0)').run('old-worker-token', T0, T0);
     const run = () => commands.status.run(env.project, {}, options);
+    const held = readFileSync(dbPath);
     expect(run()).toMatchObject({ ok: true, value: { installed: true } });
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+    expect(readFileSync(dbPath).equals(held)).toBe(true);
     db.exec('DELETE FROM claims');
+    const idle = readFileSync(dbPath);
     expect(run()).toMatchObject({ ok: true, value: { installed: true } });
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+    expect(readFileSync(dbPath).equals(idle)).toBe(true);
   } finally {
     db.close();
+  }
+});
+
+it.each(['show', 'doctor'])('runs %s on format 1 without a write', async sub => {
+  const env = createTestProject();
+  makeFormat1(env.curationDir, env.project.projectId);
+  const dbPath = join(env.curationDir, 'curation.db');
+  const id = itemId('box');
+  const db = new DatabaseSync(dbPath);
+  db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+    VALUES (?, 'lesson', 'active', 'A box', 'Use a small box.', 'On a shelf.', 'Save space.', ?, ?)`).run(id, T0, T0);
+  db.close();
+  const before = readFileSync(dbPath);
+
+  const result = await runCommand(sub === 'show' ? [sub, id] : [sub], { cwd: env.root });
+
+  expect(result).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining(sub === 'show' ? 'Use a small box.' : 'curation: ')] });
+  expect(readFileSync(dbPath).equals(before)).toBe(true);
+});
+
+it('refuses a stand-alone write on a managed format 1 store', async () => {
+  const env = createTestProject();
+  writeFileSync(join(env.root, NAMES.dataDir, NAMES.project), JSON.stringify({
+    ...JSON.parse(projectBytes()), managed: true,
+  }));
+  makeFormat1(env.curationDir, env.project.projectId);
+  const dbPath = join(env.curationDir, 'curation.db');
+  const before = readFileSync(dbPath);
+  vi.stubEnv(NAMES.consentFileEnv, undefined);
+  try {
+    const result = await runCommand(['pin', itemId('box')], { cwd: env.root });
+
+    expect.soft(result).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(
+      /^CURATION_UPGRADE_MANAGED: .*devflow archive .*archive init --stand-alone/u,
+    )] });
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+    expect(readdirSync(env.curationDir)).toEqual(['curation.db']);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('upgrades a managed store in a DevFlow run and permits later writes on format 2', async () => {
+  const env = createTestProject();
+  writeFileSync(join(env.root, NAMES.dataDir, NAMES.project), JSON.stringify({
+    ...JSON.parse(projectBytes()), managed: true,
+  }));
+  makeFormat1(env.curationDir, env.project.projectId);
+  const dbPath = join(env.curationDir, 'curation.db');
+  const id = itemId('box');
+  const db = new DatabaseSync(dbPath);
+  db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+    VALUES (?, 'lesson', 'active', 'A box', 'Use a small box.', 'On a shelf.', 'Save space.', ?, ?)`).run(id, T0, T0);
+  db.close();
+  const run = (...args: string[]) => runCommand(args, { cwd: env.root });
+  vi.stubEnv(NAMES.consentFileEnv, join(env.root, 'fixture-consent.json'));
+  try {
+    expect(await run('pin', id)).toMatchObject({ exitCode: 0, stderr: [] });
+    vi.stubEnv(NAMES.consentFileEnv, undefined);
+    expect(await run('unpin', id)).toMatchObject({ exitCode: 0, stderr: [] });
+    const current = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(current.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+      expect(current.prepare('SELECT pinned FROM items').get()).toEqual({ pinned: 0 });
+    } finally {
+      current.close();
+    }
+  } finally {
+    vi.unstubAllEnvs();
   }
 });
