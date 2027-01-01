@@ -11,7 +11,12 @@ import { build } from 'esbuild';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
+import { MAX_ACTIVE_PER_TYPE, MAX_CANDIDATES, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_SOURCE_SESSIONS } from '../src/core/rules.js';
+import { runCommand } from '../src/shell/cli.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
+import { MAX_SNAPSHOT_ITEMS } from '../src/shell/store.js';
 import {
   APPLICATION_ID, JOURNAL_MODE, closeStore, createStore, deadlineIn, openStore,
   openStoreReadOnly, withTx,
@@ -340,7 +345,146 @@ function legacyRows(db: DatabaseSync) {
     db.prepare(`SELECT * FROM ${table}`).all().map(({ replaces: _replaces, ...row }) => row));
 }
 
+const userVersion = (db: DatabaseSync) => db.prepare('PRAGMA user_version').get()?.user_version;
+const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+type LegacyTable = { readonly name: string; readonly columns: readonly string[] };
+
+function legacyTables(db: DatabaseSync): readonly LegacyTable[] {
+  const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all();
+  return tables.map(({ name }) => {
+    if (typeof name !== 'string') throw new Error('Missing format 1 table name');
+    const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name).map(column => {
+      if (typeof column.name !== 'string') throw new Error('Missing format 1 column name');
+      return column.name;
+    });
+    return { name, columns };
+  });
+}
+
+function oldRowsDigest(db: DatabaseSync, tables: readonly LegacyTable[]): string {
+  const digest = createHash('sha256');
+  const upgraded = userVersion(db) === 2;
+  for (const { name, columns } of tables) {
+    const names = columns.map(identifier).join(', ');
+    const select = columns.map(column => upgraded && name === 'identity' && column === 'revision'
+      ? 'store_revision AS revision' : identifier(column)).join(', ');
+    digest.update(name).update('\n');
+    const query = `SELECT ${select} FROM ${identifier(name)} ORDER BY ${names}`;
+    for (const row of db.prepare(query).iterate()) digest.update(JSON.stringify(row)).update('\n');
+  }
+  return digest.digest('hex');
+}
+
+function upgradeAndReadIndex(env: ReturnType<typeof fresh>) {
+  const opened = openStore(env.project, migrationOptions);
+  expect(opened.ok).toBe(true);
+  const store = unwrapStore(opened);
+  try {
+    expect(refreshIndexFile(store, { archive }, migrationOptions.deadline)).toEqual(ok('written'));
+  } finally {
+    expect(closeStore(store)).toEqual(ok(undefined));
+  }
+  const index = value(parseIndexFile(readFileSync(join(env.curationDir, INDEX_FILE))));
+  expect(index.v).toBe(3);
+  return index.v === 1 ? [] : index.items.map(item => item.id).sort();
+}
+
+async function expectLegacyReads(env: ReturnType<typeof fresh>, version: 1 | 2): Promise<void> {
+  const before = snapshot(env.curationDir);
+  const context = { cwd: env.root };
+  for (const [args, text] of [
+    [['status'], 'curation: enabled, generation 1, revision 3'],
+    [['list'], 'Check the compass.'],
+    [['show', 'lantern-abc123def456'], 'Carry a paper trail map.'],
+  ] as const) {
+    expect(await runCommand(args, context)).toMatchObject({ exitCode: 0, stdout: [expect.stringContaining(text)] });
+  }
+  expect(rawRead(env.dbPath, userVersion)).toBe(version);
+  expect(snapshot(env.curationDir)).toEqual(before);
+}
+
+function fillLegacyLimits(dbPath: string): void {
+  const legacyActive = 3 * MAX_ACTIVE_PER_TYPE;
+  raw(dbPath, `BEGIN;
+    CREATE TEMP TABLE numbers (n INTEGER PRIMARY KEY);
+    INSERT INTO numbers WITH RECURSIVE series(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM series WHERE n < ${MAX_SNAPSHOT_ITEMS}
+    ) SELECT n FROM series;
+    INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+      SELECT printf('note%03d-abc123def456', n),
+        CASE n % 3 WHEN 0 THEN 'lesson' WHEN 1 THEN 'pitfall' ELSE 'decision' END,
+        CASE WHEN n <= ${legacyActive} THEN 'active' WHEN n <= ${legacyActive + MAX_CANDIDATES} THEN 'candidate' ELSE 'retired' END,
+        'Box', 'Use a small box.', 'On a shelf.', 'Save space.', 1, 2 FROM numbers;
+    INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+      SELECT id, n, type, title, line, body, why, n FROM items CROSS JOIN numbers WHERE n <= ${MAX_HISTORY_VERSIONS};
+    INSERT INTO graveyard (item_id, type, title, line, body, why, removed_ms)
+      SELECT printf('grave%03d-abc123def456', n), 'lesson', 'Box', 'Use a small box.', 'On a shelf.', 'Save space.', n
+        FROM numbers WHERE n <= ${MAX_GRAVEYARD_ROWS};
+    INSERT INTO item_sources SELECT id, printf('00000000-0000-4000-8000-%012d', n), 1, n % 2
+      FROM items CROSS JOIN numbers WHERE n <= ${MAX_SOURCE_SESSIONS};
+    INSERT INTO history_sources SELECT history.id, session_id, seq, gone
+      FROM history JOIN item_sources USING (item_id);
+    INSERT INTO graveyard_sources SELECT id, printf('00000000-0000-4000-8000-%012d', n), 1, n % 2
+      FROM graveyard CROSS JOIN numbers WHERE n <= ${MAX_SOURCE_SESSIONS};
+    COMMIT;`);
+}
+
+function countLegacyNotesAndLinks(db: DatabaseSync) {
+  return db.prepare(`SELECT
+    (SELECT count(*) FROM items) AS items, (SELECT count(*) FROM history) AS history,
+    (SELECT count(*) FROM graveyard) AS graves, (SELECT count(*) FROM item_sources) AS itemLinks,
+    (SELECT count(*) FROM history_sources) AS historyLinks, (SELECT count(*) FROM graveyard_sources) AS graveLinks`).get();
+}
+
 describe('format 1 upgrade', () => {
+  it('preserves every row from 0.3.1 and writes all active notes to the next index', async () => {
+    const env = fresh();
+    mkdirSync(env.curationDir, { mode: 0o700 });
+    writeFileSync(env.dbPath, '', { mode: 0o600, flag: 'wx' });
+    raw(env.dbPath, readFileSync(new URL('./fixtures/store-0.3.1.sql', import.meta.url), 'utf8'));
+    const tables = rawRead(env.dbPath, legacyTables);
+    const before = rawRead(env.dbPath, db => oldRowsDigest(db, tables));
+
+    await expectLegacyReads(env, 1);
+    expect(upgradeAndReadIndex(env)).toEqual(['compass-abc123def456', 'lantern-abc123def456']);
+    await expectLegacyReads(env, 2);
+
+    expect(rawRead(env.dbPath, db => oldRowsDigest(db, tables))).toBe(before);
+    expect(rawRead(env.dbPath, db => db.prepare('SELECT review_clock_ms = last_review_ms AS kept FROM budgets').get()))
+      .toEqual({ kept: 1 });
+  });
+
+  it('keeps the shortest and longest valid item IDs in the upgraded index', () => {
+    const env = legacy();
+    const ids = ['a-abc123def456', `${'z'.repeat(64)}-abc123def456`];
+    raw(env.dbPath, `INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+      VALUES ('${ids[0]}', 'lesson', 'active', 'Short ID', 'Use a short label.', 'A small box.', 'It fits.', 1, 2),
+        ('${ids[1]}', 'lesson', 'active', 'Long ID', 'Use a long label.', 'A large box.', 'It stays clear.', 1, 2)`);
+
+    expect(upgradeAndReadIndex(env)).toEqual(ids);
+    expect(rawRead(env.dbPath, userVersion)).toBe(2);
+  });
+
+  it('upgrades at the format 1 limits for items, history, graves and links', () => {
+    const env = legacy();
+    fillLegacyLimits(env.dbPath);
+    const tables = rawRead(env.dbPath, legacyTables);
+    const before = rawRead(env.dbPath, db => oldRowsDigest(db, tables));
+
+    const opened = openStore(env.project, migrationOptions);
+    expect(opened.ok).toBe(true);
+    closeStore(unwrapStore(opened));
+
+    const history = MAX_SNAPSHOT_ITEMS * MAX_HISTORY_VERSIONS;
+    expect(rawRead(env.dbPath, countLegacyNotesAndLinks)).toEqual({
+      items: MAX_SNAPSHOT_ITEMS, history, graves: MAX_GRAVEYARD_ROWS, itemLinks: MAX_SNAPSHOT_ITEMS * MAX_SOURCE_SESSIONS,
+      historyLinks: history * MAX_SOURCE_SESSIONS, graveLinks: MAX_GRAVEYARD_ROWS * MAX_SOURCE_SESSIONS,
+    });
+    expect(rawRead(env.dbPath, db => oldRowsDigest(db, tables))).toBe(before);
+    expect(rawRead(env.dbPath, userVersion)).toBe(2);
+  });
+
   it('upgrades with the exact new schema and preserves old rows and source links', () => {
     const env = legacy();
     seedLegacy(env.dbPath);
@@ -1045,9 +1189,11 @@ describe('read-only open beside a running writer', () => {
   });
 });
 
-it('recovers the original format when the upgrader dies after writing the new schema', async () => {
+it('refuses the hot journal after an interrupted upgrade and upgrades all rows after recovery', async () => {
   const env = legacy();
   seedLegacy(env.dbPath);
+  const tables = rawRead(env.dbPath, legacyTables);
+  const rows = rawRead(env.dbPath, db => oldRowsDigest(db, tables));
   const bundle = join(env.root, 'curation-crash-bundle.mjs');
   const built = await build({
     entryPoints: [fileURLToPath(new URL('./fixtures/concurrency-entry.ts', import.meta.url))],
@@ -1061,14 +1207,23 @@ it('recovers the original format when the upgrader dies after writing the new sc
   });
   expect(terminated.error).toBeUndefined();
   expect(terminated.signal, terminated.stderr).toBe('SIGKILL');
-  expect(existsSync(`${env.dbPath}-journal`)).toBe(true);
+  const journal = `${env.dbPath}-journal`;
+  expect(readFileSync(journal).subarray(0, JOURNAL_MAGIC.length)).toEqual(Buffer.from(JOURNAL_MAGIC));
+  const crashed = snapshot(env.curationDir);
+  const journalDigest = sha(journal);
 
-  // SQLite recovers the rollback journal when a writer can access it.
+  expect(openStore(env.project, migrationOptions)).toEqual(curationErr('CURATION_STORE_JOURNAL'));
+  expect(snapshot(env.curationDir)).toEqual(crashed);
+  expect(sha(journal)).toBe(journalDigest);
+
+  // A writable SQLite connection recovers the original store before the next attempt.
   raw(env.dbPath, 'SELECT project FROM identity');
+  expect(existsSync(journal)).toBe(false);
   expect(sha(env.dbPath)).toBe(before);
-  expect(rawRead(env.dbPath, db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 1 });
+  expect(rawRead(env.dbPath, userVersion)).toBe(1);
   const opened = openStore(env.project, migrationOptions);
   expect(opened.ok).toBe(true);
   closeStore(unwrapStore(opened));
-  expect(rawRead(env.dbPath, db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
+  expect(rawRead(env.dbPath, userVersion)).toBe(2);
+  expect(rawRead(env.dbPath, db => oldRowsDigest(db, tables))).toBe(rows);
 });
