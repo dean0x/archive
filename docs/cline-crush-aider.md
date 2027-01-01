@@ -108,6 +108,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.
 - **Aider, times:** the history has only the start time of a session, with no time zone. Each message gets that time.
 - **Aider, after an update:** west of UTC, a session from the first hours after the update can wait until you run `archive init`.
+- **Aider, lost state file:** if the file `state.json` of the archive is lost, a forgotten Aider session can come back with a new id. `archive forget` with the new id removes it again.
 
 ## Secrets
 

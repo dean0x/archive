@@ -30,7 +30,7 @@ import { forgetSessions } from '../src/forget.js';
 import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader, scanAllHeaders } from '../src/store/headers.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { STATE_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 
 /** Set if Git gives no answer for a tracked file. */
@@ -355,6 +355,23 @@ describe('the scan of an Aider history', () => {
     await run();
 
     expect([stored(), said(idOf('2026-12-29 09:10:00')).length]).toEqual([false, 4]);
+  });
+
+  it('forgets a session again that came back after the state file was lost', async () => {
+    writeHistory(p.root, first);
+    await run();
+    const before = idOf();
+    unwrap(forgetSessions(p, [before]));
+    rmSync(join(p.root, STATE_PATH));
+    unwrap(repairAtStart(p));
+    await run();
+    const back = ids();
+    expect([back.length, back.includes(before), texts().includes('Invented request.')]).toEqual([1, false, true]);
+
+    unwrap(forgetSessions(p, back));
+    await run();
+
+    expect([ids(), everything().includes('Invented request')]).toEqual([[], false]);
   });
 
   it('stores no value of the env file from an answer', async () => {
