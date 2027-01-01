@@ -895,19 +895,24 @@ describe.each(['opencode', 'goose', 'crush'])('the server for %s', agent => {
   });
 });
 
-// Neither agent gets an entry of ours, and the release table holds both as inactive.
-it.each(['cline', 'aider'])('gives no tool and no text of the project to %s with the release table', async agent => {
+// Neither agent gets an entry of ours, so a server with its name can be one that serves more than one project.
+it.each([
+  ['cline', 'the release table', AGENT_TABLE], ['cline', 'an active row', fixedTable('cline')],
+  ['aider', 'the release table', AGENT_TABLE], ['aider', 'an active row', fixedTable('aider')],
+] as const)('gives no tool and no text of the project to %s with %s', async (agent, _name, table) => {
   const served = servedHistory();
   const lessons = vi.fn(() => LESSONS);
 
-  const [first, listed] = await converse(
-    streams => runAgentMcpServer(agent, streams, agentOptions(served, { table: AGENT_TABLE, lessons })),
+  const replies = await converse(
+    streams => runAgentMcpServer(agent, streams, agentOptions(served, { table, lessons })),
     [line(hello), line(listTools(3)), line(search2)],
   );
 
-  expect((first as { result: object }).result).toMatchObject({ capabilities: {} });
-  expect(first).not.toHaveProperty('result.instructions');
-  expect(listed).toEqual(noTools(3));
+  expect((replies[0] as { result: object }).result).toMatchObject({ capabilities: {} });
+  expect(replies[0]).not.toHaveProperty('result.capabilities.tools');
+  expect(replies[0]).not.toHaveProperty('result.instructions');
+  expect(replies[1]).toEqual(noTools(3));
+  expect(JSON.stringify(replies)).not.toContain('migration step');
   expect(lessons).not.toHaveBeenCalled();
 });
 
