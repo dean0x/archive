@@ -27,6 +27,7 @@ This version repairs a fault that could stop the archive of a project after an i
 - After an interrupted write, two sessions could get the same number in the store. The archive could then no longer store, forget or list the sessions of the project. Each session now gets a number of its own, and a store with this fault is repaired.
 - `archive doctor` and `archive uninstall` no longer print a warning of Node about SQLite.
 - In a rare case, `archive init` or `archive uninstall` refused a file of Archive that another process replaced at that moment. They now look again.
+- In a rare case, `archive add` stopped with "The project changed during the operation" while another process wrote to the store. It now reads the new file.
 - On a slow computer, the lessons could start late or not at all. Now each hook that asks for them starts them.
 
 ## [0.3.0] - 2026-12-31
