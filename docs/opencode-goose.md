@@ -13,7 +13,8 @@ Both programs keep all sessions in one SQLite database. The archive opens it for
 | OpenCode 1.x and 2.x | `~/.local/share/opencode/opencode.db` | `OPENCODE_DB`, `XDG_DATA_HOME` |
 | Goose | `~/.local/share/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `XDG_DATA_HOME` |
 
-- If a database or session is busy during a full scan, the archive tries again about one minute later. If it is still busy, the archive waits for the next request to scan.
+- If a database or session is busy during a full scan, the worker can try again about a minute later. All agents and sessions share one extra scan per worker and its successors. If the extra scan cannot read the text, the archive can read it at a later worker start.
+- A hook in Claude Code can start the worker. In other agents, the archive hook or server can start it.
 - The archive reads only a database with a write-ahead log, the journal mode `wal`. For a database in another journal mode, `archive doctor` shows `UNTRUSTED_FILE`.
 - If the program closes during a read, its files with the ends `-wal` and `-shm` can stay next to the database. The last changes can then be only in the `-wal` file. So copy that file together with the database. The archive changes no other file there.
 - The archive does not read a database `opencode-<channel>.db`.

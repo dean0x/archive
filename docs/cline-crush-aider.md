@@ -67,7 +67,9 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - The system prompt, the reasoning and the content of files that you attach in the CLI. What the VS Code extension puts into a prompt after your words (a file or a web page) is a note, not your prompt. The text of a listed file is cut.
 
 **Crush**
-- Crush ends the archive server without a warning. The archive scans again about one minute after its first full scan. A busy database or session does not add a second retry. In a long session, the server checks for changes every three minutes and can start another scan. The archive can read messages it missed when Crush or another supported agent starts again in this project.
+- If Crush starts a capture worker, that worker makes one more full scan about a minute after its first full scan. If a worker already runs, the Crush start does not add an extra scan.
+- All agents and sessions share one extra scan per worker and its successors. This scan also retries busy databases and sessions. If they are still busy, the archive can read them at a later worker start.
+- A hook in Claude Code can start the worker. In other agents, the archive hook or server can start it. Cline and Aider do not start the worker.
 - The last answer, if it never ended, and what comes after it. It is stored when it ends, or when a later answer or a message with text comes. A `!` command alone is not enough.
 - A message of more than 8 MiB.
 - Sessions, while `projects.json` has more than 100 start folders with a database in this project, or while the checks take too long. `archive doctor` then says that Git or the disk gave no answer.
