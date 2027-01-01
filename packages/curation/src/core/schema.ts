@@ -236,9 +236,9 @@ export function parseDelta(input: unknown): CurationResult<CuratorDelta> {
  * The notes of a reply, not checked yet: one object with the key `deltas` and no other key, so an error envelope never
  * passes. Each note then goes through `parseDelta` alone.
  */
-export function readReplyNotes(input: unknown): CurationResult<readonly unknown[]> {
-  const record = readObject(input, ['deltas']);
-  const notes = record?.size === 1 ? readArray(record.get('deltas'), MAX_REPLY_NOTES) : undefined;
+export function readReplyNotes(input: unknown, key: 'deltas' | 'answers' = 'deltas', cap = MAX_REPLY_NOTES): CurationResult<readonly unknown[]> {
+  const record = readObject(input, [key]);
+  const notes = record?.size === 1 ? readArray(record.get(key), cap) : undefined;
   return notes?.ok ? notes : refused('CURATION_SCHEMA', 'answer-shape');
 }
 

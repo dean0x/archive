@@ -3,8 +3,8 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCuratorOutput } from '../core/curator-io.js';
-import type { PackedBatch } from '../core/curator-io.js';
+import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCheckOutput, parseCuratorOutput } from '../core/curator-io.js';
+import type { CheckReply, PackedBatch } from '../core/curator-io.js';
 import { costsNothing } from '../core/daily-budget.js';
 import { UNKNOWN_USAGE } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
@@ -208,7 +208,7 @@ export interface CuratorRequest {
 /** One model call in flight. The caller waits on `result` or stops the child through `stop`. */
 export interface CuratorRun {
   /** Settles after the child has exited and its working folder is removed. A stopped call is `CURATION_STALE`. */
-  readonly result: Promise<ShellResult<readonly CuratorDelta[]>>;
+  readonly result: Promise<Reply>;
   /**
    * Send the termination signal, then the forced stop after the grace time, and resolve when the exit is confirmed.
    * It fails when the exit is not confirmed within the grace time after the forced stop. A call that ended is ok.
@@ -297,7 +297,7 @@ function launch(
   if (!args.ok) return args;
   if (runner.answerSchema !== null) {
     // The file goes away with the working folder, on every path.
-    const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema));
+    const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema(call.mode)));
     if (!written.ok) return written;
   }
   const signedIn = askSignIn(runner.signIn, path, env);
@@ -337,7 +337,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const started = launch(trusted.value.path, folder.value, base.value, asked, deps, request.checkLaunch);
+    const started = launch(trusted.value.path, folder.value, base.value, { ...asked, mode: request.batch.mode }, deps, request.checkLaunch);
     if (!started.ok) {
       removeWorkFolder(folder.value.path, folder.value.identity);
       return started;
@@ -449,7 +449,7 @@ function decode(stdout: Buffer): ShellResult<string> {
   }
 }
 
-type Reply = ShellResult<readonly CuratorDelta[]>;
+type Reply = ShellResult<readonly CuratorDelta[] | CheckReply>;
 
 interface Answer {
   readonly reply: Reply;
@@ -475,11 +475,13 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
   const stopped = stoppedReply(reason);
   const text = decode(stdout);
   if (!text.ok) return { reply: stopped ?? text, usage: UNKNOWN_USAGE };
-  const { result, usage } = deps.runner.output.read(text.value, done.code, asked);
+  const { result, usage } = deps.runner.output.read(text.value, done.code, asked, request.batch.mode);
   if (stopped !== undefined) return { reply: stopped, usage };
   if (!result.ok) return { reply: result, usage };
   const { mode, batch, sentItemIds } = request.batch;
-  const parsed = parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets });
+  const scanSecrets = deps.archive.scanSecrets;
+  if (mode === 'check') return { reply: parseCheckOutput(result.value, { sentItemIds, scanSecrets }), usage };
+  const parsed = parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets });
   return parsed.ok ? { reply: ok(parsed.value.deltas), usage, refusals: parsed.value.refusals } : { reply: parsed, usage };
 }
 

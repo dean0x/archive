@@ -472,6 +472,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     if (code === 'CURATION_SIGNED_OUT' || code === 'CURATION_USAGE_LIMIT') refund(false);
     return recordRunFailure(held, snapshot, code, job, true, code === 'CURATION_TRIES_SPENT');
   }
+  if ('mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
   return commitReply(held, snapshot, job, reply.value, true);
 }
 

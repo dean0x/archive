@@ -28,6 +28,7 @@ export const REVIEW_INTERVAL_MS = 7 * DAY_MS;
 export const REVIEW_ACTIVE_TRIGGER = 25;
 export const REVIEW_TYPE_TRIGGER = 8;
 /** A review run resolves the two newest sources of each item, at most 60 calls. */
+export const MAX_CHECK_ITEMS = 10;
 export const REVIEW_SOURCES_PER_ITEM = 2;
 export const MAX_REVIEW_RESOLVES = 60;
 export const MAX_HEADER_PAGES = 5;

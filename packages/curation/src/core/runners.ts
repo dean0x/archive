@@ -1,12 +1,13 @@
 import { NAMES, err, ok } from '@internal/contract';
-import { SYSTEM_PROMPT } from './curator-io.js';
+import type { RunMode } from './curator-io.js';
+import { systemPromptOf } from './prompts.js';
 import { isCodexToolLine, isPiToolLine, readCodexOutput, readEnvelope, readPiOutput } from './envelope.js';
 import type { RunOutput } from './envelope.js';
 import type { ShellResult } from './errors.js';
 import { MIN_CLAUDE_VERSION, answerFormOf, parseVersion } from './install.js';
 import type { AnswerForm } from './install.js';
 import { parseCuratorModel } from './model.js';
-import { STRICT_REPLY_SCHEMA } from './reply-schema.js';
+import { strictReplySchemaOf } from './reply-schema.js';
 import type { RunnerAgent } from './runner-record.js';
 
 // The table of the programs that can write the lessons. A row holds every fact of one program that the model call
@@ -15,6 +16,7 @@ import type { RunnerAgent } from './runner-record.js';
 
 /** What the arguments of one model call are made of. */
 export interface RunnerCall {
+  readonly mode: RunMode;
   /** The model of the project, else the default of the row. Absent: the program chooses. */
   readonly model: string | undefined;
   /** The provider of the model, for a program that asks for one. */
@@ -39,7 +41,7 @@ export interface OutputReader {
   /** True for a line that shows a tool at work. The child ends at once and its answer is discarded. */
   readonly isToolLine: (line: string) => boolean;
   /** The answer and the token counts of the whole output. A null exit code means a signal stopped the child. */
-  readonly read: (stdout: string, exitCode: number | null, asked: Pick<RunnerCall, 'model' | 'provider'>) => RunOutput;
+  readonly read: (stdout: string, exitCode: number | null, asked: Pick<RunnerCall, 'model' | 'provider'>, mode: RunMode) => RunOutput;
 }
 
 export type { RunnerAgent };
@@ -58,7 +60,7 @@ export interface RunnerDraft {
   /** The arguments of the model call. It fails, and nothing starts, when the call misses a part that the program needs. */
   readonly args: (call: RunnerCall) => ShellResult<readonly string[]>;
   /** The text of the answer form that goes in a file, or `null`: the program takes no file. */
-  readonly answerSchema: string | null;
+  readonly answerSchema: ((mode: RunMode) => string) | null;
   /** The model when the project names none. `null`: the program chooses. */
   readonly defaultModel: string | null;
   readonly env: {
@@ -84,9 +86,9 @@ export interface Runner extends RunnerDraft {
 // ---- Claude Code ----
 
 /** Claude reads its input on stdin and has one turn. */
-export const CURATOR_ARGV: readonly string[] = Object.freeze([
+const claudeArgv = (mode: RunMode): readonly string[] => Object.freeze([
   '-p',
-  '--system-prompt', SYSTEM_PROMPT,
+  '--system-prompt', systemPromptOf(mode),
   '--tools', '',
   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   '--max-turns', '1',
@@ -99,6 +101,8 @@ export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '--no-session-persistence',
   '--output-format', 'json',
 ]);
+
+export const CURATOR_ARGV = claudeArgv('extract');
 
 /**
  * `claude auth status` prints JSON. Only exit 1 with `"loggedIn": false` says that no one is signed in. The output can
@@ -123,7 +127,10 @@ export const CLAUDE_CODE: Runner = Object.freeze({
   minVersion: MIN_CLAUDE_VERSION,
   versionOf: parseVersion,
   formOf: answerFormOf,
-  args: ({ model }: RunnerCall) => ok(model === undefined ? CURATOR_ARGV : [...CURATOR_ARGV, '--model', model]),
+  args: ({ model, mode }: RunnerCall) => {
+    const args = claudeArgv(mode);
+    return ok(model === undefined ? args : [...args, '--model', model]);
+  },
   answerSchema: null,
   defaultModel: null,
   env: Object.freeze({
@@ -160,8 +167,6 @@ const CODEX_ARGV: readonly string[] = Object.freeze([
   '-c', 'mcp_servers={}',
   '-c', 'check_for_update_on_startup=false',
   '-c', 'analytics.enabled=false',
-  // A JSON string is a TOML string too, which is what `-c` reads.
-  '-c', `developer_instructions=${JSON.stringify(SYSTEM_PROMPT)}`,
 ]);
 
 /** `codex --version` prints the name `codex-cli` before the number. */
@@ -184,15 +189,17 @@ export const CODEX_DRAFT: RunnerDraft = Object.freeze({
   versionOf: codexVersion,
   formOf: () => 'structured',
   // The last argument `-` makes Codex read the prompt from stdin.
-  args: ({ model, schemaFile }: RunnerCall) => model === undefined
+  args: ({ model, mode, schemaFile }: RunnerCall) => model === undefined
     ? err('BAD_INPUT')
-    : ok([...CODEX_ARGV, '-m', model, '--output-schema', schemaFile, '-']),
-  answerSchema: JSON.stringify(STRICT_REPLY_SCHEMA),
+    // A JSON string is also a TOML string.
+    : ok([...CODEX_ARGV, '-c', `developer_instructions=${JSON.stringify(systemPromptOf(mode))}`,
+      '-m', model, '--output-schema', schemaFile, '-']),
+  answerSchema: (mode: RunMode) => JSON.stringify(strictReplySchemaOf(mode)),
   defaultModel: 'gpt-6-luna',
   env: Object.freeze({ configDirVariable: NAMES.codexHomeEnv, switches: Object.freeze({}) }),
   signIn: Object.freeze({ by: 'status', ...CODEX_STATUS }),
   choiceCheck: CODEX_STATUS,
-  output: Object.freeze({ isToolLine: isCodexToolLine, read: readCodexOutput }),
+  output: Object.freeze({ isToolLine: isCodexToolLine, read: (stdout: string, code: number | null, _asked: unknown, mode: RunMode) => readCodexOutput(stdout, code, mode) }),
 });
 
 // ---- Pi ----
@@ -205,15 +212,14 @@ export const CODEX_DRAFT: RunnerDraft = Object.freeze({
 const PI_ARGV: readonly string[] = Object.freeze([
   '-p', '--mode', 'json', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files',
   '--no-prompt-templates', '--no-themes', '--no-approve', '--offline',
-  '--system-prompt', SYSTEM_PROMPT,
 ]);
 
 /** Pi has no default: the call names its provider and its model, or nothing starts. */
-function piArgs({ provider, model }: RunnerCall): ShellResult<readonly string[]> {
+function piArgs({ provider, model, mode }: RunnerCall): ShellResult<readonly string[]> {
   // A name has the form of a model id, so it is never read as a flag.
   const named = parseCuratorModel(provider);
   if (!named.ok || model === undefined) return err('BAD_INPUT');
-  return ok([...PI_ARGV, '--provider', named.value, '--model', model]);
+  return ok([...PI_ARGV, '--system-prompt', systemPromptOf(mode), '--provider', named.value, '--model', model]);
 }
 
 export const PI_DRAFT: RunnerDraft = Object.freeze({

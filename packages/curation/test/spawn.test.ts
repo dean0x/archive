@@ -1311,6 +1311,47 @@ function fixRunner(r: CodexRig, agent: 'codex' | 'pi'): void {
   unwrap(archive.writeAnchorSibling(r.project.project, RUNNER_RECORD_NAME, bytes));
 }
 
+describe('the mode of a model call', () => {
+  const id = 'wish-abc123def456';
+  const batch = { ...batchOf(), mode: 'check' as const, stdin: '{"check":[],"active":[],"events":[]}', sentItemIds: new Set([id]) };
+
+  it('gives Codex the check prompt, a strict check form and a check reader', async () => {
+    const text = JSON.stringify({ answers: [{ id, answer: 'repair', fields: { title: null, line: 'Use a small box.', body: null, why: null } }] });
+    const r = codexRig({ mode: 'script', lines: [message(text), COMPLETED] });
+
+    expect(await codex(r, {}, batch)).toEqual(ok({ mode: 'check', verdicts: new Map([[id, { kind: 'repair', fields: { line: 'Use a small box.' } }]]) }));
+
+    const dump = codexDump(r);
+    const prompt = dump.argv.find(arg => arg.startsWith('developer_instructions='))?.slice('developer_instructions='.length);
+    expect(JSON.parse(prompt ?? 'null')).toContain('Stop at the first "no"');
+    expect(String(JSON.parse(prompt ?? 'null')).length).toBeLessThanOrEqual(3_000);
+    expect(dump.stdin).toBe(batch.stdin);
+    expect(JSON.parse(dump.schema)).toMatchObject({ required: ['answers'], properties: { answers: { type: 'array' } } });
+  });
+
+  it.each([
+    [[], { kind: 'wait' }],
+    [[{ id, answer: 'maybe' }], { kind: 'wait' }],
+    [[{ id, answer: 'repair', fields: {} }], { kind: 'wait' }],
+    [[{ id, answer: 'repair', fields: { line: 'git status' } }], { kind: 'wait' }],
+    [[{ id, answer: 'drop', question: 2 }], { kind: 'drop', reason: 'The rule does not last beyond this work.' }],
+  ])('gives the verdict for answers %j', async (answers, verdict) => {
+    const r = codexRig({ mode: 'script', lines: [message(JSON.stringify({ answers })), COMPLETED] });
+
+    expect(await codex(r, {}, batch)).toEqual(ok({ mode: 'check', verdicts: new Map([[id, verdict]]) }));
+  });
+
+  it.each([
+    [{ id: 'other-abc123def456', answer: 'keep' }],
+    [{ id, answer: 'wait' }],
+  ])('rejects a good verdict in the same reply as %j', async (extra) => {
+    const text = JSON.stringify({ answers: [{ id, answer: 'keep' }, extra] });
+    const r = codexRig({ mode: 'script', lines: [message(text), COMPLETED] });
+
+    expect(await codex(r, {}, batch)).toMatchObject({ ok: false, error: { code: 'CURATION_EVIDENCE' } });
+  });
+});
+
 describe('the draft of Codex', () => {
   it('is no row of the table', () => {
     expect(runnerOf('codex')).toBeUndefined();
@@ -1533,7 +1574,7 @@ describe('a tool item of Codex', () => {
   it('discards a complete good run with a tool item and keeps its token counts', () => {
     const stdout = [message(EMPTY), toolItem('file_change'), message(EMPTY), COMPLETED].join('\n');
 
-    const { result, usage } = CODEX_DRAFT.output.read(stdout, 0, { model: 'm', provider: undefined });
+    const { result, usage } = CODEX_DRAFT.output.read(stdout, 0, { model: 'm', provider: undefined }, 'extract');
 
     expect(checkNames(result)).toEqual(['answer-tool']);
     expect(usage).toEqual({ inputTokens: 120, outputTokens: 30 });
@@ -1542,7 +1583,7 @@ describe('a tool item of Codex', () => {
 
 describe('the reader of the Codex output', () => {
   const read = (lines: readonly string[], exit: number | null = 0) =>
-    CODEX_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, { model: 'm', provider: undefined });
+    CODEX_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, { model: 'm', provider: undefined }, 'extract');
   const failed = (text: string): string => line({ type: 'turn.failed', error: { message: text } });
   const errorLine = (text: string): string => line({ type: 'error', message: text });
   const answer = (value: unknown): string => JSON.stringify(value);
@@ -1709,7 +1750,7 @@ const piMessage = (over: Record<string, unknown> = {}): Record<string, unknown> 
 });
 const piEnd = (over: Record<string, unknown> = {}): string => line({ type: 'message_end', message: piMessage(over) });
 const piRead = (lines: readonly string[], exit: number | null = 0, asked: typeof PI_ASKED = PI_ASKED) =>
-  PI_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, asked);
+  PI_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, asked, 'extract');
 
 describe('the draft of Pi', () => {
   it('is no row of the table, has no default model and no live test', () => {

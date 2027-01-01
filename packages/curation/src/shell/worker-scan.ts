@@ -1,7 +1,7 @@
 import { err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionHeader, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { ContextItem, PackEntry, PackedBatch } from '../core/curator-io.js';
+import type { ContextItem, NoteRunMode, PackEntry, PackedBatch } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import {
   MAX_HEADER_PAGES, advanceDelivery, advanceScan, canDeliver, canScan, classOfRun, passedSessions, projectCursor,
@@ -308,7 +308,7 @@ export function scanArchive(
 
 export interface DeliveryInput {
   readonly nowMs: number;
-  readonly mode: PackedBatch['mode'];
+  readonly mode: NoteRunMode;
   readonly items: readonly ContextItem[];
   readonly tracked: readonly TrackedSession[];
   /** The trust class of the run. Only its sessions are read. */

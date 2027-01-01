@@ -1,3 +1,4 @@
+import type { RunMode } from './curator-io.js';
 import { CONTENT_KEYS, DELTA_KINDS, ITEM_TYPES } from './schema.js';
 import type { CuratorDelta, DeltaKey } from './schema.js';
 
@@ -75,15 +76,29 @@ function strictForm(form: Form): Form {
   return objectOf(needed, Object.keys(needed));
 }
 
+const answerForm = (answer: string, extra: Readonly<Record<string, Form>> = {}): Form => {
+  const fields = { id: TEXT, answer: Object.freeze({ type: 'string', const: answer }), ...extra };
+  return objectOf(fields, Object.keys(fields));
+};
+const CHECK_SCHEMA: Form = objectOf({ answers: listOf(Object.freeze({ anyOf: Object.freeze([
+  answerForm('keep'), answerForm('wait'), answerForm('repair', { fields: PATCH }),
+  answerForm('drop', { question: Object.freeze({ type: 'integer', enum: Object.freeze([1, 2, 3, 4]) }) }),
+]) })) }, ['answers']);
+
 export const STRICT_REPLY_SCHEMA: Form = strictForm(REPLY_SCHEMA);
+const STRICT_CHECK_SCHEMA = strictForm(CHECK_SCHEMA);
+
+export const replySchemaOf = (mode: RunMode): Form => mode === 'check' ? CHECK_SCHEMA : REPLY_SCHEMA;
+export const strictReplySchemaOf = (mode: RunMode): Form => mode === 'check' ? STRICT_CHECK_SCHEMA : STRICT_REPLY_SCHEMA;
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The branch of a note form that has the kind of the note. */
+/** Select the form by its discriminator. */
 const branchFor = (forms: readonly Form[], value: unknown): Form | undefined => forms.find(form => {
-  const kind = (form as Parts).properties?.kind as { readonly const?: unknown } | undefined;
-  return isRecord(value) && kind?.const === value.kind;
+  if (!isRecord(value)) return false;
+  const { properties } = form as Parts;
+  return ['kind', 'answer'].some(key => properties?.[key]?.const !== undefined && properties[key]?.const === value[key]);
 });
 
 /**

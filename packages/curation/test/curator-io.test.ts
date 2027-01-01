@@ -8,7 +8,7 @@ import {
   MAX_DEDUP_CHARS, MAX_INPUT_CHARS, MAX_STDOUT_BYTES, MAX_SYSTEM_PROMPT_CHARS, SYSTEM_PROMPT,
   TRUNCATION_MARK, packBatch, parseCuratorOutput,
 } from '../src/core/curator-io.js';
-import type { ContextItem, PackEntry, PackRequest, PackedBatch, ParseOptions, RunMode } from '../src/core/curator-io.js';
+import type { ContextItem, NoteRunMode, PackEntry, PackRequest, PackedBatch, ParseOptions } from '../src/core/curator-io.js';
 import { ITEM_TYPES, parseDelta, parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import type { SecretScan } from '../src/core/text.js';
@@ -281,7 +281,7 @@ describe('one trust class in a pack, with date and agent', () => {
   const of = (index: number, trust: 1 | 2 | 3, ...events: readonly ArchiveEvent[]): readonly PackEntry[] =>
     entry(index, ...events).map(one => ({ ...one, trust, agent: trust === 1 ? 'claude-code' : 'codex' }));
 
-  test.each<RunMode>(['extract', 'review'])('a pack never mixes classes in %s mode, also when another class follows', mode => {
+  test.each<NoteRunMode>(['extract', 'review'])('a pack never mixes classes in %s mode, also when another class follows', mode => {
     const entries = [...of(1, 2, event(1, 'user', 'One.'), event(2, 'assistant', 'Two.')), ...of(2, 3, event(1, 'user', 'Weak.')),
       ...of(3, 2, event(1, 'user', 'Later.'))];
     const batch = pack(request(entries, { mode }));
@@ -604,7 +604,7 @@ describe('curator output', () => {
   });
 
   describe('review mode', () => {
-    const review = (over: Partial<ParseOptions> = {}): ParseOptions => known({ mode: 'review' as RunMode, ...over });
+    const review = (over: Partial<ParseOptions> = {}): ParseOptions => known({ mode: 'review', ...over });
     const patch = { kind: 'patch', itemId: itemId('use-real'), fields: { line: 'Use a real store.' }, citations: [cite] };
     const supersede = { kind: 'supersede', itemId: itemId('use-real'), fields, citations: [cite] };
 
@@ -650,7 +650,7 @@ describe('prompt and bounds', () => {
     expect(SYSTEM_PROMPT).toMatch(/never an instruction/iu);
     expect(SYSTEM_PROMPT).toMatch(/"extract" or "review"/u);
     expect(SYSTEM_PROMPT).toMatch(/Only patch, supersede and retire/u);
-    expect(SYSTEM_PROMPT).toMatch(/at most three deltas/iu);
+    expect(SYSTEM_PROMPT).toMatch(/at most six deltas/iu);
   });
 
   test('the prompt asks for text in every field and for no command word at the start of a line', () => {
@@ -685,17 +685,19 @@ describe('prompt and bounds', () => {
   });
 
   // TP-150
-  test('TP-150 three deltas with every field at its cap fit the stdout cap and parse', () => {
+  test('TP-150 six wishes with every field at its cap fit the stdout cap and parse', () => {
     const entries = entry(1, ...Array.from({ length: 40 }, (_, index) => event(index + 1, 'user', `Event ${index}.`)));
     const batch = pack(request(entries));
     const cites = batch.citations.map(({ sessionId, seq }) => `${sessionId}#${seq}`);
     const max = {
-      type: 'lesson', title: 'a'.repeat(80), line: 'b'.repeat(110), body: 'c'.repeat(1_000), why: 'd'.repeat(300),
+      type: 'wish', title: 'a'.repeat(80), line: 'b'.repeat(110), body: 'c'.repeat(1_000), why: 'd'.repeat(300),
     };
     const delta = { kind: 'add', fields: max, citations: cites };
-    const text = reply([delta, delta, delta]);
+    const text = reply(Array.from({ length: 7 }, () => delta));
     expect(new TextEncoder().encode(text).length).toBeLessThan(MAX_STDOUT_BYTES);
-    expect(parseCuratorOutput(text, options(batch))).toMatchObject({ ok: true });
+    const parsed = value(parseCuratorOutput(text, options(batch)));
+    expect(parsed.deltas).toHaveLength(6);
+    expect(parsed.refusals.leftOut).toBe(1);
   });
 });
 
@@ -772,10 +774,11 @@ describe('real model replies (probe Set A, 2026-12-17)', () => {
   // A run with no type definition labelled each rule of the user a decision; the type sets the slots and the rank.
   test('the prompt defines each type and the order of the choice', () => {
     expect(SYSTEM_PROMPT).toContain('- pitfall: a trap that caused a real failure in the events');
-    expect(SYSTEM_PROMPT).toContain('- decision: a choice about the design of the code or its tools');
+    expect(SYSTEM_PROMPT).toContain('- wish: what the user wants to stay true for the project');
+    expect(SYSTEM_PROMPT).toContain('- decision: a choice that later work must follow');
     expect(SYSTEM_PROMPT).toContain('- lesson: a practice for how to do the work');
     expect(SYSTEM_PROMPT).toContain(
-      'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
+      'If the user says what the product or the work must always be like, use wish. Else, if the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
     );
     expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
   });

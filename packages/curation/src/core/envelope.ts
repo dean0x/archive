@@ -1,7 +1,8 @@
 import { err, ok } from '@internal/contract';
 import { curationErr, refused } from './errors.js';
 import type { ShellResult } from './errors.js';
-import { withoutOptionalNulls } from './reply-schema.js';
+import type { RunMode } from './curator-io.js';
+import { replySchemaOf, withoutOptionalNulls } from './reply-schema.js';
 
 // The readers of the output of each model program. They share the words of a failure and the token counts.
 
@@ -95,9 +96,9 @@ function codexUsage(turns: readonly Readonly<Record<string, unknown>>[]): TokenU
 }
 
 /** The answer with no null at an optional key. A text that is no JSON stays as it is, for the strict check. */
-function withoutNulls(text: string): string {
+function withoutNulls(text: string, mode: RunMode): string {
   try {
-    return JSON.stringify(withoutOptionalNulls(JSON.parse(text)));
+    return JSON.stringify(withoutOptionalNulls(JSON.parse(text), replySchemaOf(mode)));
   } catch {
     return text;
   }
@@ -109,7 +110,7 @@ function withoutNulls(text: string): string {
  */
 const CODEX_REFUSED_SIGN_IN = /^unexpected status 401 Unauthorized:/u;
 
-export function readCodexOutput(stdout: string, exitCode: number | null): RunOutput {
+export function readCodexOutput(stdout: string, exitCode: number | null, mode: RunMode = 'extract'): RunOutput {
   const lines = stdout.split('\n').map(line => ({ line, event: parseObject(line) }));
   const events = lines.flatMap(({ event }) => event === undefined ? [] : [event]);
   const ofType = (type: string) => events.filter(event => event.type === type);
@@ -128,7 +129,7 @@ export function readCodexOutput(stdout: string, exitCode: number | null): RunOut
   }
   const last = ofType('item.completed').flatMap(({ item }) => isObject(item) && item.type === 'agent_message' ? [item.text] : []).at(-1);
   if (turns.length !== 1 || typeof last !== 'string') return { usage, result: noAnswerText() };
-  return { usage, result: ok(withoutNulls(last)) };
+  return { usage, result: ok(withoutNulls(last, mode)) };
 }
 
 // ---- Pi ----
