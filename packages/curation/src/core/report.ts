@@ -1,4 +1,4 @@
-import { CLI_COMMAND_NAME } from '@internal/contract';
+import { CLI_COMMAND_NAME, cleanTerminalText } from '@internal/contract';
 import type { ArchiveEvent, ErrorCode, Result } from '@internal/contract';
 import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
@@ -362,6 +362,9 @@ export function formatStatus(report: StatusReport): string {
   return lines.join('\n');
 }
 
+/** Keep note text on one line. The report supplies the line breaks. */
+export const terminalLine = (text: string): string => cleanTerminalText(text).replace(/[\t\n]/gu, '');
+
 // ---- list ----
 
 export interface SourceSummary {
@@ -406,7 +409,7 @@ function sourceSummary({ sessions, lastAtMs, typedAtMs }: SourceSummary): string
   return lastAtMs === null ? `${count}.` : `${count}, last on ${REVIEW_DATE.format(lastAtMs)}.`;
 }
 
-const noteLine = ({ item }: ListNote | RemovedNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${item.line}`;
+const noteLine = ({ item }: ListNote | RemovedNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${terminalLine(item.line)}`;
 
 export function formatList(report: ListReport): string {
   const lines: string[] = [];
@@ -540,22 +543,22 @@ export function formatShow(report: ShowReport): string {
   const { item, grave } = report;
   const count = report.citations.length + report.moreCitations;
   const lines = [
-    `Do: ${item.line}`,
+    `Do: ${terminalLine(item.line)}`,
     'When:',
-    ...item.body.split('\n').map(line => `  ${line}`),
-    `Why: ${item.why}`,
+    ...item.body.split('\n').map(line => `  ${terminalLine(line)}`),
+    `Why: ${terminalLine(item.why)}`,
     `From: ${count} citation${count === 1 ? '' : 's'}`,
     ...report.citations.map(({ citation, source }) => `  ${citation} ${sourceText(source)}`),
   ];
   if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
   const pinned = item.state !== 'buried' && item.pinned ? ', pinned' : '';
-  lines.push('', `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${pinned})`, `title: ${item.title}`);
+  lines.push('', `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${pinned})`, `title: ${terminalLine(item.title)}`);
   if (item.state !== 'buried') {
     lines.push(`created: ${isoOrNever(item.createdAtMs, '-')}`, `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
       `updated: ${isoOrNever(item.updatedAtMs, '-')}`, `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
       `revision: ${item.revision}`, `look: ${item.look}`);
   }
-  if (grave !== undefined) lines.push(`removed: ${isoOrNever(grave.removedAtMs, '-')}`, `reason: ${grave.reason}`);
+  if (grave !== undefined) lines.push(`removed: ${isoOrNever(grave.removedAtMs, '-')}`, `reason: ${terminalLine(grave.reason)}`);
   const replaces = item.state === 'buried' ? grave?.replaces : item.replaces;
   if (replaces != null) lines.push(`replaces: ${replaces}`);
   return lines.join('\n');
@@ -641,7 +644,7 @@ function secondLine(second: SecondSkill): string {
 export function formatPromote(report: PromoteReport): string {
   switch (report.kind) {
     case 'promoted':
-      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', report.text].join('\n');
+      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', cleanTerminalText(report.text)].join('\n');
     case 'conflict':
       return `promotion of ${report.itemId} cannot finish (${report.reason}): ${CONFLICT_TEXT[report.reason]}. ` +
         `Nothing was changed. Path: ${report.path}`;

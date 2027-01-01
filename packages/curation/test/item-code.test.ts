@@ -116,3 +116,21 @@ it('shows all report fields in JSON, including the look, replacement and sources
   expect(json).toEqual(expected);
   expect(json).toMatchObject({ item: { id: itemId('box'), look: 'ready', replaces: itemId('earlier'), body: 'Body box' } });
 });
+
+it('keeps note controls off the terminal and preserves the fields in JSON', async () => {
+  const rig = createRig();
+  write(rig, put('box', 'lesson', 'Use a small box.'), put('tray', 'lesson', 'Use a flat tray.'));
+  const line = 'Use a small\u001b[31m box\u009b\u202e.';
+  rig.raw(db => db.prepare('UPDATE items SET line = ?, body = ? WHERE id = ?').run(line, 'Now\tuse a box.', itemId('box')));
+  const cwd = rig.project.root;
+
+  for (const argv of [['list'], ['show', itemId('box')], ['retire', 'f456']]) {
+    const result = await runCommand(argv, { cwd });
+    const output = [...result.stdout, ...result.stderr].join('\n');
+    expect(output).toContain('Use a small[31m box.');
+    expect(output).not.toMatch(/[\u001b\u009b\u202e\t]/u);
+  }
+  const json = await runCommand(['show', itemId('box'), '--json'], { cwd });
+  expect(json.stdout[0]).not.toMatch(/[\u001b\u009b\u202e\t]/u);
+  expect(JSON.parse(json.stdout[0] ?? 'null')).toMatchObject({ item: { line, body: 'Now\tuse a box.' } });
+});

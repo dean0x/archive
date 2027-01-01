@@ -1,8 +1,8 @@
-import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, escapeTerminalJson } from '@internal/contract';
 import type { Doctor, ErrorCode, ProjectRef } from '@internal/contract';
 import { CURATION_ERROR_CODES, toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { formatList, formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../core/report.js';
+import { formatList, formatMutation, formatPromote, formatPurge, formatShow, formatStatus, terminalLine } from '../core/report.js';
 import { curatorNotice } from './call-history.js';
 import { commands } from './commands.js';
 import type { CommandDescriptor, CommandOptions } from './commands.js';
@@ -57,7 +57,7 @@ const isCurationCode = (code: string): boolean => (CURATION_ERROR_CODES as reado
 function refuse(p: ProjectRef | undefined, failed: Extract<ShellResult<never>, { readonly ok: false }>, deps: CliDeps): CliResult {
   const { error } = failed;
   if ('matches' in error && error.matches !== undefined) {
-    return { exitCode: 1, stdout: [], stderr: [error.message, ...error.matches.map(({ id, line }) => `${id}  ${line}`)] };
+    return { exitCode: 1, stdout: [], stderr: [error.message, ...error.matches.map(({ id, line }) => `${id}  ${terminalLine(line)}`)] };
   }
   const crossed = toContractResult(failed);
   if (p !== undefined && isCurationCode(failed.error.code)) {
@@ -84,9 +84,9 @@ async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: Pro
       return printed([formatStatus(report), notice].filter(Boolean).join('\n'));
     });
     case 'list': return execute(commands.list, rest, p, options, (report, args) =>
-      printed(args.json ? JSON.stringify(report, null, 2) : formatList(report)));
+      printed(args.json ? escapeTerminalJson(JSON.stringify(report, null, 2)) : formatList(report)));
     case 'show': return execute(commands.show, rest, p, options, (report, args) =>
-      printed(args.json ? JSON.stringify(report, null, 2) : formatShow(report)));
+      printed(args.json ? escapeTerminalJson(JSON.stringify(report, null, 2)) : formatShow(report)));
     case 'purge': return execute(commands.purge, rest, p, options, report => printed(formatPurge(report)));
     case 'pin': return execute(commands.pin, rest, p, options, report => printed(formatMutation(report)));
     case 'unpin': return execute(commands.unpin, rest, p, options, report => printed(formatMutation(report)));
