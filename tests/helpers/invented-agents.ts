@@ -3,8 +3,10 @@
 import { join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import type { AgentKey } from '@internal/contract';
-import { aiderAnswer, aiderPrompt, aiderSession, aiderTokens, writeHistory } from './agent-aider.js';
-import { clineAnswer, clineCall, clinePrompt, clineResult, clineText, writeCline } from './agent-cline.js';
+import { aiderAnswer, aiderNotice, aiderPrompt, aiderSession, aiderTokens, writeHistory } from './agent-aider.js';
+import {
+  clineAnswer, clineCall, clinePrompt, clineResult, clineText, writeCline, writeDocument,
+} from './agent-cline.js';
 import type { Raw } from './agent-cline.js';
 import {
   DATABASE_FORMS, crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush, inventedDatabase,
@@ -19,11 +21,15 @@ export interface InventedAgent {
   readonly agent: AgentKey;
   /** The variables that point the reader at the sessions. */
   readonly env: Readonly<Record<string, string>>;
-  /** Add a session of the work folder and give the id that the archive knows it by. */
+  /** Add a session of the work folder and give the id that the archive knows it by. Aider has no subagent. */
   add(session: string, start: Start): string;
   /** A prompt of the person. */
   prompt(session: string, words: string): void;
   answer(session: string, words: string): void;
+  /** A text that the program wrote itself, which is stored as a note. */
+  note(session: string, words: string): void;
+  /** A text that the reader leaves out. */
+  dropped(session: string, words: string): void;
   /** The agent reads a file and holds its text: in a tool result, and for Aider in an edit block of an answer. */
   readFile(session: string, file: string, text: string): void;
   /** A shell call with its result. Absent for Aider, which has no tool call. */
@@ -57,13 +63,19 @@ function crushAgent(root: string): InventedAgent {
   return {
     agent: key('crush'),
     env: { CRUSH_GLOBAL_DATA: global },
-    add(session, { folder, at }) {
+    add(session, { folder, at, parent }) {
       const db = databases.get(folder) ?? inventedCrush(join(folder, '.crush'));
       databases.set(folder, db);
       homes.set(session, db);
       crushList(global, [...databases.keys()].map(path => ({ path, data_dir: join(path, '.crush') })));
-      db.session(session, Date.parse(at) / 1000);
+      db.session(session, Date.parse(at) / 1000, parent);
       return session;
+    },
+    note(session, words) {
+      of(session).message(session, 'tool', [crushText(words)]);
+    },
+    dropped(session, words) {
+      of(session).message(session, 'assistant', [{ type: 'reasoning', data: { thinking: words } }, crushFinish('end_turn')]);
     },
     prompt(session, words) {
       of(session).message(session, 'user', [crushText(words), crushFinish('stop')]);
@@ -76,17 +88,32 @@ function crushAgent(root: string): InventedAgent {
   };
 }
 
-/** Each session has its own folder. Two sessions with the same first message id would be copies of each other. */
+interface ClineMade {
+  readonly id: string;
+  readonly start: Start;
+  /** The name of the document of a helper, beside the one of its session. */
+  readonly helper?: string;
+  readonly messages: Raw[];
+}
+
+/**
+ * Each session has its own folder, and a subagent has one more document in the folder of its session. Two sessions with
+ * the same first message id would be copies of each other.
+ */
 function clineAgent(root: string): InventedAgent {
   const sessions = join(root, 'cline-sessions');
-  const made = new Map<string, { readonly id: string; readonly start: Start; readonly messages: Raw[] }>();
+  const made = new Map<string, ClineMade>();
+  const of = (session: string): ClineMade => {
+    const found = made.get(session);
+    if (found === undefined) throw new Error('no session');
+    return found;
+  };
   function add(session: string, say: (id: string, more: Raw) => readonly Raw[]): void {
-    const held = made.get(session);
-    if (held === undefined) throw new Error('no session');
-    const { id, start, messages } = held;
+    const { id, start, helper, messages } = of(session);
     const ts = Date.parse(start.at) + (messages.length + 1) * 1_000;
     messages.push(...say(`${session}-${messages.length + 1}`, { ts }));
-    writeCline(sessions, { id, cwd: start.folder, startedAt: start.at, messages });
+    if (helper === undefined) writeCline(sessions, { id, cwd: start.folder, startedAt: start.at, messages });
+    else writeDocument(sessions, { id, messages }, helper);
   }
   const shell = (session: string, command: string, output: string): void => add(session, (id, more) => [
     clineAnswer(id, [clineCall(`call-${id}`, 'run_commands', { commands: [command] })], more),
@@ -96,10 +123,19 @@ function clineAgent(root: string): InventedAgent {
     agent: key('cline'),
     env: { CLINE_SESSION_DATA_DIR: sessions },
     add(session, start) {
+      if (start.parent !== undefined) {
+        const helper = `agent_${made.size}`;
+        const { id } = of(start.parent);
+        made.set(session, { id, start, helper, messages: [] });
+        return `${id}__${helper}`;
+      }
       const id = `${Date.parse(start.at)}_${session.replaceAll('_', '')}`;
       made.set(session, { id, start, messages: [] });
       return id;
     },
+    note: (session, words) =>
+      add(session, (id, more) => [clineAnswer(id, [clineText(words)], { ...more, metadata: { displayRole: 'error' } })]),
+    dropped: (session, words) => add(session, (id, more) => [clineAnswer(id, [{ type: 'thinking', thinking: words }], more)]),
     prompt: (session, words) => add(session, (id, more) => [clinePrompt(id, words, more)]),
     answer: (session, words) => add(session, (id, more) => [clineAnswer(id, [clineText(words)], more)]),
     shell,
@@ -124,7 +160,11 @@ function aiderAgent(): InventedAgent {
   return {
     agent: key('aider'),
     env: {},
-    add(session, { folder, at }) {
+    // A note of Aider is a line of its own form. Each other notice is left out.
+    note: (session, words) => write(session, aiderNotice(`Commit 1a2b3c4 ${words}`)),
+    dropped: (session, words) => write(session, aiderNotice(words)),
+    add(session, { folder, at, parent }) {
+      if (parent !== undefined) throw new Error('Aider has no subagent');
       const stamp = new Date(Date.parse(at) + (started += 1) * 1_000).toISOString().slice(0, 19).replace('T', ' ');
       folders.set(session, folder);
       latest.set(folder, session);

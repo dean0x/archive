@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, EventKind, PromptMark, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { AGENT_FORMS, inventedAgent } from '../../../tests/helpers/invented-agents.js';
 import { coverAllAgents } from '../../archive/src/agents/decision.js';
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { sessionOrigins } from '../../archive/src/agents/origin.js';
@@ -183,38 +183,47 @@ describe('a prompt in more pieces', () => {
   });
 });
 
-// The sessions of a database, as the archive stores them from its rows and says where they come from.
+// The sessions of each agent that is read from files of its own, as the archive stores them and says where they come
+// from.
 
-describe.each(DATABASE_FORMS)('the stored sessions of a %s database', form => {
+describe.each(AGENT_FORMS)('the stored sessions of a %s agent', form => {
+  /** The database of Crush and the history of Aider are in the project, so their class is 3. */
+  const trust = form === 'crush' || form === 'aider' ? 3 : 2;
+  // A prompt in the project can only look typed. The mark of a prompt of Cline is not held here.
+  const marks = trust === 3 ? ['claimed', 'claimed']
+    : form === 'cline' ? [expect.any(String), expect.any(String)] : ['first', 'later'];
   const made: string[] = [];
   afterEach(() => {
     for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true });
   });
 
-  /** A project with a stored session of a person, and a stored subagent of it. */
+  /** A project with a stored session of a person, and a stored subagent of it. Aider has no subagent. */
   async function stored() {
     const p = unwrap(checkActiveProject(installedRoot(true)));
     const root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
     made.push(p.root, root);
     unwrap(repairAtStart(p));
     runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
-    const db = inventedDatabase(form, root);
+    const db = inventedAgent(form, root);
     const table = fixedTable(db.agent);
     const at = '2026-12-29T09:00:00.000Z';
-    const main = db.add('ses_1', { folder: p.root, at });
+    const natives = [db.add('ses_1', { folder: p.root, at })];
     db.prompt('ses_1', 'Use tabs.');
     db.answer('ses_1', 'I use tabs.');
-    db.shell('ses_1', 'ls marigold', 'fennel.ts');
+    db.shell?.('ses_1', 'ls marigold', 'fennel.ts');
     db.note('ses_1', 'A notice of the program.');
     db.dropped('ses_1', 'A text that the reader drops.');
     db.prompt('ses_1', 'Run the check.');
-    const helper = db.add('ses_2', { folder: p.root, at: '2026-12-29T09:10:00.000Z', parent: 'ses_1' });
-    db.prompt('ses_2', 'Look at the parser.');
-    db.answer('ses_2', 'The parser is fine.');
+    db.answer('ses_1', 'The check passed.');
+    if (form !== 'aider') {
+      natives.push(db.add('ses_2', { folder: p.root, at: '2026-12-29T09:10:00.000Z', parent: 'ses_1' }));
+      db.prompt('ses_2', 'Look at the parser.');
+      db.answer('ses_2', 'The parser is fine.');
+    }
     unwrap(coverAllAgents(p, { table }));
     unwrap(await scanAgents(p, { env: { HOME: homedir(), ...db.env }, runner: () => linearRunner, table }));
-    const ids = [main, helper].map(native => unwrap(sessionIdFor('reader', db.agent, native)));
-    return { p, agent: db.agent, ids };
+    const ids = natives.map(native => unwrap(sessionIdFor('reader', db.agent, native)));
+    return { p, agent: db.agent, shell: db.shell !== undefined, ids };
   }
 
   /** What a pack may hold of the sessions, with each event that the store has of them. */
@@ -232,19 +241,23 @@ describe.each(DATABASE_FORMS)('the stored sessions of a %s database', form => {
     });
   }
 
-  it('gives the curator the prompts and answers of a person in class 2, and no other row', async () => {
+  it(`gives the curator the prompts and answers of a person in class ${trust}, and no other row`, async () => {
     const project = await stored();
 
     const [main, helper] = packed(project);
 
-    for (const text of ['{"command":"ls marigold"}', 'fennel.ts', 'A notice of the program.']) expect(main!.stored).toContain(text);
+    const kept = main!.stored.join('\n');
+    const others = [...(project.shell ? ['ls marigold', 'fennel.ts'] : []), 'A notice of the program.'];
+    for (const text of others) expect(kept).toContain(text);
     expect(main!.sent).toEqual([
-      ['user', 'Use tabs.', 'first', 2, project.agent],
-      ['assistant', 'I use tabs.', null, 2, project.agent],
-      ['user', 'Run the check.', 'later', 2, project.agent],
+      ['user', 'Use tabs.', marks[0], trust, project.agent],
+      ['assistant', 'I use tabs.', null, trust, project.agent],
+      ['user', 'Run the check.', marks[1], trust, project.agent],
+      ['assistant', 'The check passed.', null, trust, project.agent],
     ]);
-    expect(helper!.stored).toEqual(['Look at the parser.', 'The parser is fine.']);
-    expect(helper!.sent).toEqual([]);
+    if (helper === undefined) return;
+    expect(helper.stored).toEqual(['Look at the parser.', 'The parser is fine.']);
+    expect(helper.sent).toEqual([]);
   });
 
   it('gives the curator nothing while the agent is off', async () => {
@@ -255,6 +268,6 @@ describe.each(DATABASE_FORMS)('the stored sessions of a %s database', form => {
 
     const sessions = packed(project);
 
-    expect(sessions.map(one => [one.origin.notes, one.sent])).toEqual([['skip', []], ['skip', []]]);
+    expect(sessions.map(one => [one.origin.notes, one.sent])).toEqual(project.ids.map(() => ['skip', []]));
   });
 });
