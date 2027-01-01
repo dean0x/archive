@@ -3,6 +3,7 @@ import type { BigIntStats } from 'node:fs';
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath, withSourceHandle } from '../fsx.js';
+import { jsonText } from '../json-text.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { DATABASE_FILES } from './database.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
@@ -102,15 +103,6 @@ interface Held {
   readonly value: unknown;
   readonly size: number;
   readonly mtimeMs: number;
-}
-
-/** A value of a document as JSON, or undefined for one that nests too deep to be written. */
-export function jsonText(value: unknown, replacer?: (key: string, value: unknown) => unknown): string | undefined {
-  try {
-    return JSON.stringify(value, replacer);
-  } catch {
-    return undefined;
-  }
 }
 
 const bytesOfRow = (row: FormRow): number => {

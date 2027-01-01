@@ -1,4 +1,5 @@
 import { parseJson } from '@internal/contract';
+import { jsonText } from '../json-text.js';
 import { normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
@@ -296,7 +297,10 @@ export function createLateOutput(stored: Readonly<Record<string, boolean>>): Lat
 }
 
 export interface RunningSessions {
-  /** True if the output of this call must be dropped. `hit` is the verdict of the rule on its own arguments. */
+  /**
+   * True if the output of this call must be dropped. `hit` is the verdict of the rule on its own arguments. An input
+   * that can not be written counts as a hit.
+   */
   drops(tool: string, input: unknown, hit: boolean): boolean;
   /** Bind the session that the header of a result names to the verdict of the call of that result. */
   learn(text: string, hit: boolean): void;
@@ -313,23 +317,25 @@ function sessionOf(input: unknown): string | undefined {
   return SESSION_ID.test(text) ? text : undefined;
 }
 
-/** Each text of an input, at any depth, as one text. */
-const inputText = (input: unknown): string =>
-  withoutJsonEscapes(typeof input === 'string' ? input : JSON.stringify(input) ?? '');
+/**
+ * An input as one text: a text as it is, else its JSON, which holds each text of it at any depth. Undefined for an input
+ * that nests too deep to be written.
+ */
+const writtenInput = (input: unknown): string | undefined =>
+  (typeof input === 'string' ? input : input === undefined ? '' : jsonText(input));
 
-/** True if a text of an input, at any depth, names a file or a folder in which the agent saves output. */
-function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
-  return inputText(input).split(WORD_SEPARATORS).some(word => {
+/** True if a text of a written input names a file or a folder in which the agent saves output. */
+function namesSavedOutput(saved: readonly RegExp[], written: string): boolean {
+  return withoutJsonEscapes(written).split(WORD_SEPARATORS).some(word => {
     const path = normalPath(word);
     return saved.some(pattern => pattern.test(path));
   });
 }
 
-/** True if a text of an input, at any depth, holds a command of the pattern. A backslash at a line end joins lines. */
-function namesPrintingCommand(pattern: RegExp | undefined, input: unknown): boolean {
+/** True if a written input holds a command of the pattern. A backslash at a line end joins lines. */
+function namesPrintingCommand(pattern: RegExp | undefined, written: string): boolean {
   if (pattern === undefined) return false;
-  const json = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
-  const commands = json.replaceAll(/\\([nrt"\\])/gu, (_, escaped: string) => ESCAPES.get(escaped) ?? ' ');
+  const commands = written.replaceAll(/\\([nrt"\\])/gu, (_, escaped: string) => ESCAPES.get(escaped) ?? ' ');
   return pattern.test(commands.replaceAll(/\\\r?\n/gu, ' '));
 }
 
@@ -347,11 +353,14 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   const saved = SAVED_OUTPUT.get(agent) ?? [];
   const prints = PRINTS_SESSIONS.get(agent);
   return {
-    drops(tool, input, hit) {
-      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, input) ||
-        namesPrintingCommand(prints, input);
+    drops(tool, input, judged) {
+      // An input that can not be written can name any file and any command, so it is a hit.
+      const written = writtenInput(input);
+      const hit = judged || written === undefined;
+      const text = written ?? '';
+      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, text) || namesPrintingCommand(prints, text);
       if (script?.tool.test(tool) === true) {
-        const dropped = hit || unseen || tasks.isHit(DROPPED_SCRIPT) || script.earlier.test(inputText(input));
+        const dropped = hit || unseen || tasks.isHit(DROPPED_SCRIPT) || script.earlier.test(withoutJsonEscapes(text));
         if (dropped && !applies) tasks.add(DROPPED_SCRIPT, true);
         return dropped;
       }
