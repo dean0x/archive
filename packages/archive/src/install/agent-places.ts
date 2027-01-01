@@ -67,13 +67,29 @@ function linesOf(product: string, scope: ProjectScope, { refused, since = new Ma
   return { refused: refused.length, notes: more > 0 ? [...lines.slice(0, MAX_PLACE_LINES), `and ${more} more`] : lines };
 }
 
-/** With no place in the table, only a file in the project folder shows that the agent is used. */
-function isUsed(row: AgentRow, reader: AgentReader, p: ProjectRef, env: NodeJS.ProcessEnv, home: string): boolean {
-  if (row.place !== null) return agentHere(row, env, home);
-  return (reader.watched?.([], [p.root]) ?? []).some((path) => {
+/** The work folders of the project: the ones that a scan kept and the ones that Git names. */
+function workFolderList(p: ProjectRef): readonly string[] {
+  const cache = readCache(p);
+  const listed = workFoldersOf(p.root);
+  return [...new Set([...(cache.ok ? cache.value.folders : []), ...(listed.ok ? listed.value : [p.root])])];
+}
+
+/** True if one of these folders has a file of the reader, also one that can not be checked. */
+const hasFile = (reader: AgentReader, folders: readonly string[]): boolean =>
+  (reader.watched?.([], folders) ?? []).some((path) => {
     const found = statPath(path);
     return !found.ok || found.value !== undefined;
   });
+
+/** With no place in the table, only a file in the project folder shows that the agent is used. */
+function isUsed(row: AgentRow, reader: AgentReader, p: ProjectRef, env: NodeJS.ProcessEnv, home: string): boolean {
+  return row.place === null ? hasFile(reader, [p.root]) : agentHere(row, env, home);
+}
+
+/** True for an agent with no place in the table that has its file in a work folder of the project. */
+export function usedInProject(row: AgentRow, p: ProjectRef): boolean {
+  const reader = row.place === null ? AGENT_READERS.find(one => one.agent === row.key) : undefined;
+  return reader !== undefined && hasFile(reader, workFolderList(p));
 }
 
 /** For the active agents of one report. Git is asked for the work folders only when an agent needs them. */
@@ -84,10 +100,7 @@ export function placeLines(p: ProjectRef, env: NodeJS.ProcessEnv, home: string):
   let scope: ProjectScope | undefined;
   const scopeOf = (): ProjectScope => {
     if (scope !== undefined) return scope;
-    const cache = readCache(p);
-    const listed = workFoldersOf(p.root);
-    const folders = [...(cache.ok ? cache.value.folders : []), ...(listed.ok ? listed.value : [p.root])];
-    scope = { p, folders: [...new Set(folders)], roots };
+    scope = { p, folders: workFolderList(p), roots };
     return scope;
   };
   return (row) => {

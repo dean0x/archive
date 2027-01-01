@@ -19,7 +19,7 @@ import { AGENT_TABLE, hasOtherAgent } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
 import { install } from '../src/install/install.js';
-import { joinAgents } from '../src/install/join-agents.js';
+import { joinAgents, otherAgentHere } from '../src/install/join-agents.js';
 import type { JoinOptions } from '../src/install/join-agents.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
@@ -114,6 +114,15 @@ describe('the gate', () => {
 
     expect([existsSync(agentsFile()), fakes.calls(), snapshot()]).toEqual([true, [], before]);
   });
+
+  it.each([['beside an agent that is not here', table('codex', 'aider')], ['alone', table('aider')]])(
+    'does not count an agent with no place as one on the machine, %s', (_how, rows) => {
+      const before = snapshot();
+
+      expect(joined({ table: rows })).toBeUndefined();
+
+      expect([existsSync(agentsFile()), otherAgentHere(rows, { HOME: home }, home), snapshot()]).toEqual([true, false, before]);
+    });
 
   it('takes an agent whose settings folder is there as on the machine, also before its first session', () => {
     present('.codex');

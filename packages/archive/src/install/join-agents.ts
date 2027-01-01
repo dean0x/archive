@@ -18,9 +18,12 @@ import { listProject } from './machine-file.js';
  * fails `init`. A hook process never loads this module.
  */
 
-/** Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. */
+/**
+ * Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. An
+ * agent with no place keeps its file in the project, so it is not one that the machine shows.
+ */
 export const agentHere = (row: AgentRow, env: NodeJS.ProcessEnv, home: string): boolean =>
-  agentFound(row, env) !== 'not-found' || hasEntryFolder(row.key, env, home);
+  row.place !== null && (agentFound(row, env) !== 'not-found' || hasEntryFolder(row.key, env, home));
 
 /**
  * Is an active agent other than Claude Code on this machine? Without one, nothing of the other agents is written outside

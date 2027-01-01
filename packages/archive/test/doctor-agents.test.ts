@@ -651,6 +651,38 @@ describe('the files that an agent keeps in each project', () => {
     expect(JSON.stringify(given)).not.toContain('invented-private-words');
   });
 
+  const ALONE = { table: table('codex', 'aider') };
+
+  it('says nothing of other agents on a machine where only Aider is active and no work folder has its file', () => {
+    expect([notes(ALONE), report(ALONE).otherAgents?.agents.filter(one => one.entry !== undefined)]).toEqual([[], []]);
+  });
+
+  it.each<readonly [string, string, () => string]>([
+    ['the project folder', 'in the project folder', () => p.root],
+    ['a linked work folder', 'in a work folder', () => {
+      const tree = scratch('agents-tree-');
+      runGit(p.root, ['worktree', 'add', '--detach', tree]);
+      return tree;
+    }],
+  ])('takes Aider as used from a history file in %s, and says nothing of the machine list', (_how, where, folder) => {
+    const at = folder();
+    history(at);
+    tracked(at, HISTORY_FILE);
+
+    expect(notes(ALONE)).toEqual([line('Aider', where, 'Git tracks it')]);
+    expect(agent('aider', ALONE)?.refused).toBe(1);
+  });
+
+  it('says nothing of a history file of Aider that is off', () => {
+    history(p.root);
+    tracked(p.root, HISTORY_FILE);
+    unwrap(coverAllAgents(p, ALONE));
+    turnOff('aider');
+
+    expect([placeLines(ALONE), notes(ALONE).includes(NOT_LISTED), agent('aider', ALONE)?.refused])
+      .toEqual([[], false, undefined]);
+  });
+
   it('opens no history file and no database', () => {
     listCrush(crushIn(join(p.root, '.crush')));
     history(p.root);

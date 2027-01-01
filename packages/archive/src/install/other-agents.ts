@@ -11,7 +11,7 @@ import type { AgentRow, AgentTable } from '../agents/table.js';
 import { isManagedOnDisk } from '../project.js';
 import { readHeld } from '../store/held.js';
 import type { EntryReport } from './agent-entries.js';
-import { placeLines } from './agent-places.js';
+import { placeLines, usedInProject } from './agent-places.js';
 import { isInstalled } from './install.js';
 import { agentHere, otherAgentHere } from './join-agents.js';
 import { isListed, readMachineFile } from './machine-file.js';
@@ -118,13 +118,14 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
 
   const home = homeOf(env);
   const isHere = (row: AgentTable[number]): boolean => home !== undefined && agentHere(row, env, home);
-  // With no other agent on the machine, and no session or entry of one, an active agent gets the same lines as one that
-  // is not read. A scan that found no session of an agent keeps counts of zero for it.
+  // With no other agent on the machine, no session or entry of one and no file of one in a work folder, an active agent
+  // gets the same lines as one that is not read. A scan that found no session of an agent keeps counts of zero for it.
   const others = table.filter(row => row.key !== 'claude-code');
   const hasSession = (row: AgentTable[number]): boolean =>
     counted.ok && Object.values(counted.value[row.key] ?? {}).some(count => count > 0);
   const shown = (home !== undefined && otherAgentHere(table, env, home)) || others.some(row => row.active
-    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none')));
+    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none') ||
+      (!off.includes(row.key) && usedInProject(row, p))));
   const placesOf = home === undefined ? undefined : placeLines(p, env, home);
   const rows = others.map(row => {
     const state: OtherAgent['state'] = off.includes(row.key) ? 'off' : row.active ? 'active' : 'not-read';
