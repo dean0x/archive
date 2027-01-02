@@ -1402,7 +1402,7 @@ describe('the entry of OpenCode', () => {
     ['a timeout', () => JSON.stringify({ ...ocValue(), timeout: 5 })],
     ['another type', () => JSON.stringify({ ...ocValue(), type: 'remote' })],
     ['a variable', () => JSON.stringify({ ...ocValue(), environment: { A: 'b' } })],
-    ['a comment in it', () => ocText().replace('{', '{/* mine */')],
+    ['a comment in it', () => `{/* mine */${ocText().slice(1)}`],
   ])('does not count an entry with %s as ours', (_name, value) => {
     ocWrite(`{"mcp":{"archive":${value()}}}`);
     const before = ocRead();
