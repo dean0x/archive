@@ -2,9 +2,10 @@ import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, removePrivate, removePrivateDir, statPath } from '../fsx.js';
+import { system } from '../system.js';
 
-const OTHERS_WRITE = 0o002n;
-const STICKY = 0o1000n;
+const OTHERS_WRITE = 0o002;
+const STICKY = 0o1000;
 
 const MAX_ENTRIES = 100_000;
 const MAX_DEPTH = 64;
@@ -54,7 +55,7 @@ export function checkRemovalFolder(path: string): Result<void> {
   if (!stat.ok) return stat;
   if (stat.value === undefined) return err('NOT_FOUND');
   if (!stat.value.isDirectory()) return err('UNTRUSTED_FILE');
-  const swappable = (stat.value.mode & OTHERS_WRITE) !== 0n && (stat.value.mode & STICKY) === 0n;
+  const swappable = system.modeBits(stat.value, OTHERS_WRITE) !== 0 && system.modeBits(stat.value, STICKY) === 0;
   return swappable ? err('UNTRUSTED_FILE') : ok(undefined);
 }
 

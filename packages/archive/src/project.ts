@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
@@ -10,6 +9,7 @@ import type { GitCall } from './git.js';
 import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
+import { system } from './system.js';
 
 const MAX_ANCESTORS = 256;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
@@ -82,7 +82,7 @@ function physicalDir(cwd: string): Result<string> {
   if (typeof cwd !== 'string') return err('BAD_INPUT');
   if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
   try {
-    const path = realpathSync(cwd);
+    const path = system.realPath(cwd);
     const stat = statPath(path);
     return !CONTROL.test(path) && stat.ok && stat.value?.isDirectory() ? ok(path) : err('NOT_A_PROJECT');
   } catch {

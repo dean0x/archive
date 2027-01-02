@@ -9,6 +9,7 @@ import {
   publishNewFile, readPrivateHead, renamePrivate, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
+import { rulesFor } from '../src/system.js';
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
@@ -278,15 +279,9 @@ it.runIf(hostLists)('fails closed if a listed descriptor has a status error othe
   }
 });
 
-it('fails closed on an unsupported platform without listing anything', () => {
-  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+it('fails closed on SunOS before it lists descriptors', () => {
   const list = vi.fn(() => ['0']);
-  try {
-    Object.defineProperty(process, 'platform', { value: 'win32' });
-    expect(openFileDescriptors(list)).toEqual(err('IO_ERROR'));
-  } finally {
-    if (original !== undefined) Object.defineProperty(process, 'platform', original);
-  }
+  expect(openFileDescriptors(list, rulesFor('sunos'))).toEqual(err('IO_ERROR'));
   expect(list).not.toHaveBeenCalled();
 });
 

@@ -7,11 +7,12 @@ import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseStagingName } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { system } from './system.js';
+import type { SystemRules } from './system.js';
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
-const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
-const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
+const CREATE = constants.O_CREAT | constants.O_EXCL | system.noFollow;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
 const LOOKS_AGAIN = 3;
@@ -62,9 +63,9 @@ export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigi
 }
 
 function isPrivate(stat: BigIntStats, kind?: PathKind, links = 1n): boolean {
-  if (stat.uid !== BigInt(process.getuid?.() ?? -1)) return false;
-  if (stat.isDirectory()) return kind !== 'file' && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return kind !== 'directory' && stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  if (!system.isOwn(stat)) return false;
+  if (stat.isDirectory()) return kind !== 'file' && system.hasMode(stat, DIR_MODE);
+  return kind !== 'directory' && stat.isFile() && stat.nlink === links && system.hasMode(stat, FILE_MODE);
 }
 
 export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat, links = 1n): Result<BigIntStats | undefined> {
@@ -131,7 +132,7 @@ function openOnce(path: string, access: FileAccess, through: boolean, links = 1n
   if (through) flags |= constants.O_SYNC;
   let fd: number;
   try {
-    fd = openSync(path, flags | (missing ? CREATE : NO_FOLLOW), FILE_MODE);
+    fd = openSync(path, flags | (missing ? CREATE : system.noFollow), FILE_MODE);
   } catch (cause) {
     switch (errorCode(cause)) {
       case 'EEXIST': case 'ENOENT': return err('CONCURRENT_CHANGE');
@@ -205,7 +206,7 @@ export function repairPublishedFile(
     const names = listNames(folder, 100_000, () => {
       const dir = statPath(folder);
       if (!dir.ok || dir.value === undefined) return dir;
-      return dir.value.isDirectory() && dir.value.uid === stat.uid && (dir.value.mode & 0o022n) === 0n
+      return dir.value.isDirectory() && system.isOwn(dir.value) && system.modeBits(dir.value, 0o022) === 0
         ? dir : err('UNTRUSTED_FILE');
     });
     if (!names.ok) return false;
@@ -247,9 +248,9 @@ export function readPrivateHead(path: string, maxBytes: number): Result<Buffer> 
 export function inspectSource(path: string): Result<BigIntStats | undefined> {
   const current = statPath(path);
   if (!current.ok || current.value === undefined) return current;
-  const { uid, nlink } = current.value;
+  const { nlink } = current.value;
   if (nlink === 0n) return err('CONCURRENT_CHANGE');
-  return current.value.isFile() && uid === BigInt(process.getuid?.() ?? -1) && nlink === 1n ? current : err('UNTRUSTED_FILE');
+  return current.value.isFile() && system.isOwn(current.value) && nlink === 1n ? current : err('UNTRUSTED_FILE');
 }
 
 /** Open a source file for reading. A file that `inspectSource` refuses is not opened. A missing file gives `NOT_FOUND`. */
@@ -258,12 +259,11 @@ export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntS
   // A scan of many files skips a file that is refused. A file that goes away must not stop it.
   if (!before.ok) return before.error.code === 'CONCURRENT_CHANGE' ? err('UNTRUSTED_FILE') : before;
   if (before.value === undefined) return err('NOT_FOUND');
-  const uid = BigInt(process.getuid?.() ?? -1);
   try {
-    const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    const fd = openSync(path, constants.O_RDONLY | system.noFollow);
     try {
       const stat = fstatSync(fd, { bigint: true });
-      if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n ||
+      if (!stat.isFile() || !system.isOwn(stat) || stat.nlink !== 1n ||
           stat.dev !== before.value.dev || stat.ino !== before.value.ino) return err('UNTRUSTED_FILE');
       return fn(fd, stat);
     } finally {
@@ -313,7 +313,7 @@ export function createPrivateUnsynced(path: string, bytes: string | Uint8Array):
 }
 
 export function syncPrivate(path: string): Result<void> {
-  return withPrivateHandle(path, 'read', fd => {
+  return withPrivateHandle(path, system.flushAccess, fd => {
     fsyncSync(fd);
     return ok(undefined);
   });
@@ -433,11 +433,10 @@ export function readUserFile(path: string, maxBytes: number): Result<UserFile | 
   const before = statPath(path);
   if (!before.ok) return before;
   if (before.value === undefined) return ok(undefined);
-  const uid = BigInt(process.getuid?.() ?? -1);
-  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
+  if (!before.value.isFile() || !system.isOwn(before.value) || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    fd = openSync(path, constants.O_RDONLY | system.noFollow);
   } catch (cause) {
     switch (errorCode(cause)) {
       case 'ENOENT': return err('CONCURRENT_CHANGE');
@@ -447,7 +446,7 @@ export function readUserFile(path: string, maxBytes: number): Result<UserFile | 
   }
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n || stat.dev !== before.value.dev || stat.ino !== before.value.ino) {
+    if (!stat.isFile() || !system.isOwn(stat) || stat.nlink !== 1n || stat.dev !== before.value.dev || stat.ino !== before.value.ino) {
       return err('CONCURRENT_CHANGE');
     }
     if (stat.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
@@ -540,12 +539,12 @@ export function publishNewFile(
 export function syncDirectory(path: string): Result<void> {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | system.folderOnly);
   } catch {
     return err('IO_ERROR');
   }
   try {
-    fsyncSync(fd);
+    if (system.flushesFolders) fsyncSync(fd);
     return ok(undefined);
   } catch {
     return err('IO_ERROR');
@@ -665,7 +664,7 @@ export function listSourceDir(path: string, maxEntries: number): Result<readonly
   return listNames(path, maxEntries, () => {
     const stat = statPath(path);
     if (!stat.ok || stat.value === undefined) return stat;
-    return stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) ? stat : err('UNTRUSTED_FILE');
+    return stat.value.isDirectory() && system.isOwn(stat.value) ? stat : err('UNTRUSTED_FILE');
   });
 }
 
@@ -704,9 +703,11 @@ function descriptorIds(path: string, list: DescriptorLister): Result<readonly nu
 }
 
 // Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
-export function openFileDescriptors(list: DescriptorLister = readdirSync): Result<ReadonlyMap<number, BigIntStats>> {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd', list);
+export function openFileDescriptors(
+  list: DescriptorLister = readdirSync, rules: Pick<SystemRules, 'openFilesFolder'> = system,
+): Result<ReadonlyMap<number, BigIntStats>> {
+  if (rules.openFilesFolder === undefined) return err('IO_ERROR');
+  const ids = descriptorIds(rules.openFilesFolder, list);
   if (!ids.ok) return ids;
   const files = new Map<number, BigIntStats>();
   for (const fd of ids.value) {
