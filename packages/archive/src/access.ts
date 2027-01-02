@@ -83,6 +83,8 @@ export function checkAccess(folder: string): Result<void> {
 export function setAccess(folder: string): Result<void> {
   if (!system.hasAccessList) return ok(undefined);
   try {
+    // A new folder can hold entries of the folder above that do not count as inherited. The reset turns them into inherited ones.
+    run('icacls.exe', [folder, '/reset', '/q']);
     run('icacls.exe', [folder, '/inheritance:r', '/grant:r', `*${SYSTEM}:(OI)(CI)F`, `*${userId()}:(OI)(CI)F`, `*${OWNER}:(OI)(CI)(RC)`, '/q']);
   } catch {
     return err('UNTRUSTED_FILE');

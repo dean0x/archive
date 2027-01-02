@@ -18,6 +18,7 @@ if (process.platform === 'win32') {
   // Each store that a test makes below the home gets this access list.
   const tool = (name: string, args: readonly string[]) => execFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name), args, { encoding: 'utf8' });
   const id = /"(S-1-[0-9-]+)"\s*$/u.exec(tool('whoami.exe', ['/user', '/fo', 'csv', '/nh']))?.[1] ?? '';
+  tool('icacls.exe', [home, '/reset', '/q']);
   tool('icacls.exe', [home, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', `*${id}:(OI)(CI)F`, '*S-1-3-4:(OI)(CI)(RC)', '/q']);
 }
 

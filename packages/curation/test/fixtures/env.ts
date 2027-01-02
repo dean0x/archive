@@ -74,7 +74,8 @@ export function installHomeTrap(protectedDirs: readonly string[] = realSettingsD
       }
       return Reflect.apply(original, this, args);
     };
-    target[name] = guarded;
+    // `realpathSync` has a second form, `native`, which code under test uses too.
+    target[name] = Object.assign(guarded, 'native' in original ? { native: original.native } : {});
     restores.push(() => { target[name] = original; });
   };
   const host = fs as unknown as Record<string, unknown>;
