@@ -185,7 +185,7 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     const env = valueOf(programEnv({ root }, archive, vars, 'CLAUDE_CONFIG_DIR'));
     const args = ['dump', 'with "quotes"', '', 'spaces and a slash\\', 'a&b'];
     const child = startProgram(native, args, dir, env);
-    const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(vars), timers: realTimers,
+    const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(), timers: realTimers,
       limits: { runMs: WAIT_MS, killMs: 5_000 } });
     try {
       expect(await run.exit).toEqual({ kind: 'closed', code: 0 });
@@ -208,7 +208,7 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     const dir = mkdtempSync(join(native, '..', 'tree-'));
     const vars = { ...source(), Path: join(native, '..'), TEMP: dir };
     const env = valueOf(programEnv({ root }, archive, vars, 'CLAUDE_CONFIG_DIR'));
-    return { dir, vars, child: startProgram(native, ['tree', '0'], dir, env) };
+    return { dir, child: startProgram(native, ['tree', '0'], dir, env) };
   }
 
   it('leaves the grandchild alive when only the program stops', async () => {
@@ -229,9 +229,9 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
   }, 105_000);
 
   it.each(['request', 'timeout', 'output'])('stops the program, child and grandchild on %s', async trigger => {
-    const { dir, vars, child } = startTree();
+    const { dir, child } = startTree();
     const timeout: (() => void)[] = [];
-    const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(vars),
+    const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(),
       limits: { runMs: 60_000, killMs: 5_000 }, timers: { set: (fn, ms) => {
         timeout.push(fn);
         return realTimers.set(fn, ms);

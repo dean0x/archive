@@ -24,6 +24,7 @@ import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
 import { CLAUDE_CODE, CODEX_DRAFT, PI_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
 import type { Runner } from '../src/core/runners.js';
 import { parseDelta } from '../src/core/schema.js';
+import { RELEASE_WAIT_MS } from '../src/shell/children.js';
 import { logCurationError } from '../src/shell/errlog.js';
 import * as executable from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
@@ -32,8 +33,11 @@ import type { EnvMap, InstallDeps } from '../src/shell/install.js';
 import { setCuratorModel } from '../src/shell/model-config.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { CURATOR_ARGV, createSignInCheck, createVersionRunner, programEnv, runCurator, stopWindowsTree, watch } from '../src/shell/spawn.js';
+import {
+  CURATOR_ARGV, createSignInCheck, createVersionRunner, defaultCuratorLimits, programEnv, runCurator, stopWindowsTree, watch,
+} from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
+import { PURGE_POLL_MS } from '../src/shell/worker.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { builtBin } from '../../../tests/helpers/built-bin.js';
@@ -1087,22 +1091,35 @@ function stuckChild(): { readonly child: ChildLike; readonly kills: string[]; re
   return { child: child as unknown as ChildLike, kills, events };
 }
 
+const windowsLibraries = () => ['D:\\Windows\\SYSTEM32\\NTDLL.DLL'];
+
 describe('the Windows tree stop', () => {
-  it.each([
-    { source: { SYSTEMROOT: 'D:\\Windows' }, root: 'D:\\Windows' },
-    { source: { SYSTEMROOT: 'relative' }, root: 'C:\\Windows' },
-  ])('uses the Windows folder $root', ({ source, root }) => {
+  it('uses the Windows system folder on its installed drive', () => {
     const start = vi.fn(() => ({ status: 0 }));
-
-    stopWindowsTree(source, start)(123);
-
-    expect(start).toHaveBeenCalledWith(`${root}\\System32\\taskkill.exe`, ['/PID', '123', '/T', '/F'],
-      expect.objectContaining({ env: { SystemRoot: root } }));
+    vi.stubEnv('SystemRoot', 'C:\\Projects\\notes');
+    try {
+      expect(stopWindowsTree(windowsLibraries, start)(123)).toBe(true);
+      expect(start).toHaveBeenCalledWith('D:\\Windows\\SYSTEM32\\taskkill.exe', ['/PID', '123', '/T', '/F'],
+        expect.objectContaining({ cwd: 'D:\\Windows\\SYSTEM32', env: { SystemRoot: 'D:\\Windows' } }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
-  it.each([[0, true], [128, true], [1, false], [null, false]] as const)(
+  it('starts nothing when the Windows system folder is not available', () => {
+    const start = vi.fn(() => ({ status: 0 }));
+    const libraries = () => [
+      'System32\\ntdll.dll', '\\\\server\\Windows\\System32\\ntdll.dll', 'D:\\Windows\\..\\System32\\ntdll.dll',
+      'D:\\Windows\\System32\\ntdll.dll.bak', 'D:\\Windows\\System\\ntdll.dll',
+    ];
+
+    expect(stopWindowsTree(libraries, start)(123)).toBe(false);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([[0, true], [128, false], [1, false], [null, false]] as const)(
     'reports the outcome of the tree stop for exit status %s', (status, expected) => {
-      expect(stopWindowsTree({}, () => ({ status }))(123)).toBe(expected);
+      expect(stopWindowsTree(windowsLibraries, () => ({ status }))(123)).toBe(expected);
     },
   );
 
@@ -1110,11 +1127,36 @@ describe('the Windows tree stop', () => {
     ['an error', { status: 0, error: new Error('Could not start the tree stop') }],
     ['a time-out', { status: null, error: Object.assign(new Error('Tree stop took too long'), { code: 'ETIMEDOUT' }) }],
   ] as const)('reports a failed tree stop after %s', (_title, result) => {
-    expect(stopWindowsTree({}, () => result)(123)).toBe(false);
+    expect(stopWindowsTree(windowsLibraries, () => result)(123)).toBe(false);
   });
 });
 
 describe('the Windows stop handle', () => {
+  it('leaves time to release the claim after both tree stop attempts and waits', async () => {
+    const { child } = stuckChild();
+    const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
+    const timers: { fn: () => void; ms: number }[] = [];
+    const stopTimes: number[] = [];
+    const stopTree = stopWindowsTree(windowsLibraries, (_file, _args, { timeout }) => {
+      stopTimes.push(timeout ?? Infinity);
+      return { status: 1 };
+    });
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: (fn, ms) => { timers.push({ fn, ms }); return () => undefined; } },
+      limits: { ...defaultCuratorLimits('windows'), runMs: 100 },
+    });
+
+    const stopped = run.stop();
+    timers[1]?.fn();
+    timers[2]?.fn();
+
+    expect(await stopped).toEqual(err('IO_ERROR'));
+    const waits = timers.slice(1).map(({ ms }) => ms);
+    expect([...stopTimes, ...waits].reduce((sum, ms) => sum + ms, 0)).toBeLessThan(RELEASE_WAIT_MS - PURGE_POLL_MS);
+    expect([...stopTimes, ...waits]).toEqual([3_000, 3_000, 3_000, 3_000]);
+  });
+
   it.each([
     { title: 'reports an error when neither tree stop works', first: false, second: false, expected: { kind: 'unconfirmed' } },
     { title: 'confirms the stop when the second tree stop works', first: false, second: true, expected: { kind: 'closed', code: 0 } },
@@ -1123,7 +1165,8 @@ describe('the Windows stop handle', () => {
   ])('$title', async ({ first, second, expected }) => {
     const { child, events } = stuckChild();
     const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
-    const stopTree = vi.fn(() => second ?? false).mockReturnValueOnce(first);
+    const start = vi.fn(() => ({ status: second ? 0 : 128 })).mockReturnValueOnce({ status: first ? 0 : 1 });
+    const stopTree = stopWindowsTree(windowsLibraries, start);
     const timers: (() => void)[] = [];
     const run = watch(processState, '', {
       system: 'windows', stopTree, runner: CLAUDE_CODE,
@@ -1134,7 +1177,7 @@ describe('the Windows stop handle', () => {
     if (second !== undefined) timers[1]?.();
     events.emit('close', 0);
 
-    expect(stopTree).toHaveBeenCalledTimes(second === undefined ? 1 : 2);
+    expect(start).toHaveBeenCalledTimes(second === undefined ? 1 : 2);
     expect(await run.exit).toEqual(expected);
     expect(await stopped).toEqual(expected.kind === 'closed' ? ok(undefined) : err('IO_ERROR'));
   });
@@ -1172,16 +1215,16 @@ describe('the Windows stop handle', () => {
     expect(stopTree.mock.calls).toEqual(exited ? [] : [[123]]);
     expect(kills).toEqual([]);
     events.emit('close', 0);
-    expect(await stopped).toEqual(ok(undefined));
+    expect(await stopped).toEqual(exited ? err('IO_ERROR') : ok(undefined));
   });
 
   it.each([
-    { pid: 123, signalCode: 'SIGTERM' as const },
-    { pid: undefined, signalCode: null },
-    { pid: 0, signalCode: null },
-    { pid: -1, signalCode: null },
-    { pid: 1.5, signalCode: null },
-  ])('does not stop a tree without a live process ID: %o', async state => {
+    { pid: 123, signalCode: 'SIGTERM' as const, expected: err('IO_ERROR') },
+    { pid: undefined, signalCode: null, expected: ok(undefined) },
+    { pid: 0, signalCode: null, expected: ok(undefined) },
+    { pid: -1, signalCode: null, expected: ok(undefined) },
+    { pid: 1.5, signalCode: null, expected: ok(undefined) },
+  ])('does not stop a tree without a live process ID: %o', async ({ expected, ...state }) => {
     const { child, events, kills } = stuckChild();
     const processState = Object.assign(child, { ...state, exitCode: null });
     const stopTree = vi.fn(() => true);
@@ -1191,7 +1234,7 @@ describe('the Windows stop handle', () => {
     });
     const stopped = run.stop();
     events.emit('close', null);
-    expect(await stopped).toEqual(ok(undefined));
+    expect(await stopped).toEqual(expected);
     expect(stopTree).not.toHaveBeenCalled();
     expect(kills).toEqual([]);
   });

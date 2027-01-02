@@ -42,7 +42,9 @@ export const CHILD_TIMEOUT_MS = 180_000;
 export const CHILD_KILL_GRACE_MS = 5_000;
 
 const PROBE_MAX_OUTPUT = 4_096;
-const STOP_TREE_MS = 5_000;
+// Two attempts and two waits leave time for the worker to release the claim.
+const WINDOWS_TREE_STOP_MS = 3_000;
+const WINDOWS_STOP_GRACE_MS = 3_000;
 const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
 /** The file of the answer form in the working folder, for a program that reads it from a file. */
@@ -183,7 +185,7 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
 export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'> &
   Partial<Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>>;
 export type SpawnChild = (file: string, args: readonly string[], options: SpawnOptions) => ChildLike;
-/** Return true if the tree stopped or the program already ended. */
+/** Return true only if the stop of the tree is confirmed. */
 export type StopTree = (pid: number) => boolean;
 
 /** `set` starts a timer and returns the function that cancels it. */
@@ -273,19 +275,47 @@ export function startProgram(
 type SpawnTreeStop = (file: string, args: readonly string[], options: SpawnSyncOptions) =>
   Pick<SpawnSyncReturns<unknown>, 'status' | 'error'>;
 
+function loadedLibraries(): readonly unknown[] {
+  const report: NodeJS.ProcessReport & { excludeNetwork?: boolean } = process.report;
+  const { excludeEnv, excludeNetwork } = report;
+  try {
+    report.excludeEnv = true;
+    if (excludeNetwork !== undefined) report.excludeNetwork = true;
+    const data = report.getReport();
+    if ('sharedObjects' in data && Array.isArray(data.sharedObjects)) return data.sharedObjects;
+    return [];
+  } catch {
+    return [];
+  } finally {
+    report.excludeEnv = excludeEnv;
+    if (excludeNetwork !== undefined) report.excludeNetwork = excludeNetwork;
+  }
+}
+
+function windowsSystemFolder(libraries: readonly unknown[]): string | undefined {
+  for (const path of libraries) {
+    if (!isPhysicalPath(path, 'windows') || win32.basename(path).toLowerCase() !== 'ntdll.dll') continue;
+    const folder = win32.dirname(path);
+    if (win32.basename(folder).toLowerCase() === 'system32') return folder;
+  }
+  return undefined;
+}
+
 /** Use the system program to stop the tree. Wait only up to the limit. */
-export function stopWindowsTree(source: EnvMap, start: SpawnTreeStop = spawnSync): StopTree {
-  const value = envValue(source, 'SystemRoot', 'windows');
-  const systemFolder = isPhysicalPath(value, 'windows') ? value : 'C:\\Windows';
-  const path = win32.join(systemFolder, 'System32', 'taskkill.exe');
+export function stopWindowsTree(libraries = loadedLibraries, start: SpawnTreeStop = spawnSync): StopTree {
   return pid => {
-    const result = start(path, ['/PID', String(pid), '/T', '/F'], {
-      shell: false, windowsHide: true, stdio: 'ignore', timeout: STOP_TREE_MS, killSignal: 'SIGKILL',
-      env: { SystemRoot: systemFolder },
+    const folder = windowsSystemFolder(libraries());
+    if (folder === undefined) return false;
+    const result = start(win32.join(folder, 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
+      shell: false, windowsHide: true, stdio: 'ignore', timeout: WINDOWS_TREE_STOP_MS, killSignal: 'SIGKILL',
+      cwd: folder, env: { SystemRoot: win32.dirname(folder) },
     });
-    // Status 128 means the program already ended.
-    return result.error === undefined && (result.status === 0 || result.status === 128);
+    return result.error === undefined && result.status === 0;
   };
+}
+
+export function defaultCuratorLimits(system: SystemName = SYSTEM): CuratorLimits {
+  return { runMs: CHILD_TIMEOUT_MS, killMs: system === 'windows' ? WINDOWS_STOP_GRACE_MS : CHILD_KILL_GRACE_MS };
 }
 
 function withDefaults(deps: CuratorDeps): Resolved {
@@ -300,9 +330,9 @@ function withDefaults(deps: CuratorDeps): Resolved {
     provider: deps.provider,
     version: deps.version ?? createVersionRunner({ archive: deps.archive, env, runner, trusted }),
     spawn: deps.spawn ?? realSpawn,
-    stopTree: deps.stopTree ?? (pid => stopWindowsTree(env())(pid)),
+    stopTree: deps.stopTree ?? stopWindowsTree(),
     timers: deps.timers ?? realTimers,
-    limits: deps.limits ?? { runMs: CHILD_TIMEOUT_MS, killMs: CHILD_KILL_GRACE_MS },
+    limits: deps.limits ?? defaultCuratorLimits(),
     nameSuffix: deps.nameSuffix ?? randomSuffix,
   };
 }
@@ -427,6 +457,10 @@ function lineSplitter(visit: (line: string) => void): (chunk: Buffer) => void {
 
 type WatchDeps = Pick<Resolved, 'limits' | 'runner' | 'stopTree' | 'timers'> & { readonly system?: SystemName };
 
+function validPid(pid: ChildLike['pid']): pid is number {
+  return pid !== undefined && Number.isSafeInteger(pid) && pid > 0;
+}
+
 /**
  * Windows reserves the process ID while Node holds the handle open: both exitCode and signalCode are null.
  * Never use the ID after that, even if a pipe still waits for close.
@@ -437,7 +471,7 @@ function signalProgram(child: ChildLike, deps: WatchDeps, force: boolean): boole
     return;
   }
   const { pid } = child;
-  if (child.exitCode !== null || child.signalCode !== null || pid === undefined || !Number.isSafeInteger(pid) || pid < 1) return;
+  if (child.exitCode !== null || child.signalCode !== null || !validPid(pid)) return;
   const stopped = deps.stopTree(pid);
   if (force && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   return stopped;
@@ -484,6 +518,7 @@ export function watch(child: ChildLike, input: string, deps: WatchDeps): Watched
     reason ??= why;
     if (signalled) return;
     signalled = true;
+    if ((deps.system ?? SYSTEM) === 'windows' && validPid(child.pid)) treeStopped = false;
     signal(false);
     later(() => {
       signal(true);
