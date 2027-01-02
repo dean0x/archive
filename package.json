@@ -13,6 +13,7 @@
     "test": "vitest run",
     "test:perf": "vitest run --config vitest.perf.config.ts",
     "test:mixed": "vitest run --config vitest.mixed.config.ts",
+    "test:windows": "vitest run --config vitest.windows.config.ts",
     "pregen:rules": "npm run build --workspace @internal/contract",
     "gen:rules": "node packages/archive/scripts/port-gitleaks.ts",
     "gen:rules:check": "npm run gen:rules -- --check",
