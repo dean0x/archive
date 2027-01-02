@@ -16,7 +16,7 @@
   {
     "agent": "opencode",
     "version": "2.7.0",
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "archive": "0.5.0",
     "signedIn": false,
     "checks": {
@@ -26,12 +26,12 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "97c2967327fbaa1a20dccd1f030b1f34a7ec59ab996910fb7f515e2c56610b0c"
+    "code": "701f9e9bd22334beee0436f4cc15d1081812a51b9467fb4c3f7f0a83c697c6d0"
   },
   {
     "agent": "goose",
     "version": "1.64.0",
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "archive": "0.5.0",
     "signedIn": false,
     "checks": {
@@ -41,7 +41,7 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "9c4c778ddef6c2d23a31edce6e2a8f34c03873ddda65c5f5abce5d56adda0fb2"
+    "code": "490c4329ded3259144d6125e063298f0a2505a868d3e8ca8eaca4893798aedaf"
   },
   {
     "agent": "pi",
@@ -106,7 +106,7 @@
   {
     "agent": "crush",
     "version": "1.2.1",
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "archive": "0.5.0",
     "signedIn": false,
     "checks": {
@@ -116,12 +116,12 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "694a72e4f60200d52765c576ada21831ae8666e7ab2b5444b61115fee7626ed8"
+    "code": "26da11b8bbee73513492547a669a9d5f02711ec945dce25a6de6590edab6736b"
   },
   {
     "agent": "cline",
     "version": "3.0.77",
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "archive": "0.5.0",
     "signedIn": false,
     "checks": {
@@ -131,12 +131,12 @@
       "wake": "not applicable: no entry and no hook",
       "wayOut": "not applicable: no entry and no hook"
     },
-    "code": "3bed17cda32c711059392d46d549200ee71d0273e781dd2e2658939cf55453f7"
+    "code": "9d162371411a25feda76991390afb2488c57376e4d5bc48160e19f0e3a50d618"
   },
   {
     "agent": "aider",
     "version": "0.86.2",
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "archive": "0.5.0",
     "signedIn": false,
     "checks": {
@@ -146,6 +146,6 @@
       "wake": "not applicable: no entry and no hook",
       "wayOut": "not applicable: no entry and no hook"
     },
-    "code": "3bed17cda32c711059392d46d549200ee71d0273e781dd2e2658939cf55453f7"
+    "code": "9d162371411a25feda76991390afb2488c57376e4d5bc48160e19f0e3a50d618"
   }
 ]
