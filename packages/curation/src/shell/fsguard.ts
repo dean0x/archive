@@ -4,7 +4,6 @@ import {
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
-import { repairPublishedFile } from '@internal/archive/fsx';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -27,19 +26,19 @@ function errorCode(cause: unknown): unknown {
 
 /** Owner, type, mode and link count of a private leaf. A link is never a regular file or a directory. */
 export function isPrivateStat(
-  stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
+  stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind, links: 1n | 2n = 1n,
 ): boolean {
   if (stat.uid !== BigInt(uid)) return false;
   if (kind === 'directory') return stat.isDirectory() && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return stat.isFile() && stat.nlink === 1n && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  return stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
 }
 
 /** Return the stat of a private leaf, undefined when absent, or UNTRUSTED_FILE for anything else. */
-export function inspectLeaf(path: string, kind: LeafKind): Result<BigIntStats | undefined> {
+export function inspectLeaf(path: string, kind: LeafKind, links: 1n | 2n = 1n): Result<BigIntStats | undefined> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   try {
     const stat = lstatSync(path, { bigint: true });
-    return isPrivateStat(stat, process.getuid?.() ?? -1, kind) ? ok(stat) : err('UNTRUSTED_FILE');
+    return isPrivateStat(stat, process.getuid?.() ?? -1, kind, links) ? ok(stat) : err('UNTRUSTED_FILE');
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
   }
@@ -114,7 +113,9 @@ export interface FileEnds {
 }
 
 /** Read the first and the last bytes of a leaf that must still be the inspected file, and its size, on one handle. */
-export function readFileEnds(path: string, expected: FileIdentity, headLength: number, tailLength: number): Result<FileEnds> {
+export function readFileEnds(
+  path: string, expected: FileIdentity, headLength: number, tailLength: number, links: 1n | 2n = 1n,
+): Result<FileEnds> {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
@@ -123,7 +124,7 @@ export function readFileEnds(path: string, expected: FileIdentity, headLength: n
   }
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file')) return err('UNTRUSTED_FILE');
+    if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file', links)) return err('UNTRUSTED_FILE');
     const read = (length: number, position: bigint): Buffer => {
       const bytes = Buffer.alloc(length);
       return bytes.subarray(0, readSync(fd, bytes, 0, length, position));
@@ -493,10 +494,33 @@ export function syncUserFile(path: string, expected: FileIdentity): Result<void>
   }
 }
 
+/** Remove only the temporary name of a complete publish. The caller checks ancestors. */
 export function repairUserPublish(path: string, maxBytes: number, matches: (bytes: Buffer) => boolean): boolean {
-  const prefix = `${basename(path)}.`;
-  return repairPublishedFile(path, maxBytes, matches,
-    name => name.startsWith(prefix) && /^[0-9a-f]{16}\.tmp(?![\s\S])/u.test(name.slice(prefix.length)));
+  const found = inspectLeaf(path, 'file', 2n);
+  if (!found.ok || found.value === undefined || !Number.isSafeInteger(maxBytes) || found.value.size > BigInt(maxBytes)) return false;
+  const stat = found.value;
+  const folder = dirname(path);
+  const parent = inspectUserLeaf(folder, 'directory');
+  if (!parent.ok || parent.value === undefined || (parent.value.mode & 0o022n) !== 0n) return false;
+  try {
+    const read = readFileEnds(path, stat, Number(stat.size) + 1, 0, 2n);
+    if (!read.ok || read.value.size !== stat.size || BigInt(read.value.head.length) !== stat.size || !matches(read.value.head)) return false;
+    const original = (name: string): boolean => {
+      const leaf = inspectLeaf(name, 'file', 2n);
+      return leaf.ok && leaf.value !== undefined && sameFile(leaf.value, stat) &&
+        leaf.value.size === stat.size && leaf.value.mtimeNs === stat.mtimeNs;
+    };
+    const prefix = `${basename(path)}.`;
+    const stage = boundedNames(folder, 100_000)?.find(name => name.startsWith(prefix) &&
+      /^[0-9a-f]{16}\.tmp(?![\s\S])/u.test(name.slice(prefix.length)) && original(join(folder, name)));
+    const current = inspectUserLeaf(folder, 'directory');
+    if (stage === undefined || !current.ok || current.value === undefined || !sameFile(current.value, parent.value) ||
+        (current.value.mode & 0o022n) !== 0n || !original(path)) return false;
+    unlinkSync(join(folder, stage));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

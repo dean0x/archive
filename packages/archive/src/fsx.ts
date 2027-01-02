@@ -189,11 +189,10 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
 /** The caller checks ancestors. Only remove a proven staging name, never the published name. */
 export function repairPublishedFile(
   path: string, maxBytes: number, matches: (bytes: Buffer) => boolean,
-  stageName?: (name: string) => boolean,
 ): boolean {
   const prefix = `${basename(path)}.`;
-  const isStage = stageName ?? ((name: string) => name.startsWith(prefix) &&
-    /^[1-9][0-9]{0,15}\.[0-9a-f]{24}\.tmp(?![\s\S])/u.test(name.slice(prefix.length)));
+  const isStage = (name: string): boolean => name.startsWith(prefix) &&
+    /^[1-9][0-9]{0,15}\.[0-9a-f]{24}\.tmp(?![\s\S])/u.test(name.slice(prefix.length));
   const opened = openOnce(path, 'read', false, 2n);
   if (!opened.ok) return false;
   const { fd, stat } = opened.value;
