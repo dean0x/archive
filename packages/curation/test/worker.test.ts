@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +12,7 @@ import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
+import { CLAUDE_CODE } from '../src/core/runners.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
@@ -22,8 +24,8 @@ import { runCommand } from '../src/shell/cli.js';
 import { logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { realTimers } from '../src/shell/spawn.js';
-import type { CuratorRequest } from '../src/shell/spawn.js';
+import { realTimers, watch } from '../src/shell/spawn.js';
+import type { ChildLike, CuratorRequest } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemPut, ItemWrite } from '../src/shell/store.js';
 import { DEFAULT_SCAN_LIMITS, deliverArchive, scanArchive } from '../src/shell/worker-scan.js';
@@ -1012,6 +1014,38 @@ describe('TP-83 the 300-second watchdog exits safely and a later worker takes ov
     expect(await rig.go()).toMatchObject({ status: 'committed' });
     expect(rig.requests).toHaveLength(2);
     expect(countOf(rig, 'claims')).toBe(0);
+  });
+});
+
+describe('the claim after a model call fails', () => {
+  it.each([
+    { title: 'keeps the claim when the model times out and the tree stop is not confirmed', timedOut: true, claims: 1 },
+    { title: 'releases the claim when the model fails and its exit is confirmed', timedOut: false, claims: 0 },
+  ])('$title', async ({ timedOut, claims }) => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const events = new EventEmitter();
+    const child = Object.assign(events, { pid: 123, exitCode: null, signalCode: null, stdin: null, stdout: null,
+      kill: () => true }) as unknown as ChildLike;
+    const stopTree = vi.fn(() => false);
+    rig.script(() => {
+      const model = watch(child, '', { system: 'windows', stopTree, runner: CLAUDE_CODE,
+        timers: rig.timers, limits: { runMs: 100, killMs: 10 } });
+      return { result: model.exit.then(() => err('IO_ERROR')), stop: model.stop };
+    });
+
+    const running = rig.go();
+    if (timedOut) {
+      rig.timers.fire(100);
+      rig.timers.fire(10);
+    }
+    events.emit('close', 1);
+
+    expect(stopTree).toHaveBeenCalledTimes(timedOut ? 2 : 0);
+    expect(countOf(rig, 'claims')).toBe(1);
+    expect(await running).toMatchObject(timedOut ? { status: 'watchdog', reason: 'child-not-stopped' }
+      : { status: 'failed', reason: 'IO_ERROR' });
+    expect(countOf(rig, 'claims')).toBe(claims);
   });
 });
 

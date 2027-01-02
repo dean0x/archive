@@ -514,8 +514,8 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   unwatch();
   control.track(undefined);
   const ended = control.reason();
-  if (reply === undefined || ended !== undefined) {
-    // The run ended while the child ran. Its output is stale whatever it holds. The claim stays in two cases. The
+  if (reply === undefined || ended !== undefined || (!reply.ok && reply.error.code === 'IO_ERROR')) {
+    // If the run ended while the child ran, its output is stale. The claim stays in two cases. The
     // watchdog ended the run: the claim stays for the takeover. The exit of the child is not confirmed: the claim stays,
     // so that no forget can purge while the child may still read. A stop request with a confirmed exit gives it back.
     const confirmed = await child.stop();
@@ -523,7 +523,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       logCode(run, confirmed.error.code);
       return outcome('watchdog', 'child-not-stopped');
     }
-    return endedOutcome(ended);
+    if (reply === undefined || ended !== undefined) return endedOutcome(ended);
   }
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
