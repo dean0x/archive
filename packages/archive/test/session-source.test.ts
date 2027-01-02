@@ -30,7 +30,26 @@ it('finds a session under another name for its project folder', () => {
   expect(findSession(p, root, folders, SESSION, undefined, {}, rulesFor('win32'))).toEqual(ok({
     folder: 'other-name', main: { key: 'main', path: main }, subagents: [],
   }));
-  expect(findSession(p, root, folders, SESSION, undefined, {}, rulesFor('darwin'))).toEqual(err('NOT_FOUND'));
+  for (const host of ['darwin', 'linux'] as const) {
+    expect(findSession(p, root, folders, SESSION, undefined, {}, rulesFor(host))).toEqual(err('NOT_FOUND'));
+  }
+});
+
+it('keeps the Git error when only the second search finds a source', () => {
+  const p = unwrap(checkActiveProject(initializedRoot()));
+  const root = emptyRoot();
+  source(root, 'other-name', { cwd: p.root });
+  const cache = new Map([[p.root, err('GIT_FAILED')]]);
+
+  expect(findSession(p, root, [encodeFolderName(p.root)], SESSION, cache, {}, rulesFor('win32')))
+    .toEqual(err('GIT_FAILED'));
+});
+
+it('reports a source folder that it cannot list', () => {
+  const p = unwrap(checkActiveProject(initializedRoot()));
+  const file = source(emptyRoot(), 'other-name', { cwd: p.root });
+
+  expect(findSession(p, file, [], SESSION, undefined, {}, rulesFor('win32'))).toEqual(err('UNTRUSTED_FILE'));
 });
 
 it('does not take a session from another project', () => {

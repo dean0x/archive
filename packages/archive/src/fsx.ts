@@ -187,6 +187,13 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
   });
 }
 
+function inspectPublishFolder(folder: string): Result<BigIntStats | undefined> {
+  const dir = statPath(folder);
+  if (!dir.ok || dir.value === undefined) return dir;
+  return dir.value.isDirectory() && system.isOwn(dir.value) && system.modeBits(dir.value, 0o022) === 0
+    ? dir : err('UNTRUSTED_FILE');
+}
+
 /** The caller checks ancestors. Only remove a proven staging name, never the published name. */
 export function repairPublishedFile(
   path: string, maxBytes: number, matches: (bytes: Buffer) => boolean,
@@ -208,12 +215,7 @@ export function repairPublishedFile(
       } catch { return false; }
     };
     if (!matchesFile()) return false;
-    const inspectFolder = (): Result<BigIntStats | undefined> => {
-      const dir = statPath(folder);
-      if (!dir.ok || dir.value === undefined) return dir;
-      return dir.value.isDirectory() && system.isOwn(dir.value) && system.modeBits(dir.value, 0o022) === 0
-        ? dir : err('UNTRUSTED_FILE');
-    };
+    const inspectFolder = () => inspectPublishFolder(folder);
     const names = listNames(folder, 100_000, inspectFolder);
     if (!names.ok) return false;
     const original = (name: string): boolean => {
@@ -396,6 +398,19 @@ export interface StagedFile {
   readonly discard: () => void;
 }
 
+function stagingPath(path: string, nameFor: (base: string) => Result<string>): Result<string> {
+  try {
+    const name = nameFor(basename(path));
+    if (!name.ok) return name;
+    const parsed = parseStagingName(name.value);
+    if (!parsed.ok) return parsed;
+    const temp = join(dirname(path), parsed.value);
+    return temp === path ? err('BAD_INPUT') : ok(temp);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
 /** The first half of `atomicWrite`: the temp file. The caller commits it or discards it. */
 export function stageWrite(
   path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
@@ -403,17 +418,9 @@ export function stageWrite(
 ): Result<StagedFile> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
-  let temp: string;
-  try {
-    const name = nameFor(basename(path));
-    if (!name.ok) return name;
-    const parsed = parseStagingName(name.value);
-    if (!parsed.ok) return parsed;
-    temp = join(dirname(path), parsed.value);
-    if (temp === path) return err('BAD_INPUT');
-  } catch {
-    return err('IO_ERROR');
-  }
+  const name = stagingPath(path, nameFor);
+  if (!name.ok) return name;
+  const temp = name.value;
   let created: BigIntStats | undefined;
   // Only the file that this call made is removed. A file of another writer at the temp name stays.
   const hookLimit = sync === false && system.busyLimitMs > 0 ? HOOK_FILE_WAIT_MS : undefined;

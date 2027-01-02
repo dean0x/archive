@@ -60,7 +60,7 @@ function subagentSources(folderPath: string, sessionId: SessionId, requireAll: b
  * session has no `cwd` yet, the result is `no-cwd-yet`: Claude Code can still write it.
  */
 function findInFolders(
-  p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options: LocateOptions = {},
+  p: ProjectRef, root: string, folders: Iterable<string>, sessionId: SessionId, cache?: RootCache, options: LocateOptions = {},
 ): Result<LocatedSession | 'no-cwd-yet'> {
   const id = parseSessionId(sessionId);
   if (!id.ok) return id;
@@ -99,6 +99,15 @@ function findInFolders(
   return noCwdYet && refusal === 'NOT_FOUND' ? ok('no-cwd-yet') : err(refusal);
 }
 
+/** Check each extra folder just before use. Stop at the first match. */
+function* otherFolders(root: string, names: readonly string[], known: ReadonlySet<string>): Iterable<string> {
+  for (const name of names) {
+    if (known.has(name)) continue;
+    const stat = statPath(join(root, name));
+    if (stat.ok && stat.value?.isDirectory()) yield name;
+  }
+}
+
 /** A session can use another name for the same folder. The source still needs a `cwd` in this project. */
 export function findSession(
   p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options?: LocateOptions,
@@ -107,14 +116,8 @@ export function findSession(
   const found = findInFolders(p, root, folders, sessionId, cache, options);
   if (!rules.foldersHaveMoreNames || found.ok || found.error.code !== 'NOT_FOUND') return found;
   const names = listSourceDir(root, MAX_SOURCE_FOLDERS);
-  if (!names.ok) return found;
-  const known = new Set(folders);
-  const others = names.value.filter(name => {
-    if (known.has(name)) return false;
-    const stat = statPath(join(root, name));
-    return stat.ok && stat.value?.isDirectory() === true;
-  });
-  return findInFolders(p, root, others, sessionId, cache, options);
+  if (!names.ok) return names;
+  return findInFolders(p, root, otherFolders(root, names.value, new Set(folders)), sessionId, cache, options);
 }
 
 /** `findSession` for a caller that needs the sources now: a session with no `cwd` yet is `NOT_A_PROJECT`. */

@@ -58,21 +58,30 @@ export const system = rulesFor(process.platform);
 export type BusyRules = Pick<SystemRules, 'busyLimitMs'>;
 export const HOOK_FILE_WAIT_MS = 30;
 
-/** Retry a file operation if the host reports that the file is held. Return a failed check without a retry. */
+const MAX_BUSY_TRIES = 20;
+const FIRST_WAIT_MS = 5;
+const MAX_WAIT_MS = 50;
+
+/** Retry only a held file. A failed check or a late wake ends the wait. */
 export function whileBusy<T>(run: () => T, limitMs?: number, rules: BusyRules = system): T {
   const limit = Math.min(limitMs ?? rules.busyLimitMs, rules.busyLimitMs);
-  if (!(limit >= 5)) return run();
+  if (!(limit > FIRST_WAIT_MS)) return run();
   const end = performance.now() + limit;
-  const signal = new Int32Array(new SharedArrayBuffer(4));
-  for (let tries = 0, pause = 5; tries < 19; tries += 1, pause = Math.min(pause * 2, 50)) {
+  const signal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  let pause = FIRST_WAIT_MS;
+  let held: unknown;
+  for (let attempt = 1; attempt <= MAX_BUSY_TRIES; attempt += 1) {
     try {
       return run();
     } catch (cause) {
       const code = typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
-      if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || performance.now() + pause > end) throw cause;
-      Atomics.wait(signal, 0, 0, pause);
-      if (performance.now() >= end) throw cause;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw cause;
+      held = cause;
     }
+    if (attempt === MAX_BUSY_TRIES || performance.now() + pause >= end) break;
+    Atomics.wait(signal, 0, 0, pause);
+    if (performance.now() >= end) break;
+    pause = Math.min(pause * 2, MAX_WAIT_MS);
   }
-  return run();
+  throw held;
 }

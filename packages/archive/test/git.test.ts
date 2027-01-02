@@ -151,6 +151,17 @@ it.each([false, true])('opens a moved worktree only after a repair in the main c
   expect(gitCommonDir(moved)).toEqual(ok(common));
 });
 
+it('refuses a linked worktree whose marker points to another file', () => {
+  const { admin, common, linked } = linkedCheckout();
+  const marker = join(linked, NAMES.gitDir);
+  const saved = `${marker}.saved`;
+  renameSync(marker, saved);
+  symlinkSync(saved, marker);
+  gitCalls.mockReturnValueOnce(Buffer.from(`${common}\n${admin}\n${linked}\ntrue\nfalse\n`));
+
+  expect(gitCommonDir(linked, {}, rulesFor('win32'))).toEqual(err('NOT_A_PROJECT'));
+});
+
 it.each(['absent', 'link'] as const)('refuses a worktree with an %s project record', form => {
   const { admin, linked } = linkedCheckout();
   const file = join(admin, 'gitdir');

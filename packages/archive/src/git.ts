@@ -159,8 +159,9 @@ function pointsBack(admin: string, top: string, rules: GitPathRules): boolean {
   const name = file.value.bytes.toString('utf8').replace(/\r?\n$/u, '');
   if (name.length === 0 || CONTROL.test(name)) return false;
   try {
-    return rules.fromGit(realpathSync.native(resolve(admin, name))) ===
-      rules.fromGit(join(realpathSync.native(top), NAMES.gitDir));
+    // Resolve the folder, not the marker. The marker itself must not be a link.
+    const folder = rules.fromGit(realpathSync.native(top));
+    return rules.fromGit(realpathSync.native(resolve(admin, name))) === join(folder, NAMES.gitDir);
   } catch {
     return false;
   }

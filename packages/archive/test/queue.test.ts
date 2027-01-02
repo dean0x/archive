@@ -87,6 +87,32 @@ describe('enqueue', () => {
     }
   });
 
+  it.each(['target', 'temp'])('keeps a new file at the queue %s name after a wait', which => {
+    const next = join(p.root, 'next');
+    writeFileSync(next, 'other item', { mode: 0o600 });
+    let changed = '';
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      changed = String(which === 'target' ? to : from);
+      throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+    });
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      fs.renameSync(next, changed);
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(enqueue(p, input(), { rules: rulesFor('win32') })).toMatchObject({ error: { code: 'CONCURRENT_CHANGE' } });
+      expect(readFileSync(changed, 'utf8')).toBe('other item');
+      expect(names()).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+      rename.mockRestore();
+      wait.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it('writes no item and raises the overflow flag once the queue holds its bound', async () => {
     for (let i = 0; i < 3; i += 1) unwrap(await enqueue(p, input(), { bound: 3, clock: () => 1_000 + i }));
     expect(unwrap(await enqueue(p, input(), { bound: 3 }))).toBe('overflow');
