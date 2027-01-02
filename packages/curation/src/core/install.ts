@@ -1,5 +1,7 @@
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { SYSTEMS } from './system.js';
+import type { SystemName } from './system.js';
 
 /** The install record: a sibling of the git anchor that names the one `claude` file that curation may launch. */
 export const INSTALL_RECORD_NAME = `${NAMES.anchorPrefix}curation-install`;
@@ -14,7 +16,7 @@ const VERSION = /^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$/u;
 export const RECORD_VERSION = 1;
 const RECORD_KEYS = ['dev', 'ino', 'path', 'v'] as const;
 
-/** The executable's physical path, device and inode, and the launcher path if it differs from the target. */
+/** The executable's physical path, device and inode, and the launcher path when the program can move or change. */
 export interface InstallRecord {
   readonly path: string;
   readonly dev: string;
@@ -23,11 +25,16 @@ export interface InstallRecord {
 }
 
 /** True for a physical absolute path: no empty, `.` or `..` part, no control character and a bounded length. */
-export function isPhysicalPath(path: unknown): path is string {
-  if (typeof path !== 'string' || path.length < 2 || path.length > MAX_PATH_BYTES) return false;
-  if (!path.startsWith('/') || CONTROL.test(path)) return false;
-  return path.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..');
+export function isPhysicalPath(path: unknown, system: SystemName = 'posix'): path is string {
+  if (typeof path !== 'string' || path.length < 2 || path.length > MAX_PATH_BYTES || CONTROL.test(path)) return false;
+  if (system === 'windows') {
+    return /^[A-Za-z]:\\/u.test(path) && path.slice(3).split('\\').every(part =>
+      part !== '' && !/[<>:"/|?*]|[. ]$/u.test(part));
+  }
+  return path.startsWith('/') && path.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..');
 }
+
+const recordPath = (path: unknown): path is string => isPhysicalPath(path) || isPhysicalPath(path, 'windows');
 
 export function encodeInstallRecord(record: InstallRecord): Uint8Array {
   const { path, dev, ino, launcher } = record;
@@ -59,10 +66,10 @@ export function hasExactKeys(values: RecordValues, expected: readonly string[]):
  * with a launcher has its key, so its value is never `undefined`.
  */
 export function recordedExecutable({ path, dev, ino, launcher }: RecordValues): InstallRecord | undefined {
-  if (!isPhysicalPath(path)) return undefined;
+  if (!recordPath(path)) return undefined;
   if (typeof dev !== 'string' || !DECIMAL.test(dev) || typeof ino !== 'string' || !DECIMAL.test(ino)) return undefined;
   if (launcher === undefined) return { path, dev, ino };
-  return isPhysicalPath(launcher) ? { path, dev, ino, launcher } : undefined;
+  return recordPath(launcher) ? { path, dev, ino, launcher } : undefined;
 }
 
 /** Parse the exact keys and the executable that they name. */
@@ -84,11 +91,15 @@ export function sameExecutable(a: InstallRecord, b: InstallRecord): boolean {
  * The folders of a search path value, in order. An empty or relative entry means the current folder in a shell, so
  * it is never searched. A repeated entry counts once. At most `MAX_PATH_DIRECTORIES` entries are read.
  */
-export function pathDirectories(value: string | undefined): readonly string[] {
+export function pathDirectories(value: string | undefined, system: SystemName = 'posix'): readonly string[] {
   if (value === undefined) return [];
   const seen = new Set<string>();
-  for (const entry of value.split(':', MAX_PATH_DIRECTORIES)) {
-    if (entry.startsWith('/') && entry.length <= MAX_PATH_BYTES && !CONTROL.test(entry)) seen.add(entry);
+  for (const entry of value.split(SYSTEMS[system].separator, MAX_PATH_DIRECTORIES)) {
+    if (system === 'windows') {
+      const unquoted = entry.startsWith('"') && entry.endsWith('"') ? entry.slice(1, -1) : entry;
+      const path = unquoted.replaceAll('/', '\\').replace(/\\$/u, '');
+      if (isPhysicalPath(path, system)) seen.add(path);
+    } else if (entry.startsWith('/') && entry.length <= MAX_PATH_BYTES && !CONTROL.test(entry)) seen.add(entry);
   }
   return [...seen];
 }

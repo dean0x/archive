@@ -11,7 +11,7 @@ import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, UpgradeContext, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
-import { checkRecorded, locateProgram } from './executable.js';
+import { checkRecorded, locateProgram, programMissing } from './executable.js';
 import { GIT_TIMEOUT_MS } from './git.js';
 import { refreshIndexFile, removeIndexFile } from './index-file.js';
 import { readLegacyLedger } from './legacy-ledger.js';
@@ -118,7 +118,7 @@ export function findRunner(
   p: Pick<ProjectRef, 'root'>, deps: Pick<InstallDeps, 'archive' | 'env' | 'runners'>, agent: string,
 ): ShellResult<InstallRecord> {
   const row = runnerOf(agent, deps.runners);
-  return row === undefined ? err('BAD_INPUT') : locateProgram(p, deps.archive, row.program, deps.env().PATH);
+  return row === undefined ? err('BAD_INPUT') : locateProgram(p, deps.archive, row.program, deps.env());
 }
 
 function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, managed: boolean): ShellResult<RecordChange> {
@@ -134,8 +134,8 @@ function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, mana
 function planFixed(p: ProjectRef, deps: InstallDeps, agent: RunnerAgent, provider: string | undefined): ShellResult<RecordChange | undefined> {
   const row = runnerOf(agent, deps.runners);
   if (row === undefined) return ok(undefined);
-  const found = locateProgram(p, deps.archive, row.program, deps.env().PATH);
-  if (!found.ok) return found.error.code === 'NOT_FOUND' ? ok(undefined) : found;
+  const found = locateProgram(p, deps.archive, row.program, deps.env());
+  if (!found.ok) return programMissing(found.error.code) ? ok(undefined) : found;
   return ok(programChange(agent, found.value, provider));
 }
 
@@ -146,9 +146,9 @@ function planFixed(p: ProjectRef, deps: InstallDeps, agent: RunnerAgent, provide
 function planFirst(p: ProjectRef, deps: InstallDeps, managed: boolean): ShellResult<RecordChange | undefined> {
   const choosable = (deps.runners ?? RUNNERS).filter(row => row.choiceCheck !== null && (!managed || row.agent === 'claude-code'));
   for (const { agent, program } of choosable) {
-    const found = locateProgram(p, deps.archive, program, deps.env().PATH);
+    const found = locateProgram(p, deps.archive, program, deps.env());
     if (found.ok) return ok(programChange(agent, found.value));
-    if (found.error.code !== 'NOT_FOUND') return found;
+    if (!programMissing(found.error.code)) return found;
   }
   return ok(choosable.length === 0 ? undefined : openChange(choosable.map(row => row.agent)));
 }

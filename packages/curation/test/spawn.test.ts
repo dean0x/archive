@@ -21,7 +21,7 @@ import {
 } from '../src/core/install.js';
 import { parseCuratorModel } from '../src/core/model.js';
 import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
-import { CODEX_DRAFT, PI_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
+import { CLAUDE_CODE, CODEX_DRAFT, PI_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
 import type { Runner } from '../src/core/runners.js';
 import { parseDelta } from '../src/core/schema.js';
 import { logCurationError } from '../src/shell/errlog.js';
@@ -32,7 +32,7 @@ import type { EnvMap, InstallDeps } from '../src/shell/install.js';
 import { setCuratorModel } from '../src/shell/model-config.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { CURATOR_ARGV, createSignInCheck, createVersionRunner, runCurator } from '../src/shell/spawn.js';
+import { CURATOR_ARGV, createSignInCheck, createVersionRunner, runCurator, watch } from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
@@ -1065,6 +1065,46 @@ function stuckChild(): { readonly child: ChildLike; readonly kills: string[]; re
   });
   return { child: child as unknown as ChildLike, kills, events };
 }
+
+describe('the Windows stop handle', () => {
+  it.each([false, true])('does not reuse the process ID after exit (exit before first stop: %s)', async exited => {
+    const { child, events, kills } = stuckChild();
+    const processState = Object.assign(child, { pid: 123, exitCode: exited ? 0 : null, signalCode: null });
+    const stopTree = vi.fn();
+    const timers: (() => void)[] = [];
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: fn => { timers.push(fn); return () => undefined; } }, limits: { runMs: 100, killMs: 10 },
+    });
+    const stopped = run.stop();
+    expect(stopTree.mock.calls).toEqual(exited ? [] : [[123]]);
+
+    processState.exitCode = 0;
+    timers[1]?.();
+    expect(stopTree.mock.calls).toEqual(exited ? [] : [[123]]);
+    expect(kills).toEqual([]);
+    events.emit('close', 0);
+    expect(await stopped).toEqual(ok(undefined));
+  });
+
+  it('tries the tree again before forcing the root and bounds the wait for exit', async () => {
+    const { child, kills } = stuckChild();
+    const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
+    const attempts: number[] = [];
+    const timers: (() => void)[] = [];
+    const run = watch(processState, '', {
+      system: 'windows', stopTree: pid => { expect(kills).toEqual([]); attempts.push(pid); }, runner: CLAUDE_CODE,
+      timers: { set: fn => { timers.push(fn); return () => undefined; } }, limits: { runMs: 100, killMs: 10 },
+    });
+    const stopped = run.stop();
+    expect(attempts).toEqual([123]);
+    timers[1]?.();
+    expect(attempts).toEqual([123, 123]);
+    expect(kills).toEqual(['SIGKILL']);
+    timers[2]?.();
+    expect(await stopped).toEqual(err('IO_ERROR'));
+  });
+});
 
 describe('the time limit and the stop handle', () => {
   // TP-57

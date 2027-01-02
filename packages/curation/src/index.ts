@@ -92,13 +92,12 @@ export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.ope
 /** The line of `init` about the runner that is set. A call before the load gives none. */
 export const writerNote = (p: ProjectRef): string | undefined => loaded?.writerNote(p);
 /** The line of `init` while the program of the set runner is not found. A call before the load gives none. */
-export const missingRunnerNote = (p: ProjectRef): string | undefined => loaded?.missingRunnerNote(p);
+export const missingRunnerNote: Lifecycle['missingRunnerNote'] = (p, unsupportedOnly) => loaded?.missingRunnerNote(p, unsupportedOnly);
 export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
   step(lifecycle => lifecycle.setCuratorModel(p, model));
 /** The names that `init --curator` takes in this version. A call before the load gives none. */
 export const curatorNames = (): readonly string[] => loaded?.curatorNames() ?? [];
-export const findCurator = (p: Pick<ProjectRef, 'root'>, agent: string): Result<void> =>
-  step(lifecycle => lifecycle.findCurator(p, agent));
+export const findCurator: Lifecycle['findCurator'] = (p, agent) => loaded?.findCurator(p, agent) ?? err('INTERNAL');
 /** `init --curator`: set this curator before the install of the modules, which then finds it set. */
 export const chooseCurator = (p: ProjectRef, agent: string): Result<boolean> =>
   step(lifecycle => lifecycle.chooseCurator(p, agent));

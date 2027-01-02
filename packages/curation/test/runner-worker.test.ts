@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
+import { toContractResult } from '../src/core/errors.js';
 import { encodeInstallRecord, INSTALL_RECORD_NAME } from '../src/core/install.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import type { RunnerAgent, RunnerRecord } from '../src/core/runner-record.js';
@@ -45,7 +46,7 @@ function openRig(...names: readonly RunnerAgent[]): Rig {
 }
 
 const identityOf = (rig: Rig, programs: StandIns, name: ProgramName) =>
-  unwrap(locateProgram(rig.project.project, rig.tap.archive, name, programs.path()));
+  unwrap(toContractResult(locateProgram(rig.project.project, rig.tap.archive, name, { PATH: programs.path() })));
 
 /** A project whose fixed runner is Codex or Pi, with its stand-in. */
 function fixedRig(programs: StandIns, agent: 'codex' | 'pi', provider?: string): Rig {

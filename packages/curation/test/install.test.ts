@@ -29,6 +29,7 @@ import { doctor } from '../src/shell/doctor.js';
 import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
+import { windowsProgramFolders } from '../src/shell/executable.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
@@ -197,6 +198,31 @@ describe('core', () => {
     expect(pathDirectories('/a::b:/c:/a:./d')).toEqual(['/a', '/c']);
     const many = Array.from({ length: 200 }, (_, index) => `/d${index}`).join(':');
     expect(pathDirectories(many)).toHaveLength(64);
+  });
+
+  it('reads only complete Windows search paths and keeps their order', () => {
+    const value = String.raw`"C:/Program Files/Claude/";D:\tools\;C:\;relative;\\server\share;C:\a\..\b;C:\a:stream;D:\tools`;
+    expect(pathDirectories(value, 'windows')).toEqual(['C:\\Program Files\\Claude', 'D:\\tools']);
+    const many = Array.from({ length: 65 }, (_, index) => `C:\\d${index}`).join(';');
+    expect(pathDirectories(many, 'windows')).toHaveLength(64);
+  });
+
+  it('keeps Windows program records but refuses paths that Windows can reinterpret', () => {
+    const path = 'C:\\Programs\\claude.exe';
+    const record = { path, dev: '12', ino: '34', launcher: path };
+    expect(parseInstallRecord(encodeInstallRecord(record))).toEqual(ok(record));
+    expect(isPhysicalPath(path, 'windows')).toBe(true);
+    expect(isPhysicalPath(path, 'posix')).toBe(false);
+    for (const value of ['C:claude.exe', 'C:\\', 'C:\\a\\\\b', 'C:\\a\\.\\b', 'C:\\a\\b.', 'C:\\a \\b',
+      'C:\\a:b', 'C:/a/b', '\\\\server\\share\\a', '\\\\?\\C:\\a', 'C:\\a\\b\u0007', 'C:\\a<', 'C:\\a>']) {
+      expect(isPhysicalPath(value, 'windows'), value).toBe(false);
+    }
+  });
+
+  it('uses only complete drive paths for the places that can hold a Windows program', () => {
+    expect(windowsProgramFolders({ ProgramFiles: '', 'ProgramFiles(x86)': 'relative', ProgramW6432: 'C:\\Programs' },
+      '\\\\server\\home')).toEqual(['C:\\Programs']);
+    expect(windowsProgramFolders({ ProgramFiles: 'C:\\Programs' }, 'D:\\Home')).toEqual(['D:\\Home', 'C:\\Programs']);
   });
 
   it('refuses a path that is not in normal form, and reads digits and dots only as a version', () => {

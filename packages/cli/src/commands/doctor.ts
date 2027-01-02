@@ -1,4 +1,4 @@
-import { openRunnerNote } from '@dean0x/curation';
+import { missingRunnerNote, openRunnerNote } from '@dean0x/curation';
 import { checkActiveProject, loadLifecycle } from '@internal/archive';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode } from '@internal/contract';
@@ -71,8 +71,9 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
     const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
     stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);
   }
-  const lessons = reports.some(({ name, value }) => name === NAMES.curationDir && choiceIsOpen(value))
-    ? openRunnerNote(project.value) : undefined;
-  stdout.push(...notes, ...(lessons === undefined ? [] : [lessons]));
+  const unsupported = reports.some(({ name }) => name === NAMES.curationDir) ? missingRunnerNote(project.value, true) : undefined;
+  const lessons = reports.some(({ name, value }) => name === NAMES.curationDir && choiceIsOpen(value));
+  const runnerNote = unsupported ?? (lessons ? openRunnerNote(project.value) : undefined);
+  stdout.push(...notes, ...(runnerNote === undefined ? [] : [runnerNote]));
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };
 }

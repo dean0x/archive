@@ -9,7 +9,7 @@ import type { Runner } from '../core/runners.js';
 import type { WriteGuard } from './store.js';
 import { guardedWrite, setRunnerWait } from './store.js';
 import type { Store, StoreDeadline } from './db.js';
-import { locateProgram } from './executable.js';
+import { locateProgram, programMissing } from './executable.js';
 import type { FolderArchive } from './executable.js';
 import { validateRunner } from './install.js';
 import type { EnvMap } from './install.js';
@@ -62,9 +62,9 @@ export function chooseProgram(p: ProjectRef, names: readonly RunnerAgent[], deps
   for (const agent of names) {
     const runner = runnerOf(agent, deps.runners);
     if (runner === undefined || runner.choiceCheck === null) continue;
-    const found = locateProgram(p, deps.archive, runner.program, deps.env().PATH);
+    const found = locateProgram(p, deps.archive, runner.program, deps.env());
     if (!found.ok) {
-      if (found.error.code === 'NOT_FOUND') continue;
+      if (programMissing(found.error.code)) continue;
       return found;
     }
     const signedIn = createSignInCheck({

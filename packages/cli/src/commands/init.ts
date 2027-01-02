@@ -49,7 +49,7 @@ function curatorRefusal(p: Parameters<typeof findCurator>[0], agent: string, man
   const found = findCurator(p, agent);
   if (found.ok) return undefined;
   return found.error.code === 'NOT_FOUND'
-    ? refused('NOT_FOUND: The program of this curator is not on the search path.') : failure(found.error.code);
+    ? refused(`NOT_FOUND: ${found.note ?? 'The program of this curator is not on the search path.'}`) : failure(found.error.code);
 }
 
 function installModules(p: ProjectRef, registry: CommandContext['registry'], env: NodeJS.ProcessEnv): Result<void> {
@@ -173,8 +173,8 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     const installed = installModules(p, registrations, env);
     if (!installed.ok) return installed;
     const notesUpgraded = oldNotesVersion === 1 && notesStoreVersion(p) === 2;
-    runnerNote = openRunnerNote(p);
     missingNote = missingRunnerNote(p);
+    if (missingNote === undefined) runnerNote = openRunnerNote(p);
     let modelChanged = false;
     if (model !== undefined) {
       const configured = setCuratorModel(p, model);

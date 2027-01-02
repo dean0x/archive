@@ -1,6 +1,7 @@
 import { rmSync } from 'node:fs';
 import { NAMES, ok } from '@internal/contract';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import * as curation from '@dean0x/curation';
 import { initializedRoot } from '../../../tests/helpers/archive-project.js';
 import { runDoctor } from '../src/commands/doctor.js';
 import { registry } from '../src/registry.js';
@@ -55,6 +56,23 @@ it('prints the note about a session that waits as a line', async () => {
   const result = await doctorWith({ setup: 'ok', waitingNote: note });
 
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
+});
+
+it('prints the Windows install note for an unavailable fixed curator', async () => {
+  const cwd = initializedRoot(true);
+  roots.push(cwd);
+  const registered = registry.find(entry => entry.name === NAMES.curationDir);
+  if (registered === undefined) throw new Error('Expected the curation registration');
+  const note = 'Use the native install or npm under your home folder or Program Files.';
+  const find = vi.spyOn(curation, 'missingRunnerNote').mockReturnValue(note);
+  const entry: Registration = { ...registered, doctor: () => Promise.resolve(ok({ runner: { state: 'fixed' } }) as never) };
+  try {
+    const result = await runDoctor({ cwd, node: process.execPath, entry: undefined, registry: [entry] });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.at(-1)).toBe(note);
+  } finally {
+    find.mockRestore();
+  }
 });
 
 it('prints no line for a report with no note', async () => {

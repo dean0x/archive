@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { curationErr } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../src/core/install.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { CLAUDE_CODE } from '../src/core/runners.js';
+import * as executable from '../src/shell/executable.js';
 import { executableIdentity } from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
 import { install, uninstall } from '../src/shell/install.js';
@@ -400,6 +402,23 @@ describe('the note of an open choice for init', () => {
 
     expect(lifecycle.openRunnerNote(env.project)).toBeUndefined();
     expect(programs.starts()).toEqual([]);
+  });
+
+  it('lets init succeed and explains how to replace a Windows install that cannot be used', () => {
+    const env = createTestProject();
+    const lifecycle = lifecycleFor(standIns());
+    const find = vi.spyOn(executable, 'locateProgram').mockImplementation((_, __, name) =>
+      name === 'claude' ? curationErr('CURATION_LAUNCHER') : err('NOT_FOUND'));
+    try {
+      expect(lifecycle.install(env.project).ok).toBe(true);
+      expect(lifecycle.missingRunnerNote(env.project)).toBe(
+        'This install of Claude Code is not supported on Windows. Use the native install or npm under your home folder or Program Files. The lessons wait.',
+      );
+      expect(lifecycle.findCurator(env.project, 'claude-code')).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' },
+        note: expect.stringContaining('not supported on Windows') });
+    } finally {
+      find.mockRestore();
+    }
   });
 
   it('names only Claude Code in a managed init', () => {

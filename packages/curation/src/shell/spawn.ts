@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCheckOutput, parseCuratorOutput } from '../core/curator-io.js';
@@ -11,7 +11,7 @@ import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { versionAtLeast } from '../core/install.js';
+import { isPhysicalPath, versionAtLeast } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
@@ -20,7 +20,9 @@ import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
-import { checkOutside, safeConfigDirectory, safeSearchPath } from './executable.js';
+import { SYSTEMS } from '../core/system.js';
+import type { SystemName } from '../core/system.js';
+import { SYSTEM, checkOutside, programSearchPath, safeConfigDirectory, safeSearchPath } from './executable.js';
 import type { FolderArchive } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
@@ -39,20 +41,28 @@ import type { ArchivePort } from './ports.js';
 export const CHILD_TIMEOUT_MS = 180_000;
 export const CHILD_KILL_GRACE_MS = 5_000;
 
-const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_MAX_OUTPUT = 4_096;
+const STOP_TREE_MS = 5_000;
 const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
 /** The file of the answer form in the working folder, for a program that reads it from a file. */
 const SCHEMA_FILE = 'answer-schema.json';
-/** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
-const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
-/**
- * The variables that a model child may see, copied as they are. It never gets a credential, a token or an endpoint.
- * `PATH` and the config folder are checked first and are added by `baseEnv`.
- */
-const BASE_ENV_KEYS = ['HOME', 'USER', 'LANG', 'TMPDIR'] as const;
+
+function tempRoot(source: EnvMap, system: SystemName): string {
+  const row = SYSTEMS[system];
+  for (const key of row.tempVariables) {
+    const value = source[key];
+    if (value !== undefined && value !== '') return value;
+  }
+  return row.defaultTempRoot;
+}
+
+function tempEnv(root: string, system: SystemName): Record<string, string> {
+  return Object.fromEntries(SYSTEMS[system].tempVariables.map(key => [key, root]));
+}
+
+const startOptions = { shell: false, ...(SYSTEM === 'windows' ? { windowsHide: true } : {}) } as const;
 
 export { CURATOR_ARGV };
 
@@ -64,20 +74,22 @@ export type TrustedCheck = (p: ProjectRef) => Result<InstallRecord>;
  * the project), and the call is refused when none is left, so no child searches its working folder. The config folder
  * of the program passes as its physical path when it is safe, and stays out when it is not.
  */
-function baseEnv(
-  p: ProjectRef, archive: FolderArchive, source: EnvMap, configDirVariable: string,
+export function programEnv(
+  p: Pick<ProjectRef, 'root'>, archive: FolderArchive, source: EnvMap, configDirVariable: string, system = SYSTEM,
 ): Result<Record<string, string>> {
-  const searchPath = safeSearchPath(p, archive, source.PATH);
+  const searchPath = safeSearchPath(p, archive, programSearchPath(source, system), system);
   if (!searchPath.ok) return searchPath;
   const env: Record<string, string> = { PATH: searchPath.value };
-  for (const key of BASE_ENV_KEYS) {
+  for (const key of SYSTEMS[system].childVariables) {
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  const config = safeConfigDirectory(p, archive, source[configDirVariable]);
+  const config = safeConfigDirectory(p, archive, source[configDirVariable], system);
   if (config !== undefined) env[configDirVariable] = config;
   env[NAMES.internalEnv] = '1';
-  return ok(env);
+  if (system !== 'windows') return ok(env);
+  const temp = safeConfigDirectory(p, archive, tempRoot(source, system), system);
+  return temp === undefined ? err('UNTRUSTED_FILE') : ok({ ...env, ...tempEnv(temp, system) });
 }
 
 // ---- the version probe ----
@@ -100,6 +112,18 @@ export interface VersionDeps {
  * shell, in the folder of the file (outside the project), with a short timeout, a small output cap and the base
  * environment plus the recursion guard. A search path with no safe folder refuses the probe before any start.
  */
+export function probeVersion(path: string, env: NodeJS.ProcessEnv): Result<string> {
+  try {
+    const stdout = execFileSync(path, ['--version'], {
+      cwd: dirname(path), env, ...startOptions, timeout: SYSTEMS[SYSTEM].probeMs,
+      killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
+    });
+    return ok(stdout);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
 export function createVersionRunner(deps: VersionDeps): VersionRunner {
   const runner = deps.runner ?? CLAUDE_CODE;
   const check = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
@@ -107,17 +131,9 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
     const trusted = check(p);
     if (!trusted.ok) return trusted;
     const { path } = trusted.value;
-    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
+    const env = programEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
-    try {
-      const stdout = execFileSync(path, ['--version'], {
-        cwd: dirname(path), env: env.value, shell: false, timeout: PROBE_TIMEOUT_MS,
-        killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
-      });
-      return ok(stdout);
-    } catch {
-      return err('IO_ERROR');
-    }
+    return probeVersion(path, env.value);
   };
 }
 
@@ -130,7 +146,7 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
 function askSignIn(check: SignInCheck, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
   if (check.by === 'answer') return ok(undefined);
   const done = spawnSync(path, [...check.args], {
-    cwd: dirname(path), env, shell: false, timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
+    cwd: dirname(path), env, ...startOptions, timeout: SYSTEMS[SYSTEM].probeMs, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
     stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
   });
   if (done.error !== undefined || done.status === null) return err('IO_ERROR');
@@ -151,7 +167,7 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
   return p => {
     const trusted = trustedCheck(p);
     if (!trusted.ok) return trusted;
-    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
+    const env = programEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
     return askSignIn(check, trusted.value.path, { ...env.value, ...runner.env.switches });
   };
@@ -160,8 +176,10 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
 // ---- the model call ----
 
 /** The part of a child process that this module uses. A test replaces it with a fake. */
-export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'>;
+export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'> &
+  Partial<Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>>;
 export type SpawnChild = (file: string, args: readonly string[], options: SpawnOptions) => ChildLike;
+export type StopTree = (pid: number) => void;
 
 /** `set` starts a timer and returns the function that cancels it. */
 export interface Timers {
@@ -187,6 +205,7 @@ export interface CuratorDeps {
   readonly provider?: string;
   readonly version?: VersionRunner;
   readonly spawn?: SpawnChild;
+  readonly stopTree?: StopTree;
   readonly timers?: Timers;
   readonly limits?: CuratorLimits;
   /** The name part of the working folder. The default is 8 random bytes in hex. */
@@ -224,6 +243,7 @@ interface Resolved {
   readonly provider: string | undefined;
   readonly version: VersionRunner;
   readonly spawn: SpawnChild;
+  readonly stopTree: StopTree;
   readonly timers: Timers;
   readonly limits: CuratorLimits;
   readonly nameSuffix: () => string;
@@ -238,6 +258,23 @@ export const realTimers: Timers = {
 
 const realSpawn: SpawnChild = (file, args, options) => spawn(file, [...args], options);
 
+export function startProgram(
+  path: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, start: SpawnChild = realSpawn,
+): ChildLike {
+  return start(path, args, { cwd, env, ...startOptions, stdio: ['pipe', 'pipe', 'ignore'] });
+}
+
+export function stopWindowsTree(source: EnvMap): StopTree {
+  const root = isPhysicalPath(source.SystemRoot, 'windows') ? source.SystemRoot : 'C:\\Windows';
+  const path = win32.join(root, 'System32', 'taskkill.exe');
+  return pid => {
+    spawnSync(path, ['/PID', String(pid), '/T', '/F'], {
+      shell: false, windowsHide: true, stdio: 'ignore', timeout: STOP_TREE_MS, killSignal: 'SIGKILL',
+      env: { SystemRoot: root },
+    });
+  };
+}
+
 function withDefaults(deps: CuratorDeps): Resolved {
   const env = deps.env ?? (() => process.env);
   const runner = deps.runner ?? CLAUDE_CODE;
@@ -250,6 +287,7 @@ function withDefaults(deps: CuratorDeps): Resolved {
     provider: deps.provider,
     version: deps.version ?? createVersionRunner({ archive: deps.archive, env, runner, trusted }),
     spawn: deps.spawn ?? realSpawn,
+    stopTree: deps.stopTree ?? (pid => stopWindowsTree(env())(pid)),
     timers: deps.timers ?? realTimers,
     limits: deps.limits ?? { runMs: CHILD_TIMEOUT_MS, killMs: CHILD_KILL_GRACE_MS },
     nameSuffix: deps.nameSuffix ?? randomSuffix,
@@ -265,8 +303,7 @@ interface Folder {
 
 /** A new private folder under the temp root. The root must be safe and lie outside the project. */
 function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<Folder> {
-  const configured = source.TMPDIR;
-  const root = inspectTempRoot(typeof configured === 'string' && configured !== '' ? configured : DEFAULT_TEMP_ROOT);
+  const root = inspectTempRoot(tempRoot(source, SYSTEM));
   if (!root.ok) return root;
   const outside = checkOutside(p, deps.archive, root.value);
   if (!outside.ok) return outside;
@@ -291,7 +328,7 @@ function launch(
   deps: Resolved, check: () => ReturnType<CuratorRequest['checkLaunch']>,
 ): ShellResult<Started> {
   const { runner } = deps;
-  const env = { ...base, TMPDIR: folder.root, ...runner.env.switches };
+  const env = { ...base, ...tempEnv(folder.root, SYSTEM), ...runner.env.switches };
   const schemaFile = join(folder.path, SCHEMA_FILE);
   const args = runner.args({ ...call, schemaFile });
   if (!args.ok) return args;
@@ -305,7 +342,7 @@ function launch(
   try {
     const allowed = check();
     if (!allowed.ok) return allowed;
-    const child = deps.spawn(path, args.value, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = startProgram(path, args.value, folder.path, env, deps.spawn);
     return ok({ child, folder, dispatchAt: allowed.value });
   } catch {
     return err('IO_ERROR');
@@ -331,7 +368,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS }, runner.agent);
   if (!model.ok) return model;
   const source = deps.env();
-  const base = baseEnv(request.p, deps.archive, source, runner.env.configDirVariable);
+  const base = programEnv(request.p, deps.archive, source, runner.env.configDirVariable);
   if (!base.ok) return base;
   const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };
   return withUmask(PRIVATE_UMASK, () => {
@@ -380,7 +417,20 @@ function lineSplitter(visit: (line: string) => void): (chunk: Buffer) => void {
  * cap: the first byte over it stops the child and the collected bytes are dropped. The run time and each wait after a
  * signal are bounded, so `exit` always settles.
  */
-function watch(child: ChildLike, input: string, deps: Resolved): Watched {
+export function watch(
+  child: ChildLike, input: string, deps: Pick<Resolved, 'limits' | 'runner' | 'stopTree' | 'timers'> & { readonly system?: SystemName },
+): Watched {
+  const windows = (deps.system ?? SYSTEM) === 'windows';
+  const signal = (force: boolean): void => {
+    if (!windows) {
+      child.kill(force ? 'SIGKILL' : 'SIGTERM');
+      return;
+    }
+    const { pid } = child;
+    if (child.exitCode !== null || child.signalCode !== null || pid === undefined || !Number.isSafeInteger(pid) || pid < 1) return;
+    deps.stopTree(pid);
+    if (force && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  };
   const chunks: Buffer[] = [];
   let size = 0;
   let over = false;
@@ -397,9 +447,9 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
     reason ??= why;
     if (signalled) return;
     signalled = true;
-    child.kill('SIGTERM');
+    signal(false);
     later(() => {
-      child.kill('SIGKILL');
+      signal(true);
       later(() => settle({ kind: 'unconfirmed' }), deps.limits.killMs);
     }, deps.limits.killMs);
   };
