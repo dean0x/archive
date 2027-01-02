@@ -38,13 +38,13 @@ export function currentUser(): User {
 }
 
 interface Entry { readonly type: string; readonly flags: string; readonly rights: number; readonly account: string }
-interface Access { readonly owner: string | undefined; readonly flags: string; readonly entries: readonly Entry[] }
+interface Access { readonly owner: string | undefined; readonly audit: boolean; readonly flags: string; readonly entries: readonly Entry[] }
 
 const RIGHTS: Readonly<Record<string, number>> = {
   CC: 0x1, DC: 0x2, LC: 0x4, SW: 0x8, RP: 0x10, WP: 0x20, DT: 0x40, LO: 0x80, CR: 0x100, SD: 0x10000, RC: 0x20000, WD: 0x40000, WO: 0x80000,
   FA: 0x1f01ff, FR: 0x120089, FW: 0x120116, FX: 0x1200a0, GA: 0x1f01ff, GR: 0x120089, GW: 0x120116, GX: 0x1200a0,
 };
-const LIST = /^(?:O:(?<owner>S-1-[0-9-]+|[A-Z]{2}))?(?:G:(?:S-1-[0-9-]+|[A-Z]{2}))?D:(?<flags>[A-Z]*)(?<entries>(?:\([^()]*\))+)$/u;
+const LIST = /^(?:O:(?<owner>S-1-[0-9-]+|[A-Z]{2}))?(?:G:(?:S-1-[0-9-]+|[A-Z]{2}))?D:(?<flags>[A-Z]*)(?<entries>(?:\([^()]*\))+)(?<audit>S:.*)?$/u;
 
 function rightsOf(text: string): number | undefined {
   if (/^0x[0-9a-f]{1,8}$/iu.test(text)) return Number(text);
@@ -69,7 +69,7 @@ export function parseAccess(text: string): Access | undefined {
     if (bits === undefined || kind !== '' || inherited !== '' || account === '' || more.length > 0) return undefined;
     entries.push({ type, flags, rights: bits, account });
   }
-  return { owner: found['owner'], flags: found['flags'] ?? '', entries };
+  return { owner: found['owner'], audit: found['audit'] !== undefined, flags: found['flags'] ?? '', entries };
 }
 
 const isUser = (account: string, { id, first }: User): boolean => account === id || (first && account === 'LA');
@@ -78,7 +78,7 @@ const isUser = (account: string, { id, first }: User): boolean => account === id
 function hasThree(access: Access, flags: string, me: User): boolean {
   const has = (rights: number, accepts: (account: string) => boolean): boolean => access.entries
     .filter(entry => entry.type === 'A' && entry.flags === flags && entry.rights === rights && accepts(entry.account)).length === 1;
-  return access.entries.length === 3 && has(0x1f01ff, account => isUser(account, me)) &&
+  return !access.audit && access.entries.length === 3 && has(0x1f01ff, account => isUser(account, me)) &&
     has(0x1f01ff, account => account === 'SY' || account === SYSTEM) && has(0x20000, account => account === 'OW' || account === OWNER);
 }
 
@@ -174,7 +174,8 @@ function savedAccess(folder: string, args: readonly string[]): string {
   }
 }
 
-export const readAccess = (folder: string): string => savedAccess(folder, []).split(/\r?\n/u)[1] ?? '';
+/** The report has the name on one line and the list on the next one. No name can start with `D:`. */
+export const readAccess = (folder: string): string => savedAccess(folder, []).split(/\r?\n/u).find(line => line.startsWith('D:')) ?? '';
 
 const ownEntries = (text: string): string => text.replace(/^D:[A-Z]*/u, 'D:').replaceAll(/;((?:OI|CI|NP|IO)*)ID;/gu, ';$1;');
 

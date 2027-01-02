@@ -76,6 +76,10 @@ const before = lstatSync(store, { bigint: true }).ctimeNs;
 icacls(store, '/grant', '*S-1-5-32-545:(OI)(CI)(R)', '/q');
 say('list changed: the time changed too', lstatSync(store, { bigint: true }).ctimeNs !== before);
 say('list changed: the check', access.checkAccess(store));
+for (const [at, path] of access.foldersAbove(store).entries()) {
+  const text = attempt(() => access.readAccess(path));
+  say(`above: list only: ${path.replace(/runneradmin/giu, '<user>')}`, { list: clean(JSON.stringify(text)), change: text.ok ? access.othersCanChange(`O:SY${text.value}`, access.placeOf(path, at), access.currentUser()) : 'no list' });
+}
 say('above: lists only, all folders', times(3, () => access.foldersAbove(store).map(path => access.readAccess(path))));
 
 // 4c. Where Git says that it is, and its Bash.
