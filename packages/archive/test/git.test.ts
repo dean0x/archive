@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { emptyRoot, initializedRoot } from '../../../tests/helpers/archive-project.js';
@@ -96,6 +96,55 @@ it('resolves a linked worktree within its main checkout', () => {
   expect(gitCommonDir(linked)).toEqual(ok(join(main, NAMES.gitDir)));
   expect(gitCalls).toHaveBeenCalledTimes(2);
   expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
+});
+
+function linkedCheckout(relativePaths = false) {
+  const main = emptyRoot(true);
+  const linked = join(emptyRoot(), 'linked');
+  runGit(main, ['commit', '--allow-empty', '-m', 'fixture']);
+  if (relativePaths) runGit(main, ['config', 'worktree.useRelativePaths', 'true']);
+  runGit(main, ['worktree', 'add', '--detach', linked]);
+  const common = join(main, NAMES.gitDir);
+  const admin = join(common, NAMES.gitWorktreesDir, 'linked');
+  return { admin, common, linked, main };
+}
+
+it.each([false, true])('opens a linked worktree through a linked folder (relative: %s)', relativePath => {
+  const { admin, common, linked } = linkedCheckout();
+  const alias = join(emptyRoot(), 'alias');
+  symlinkSync(join(linked, '..'), alias, 'dir');
+  const checkout = join(alias, 'linked');
+  const marker = join(checkout, NAMES.gitDir);
+  writeFileSync(join(admin, 'gitdir'), `${relativePath ? relative(admin, marker) : marker}\n`);
+
+  expect(gitCommonDir(checkout)).toEqual(ok(common));
+  expect(gitCalls).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])('opens a moved worktree only after a repair in the main checkout (relative paths: %s)', relativePaths => {
+  const { linked, common, main } = linkedCheckout(relativePaths);
+  // Another folder depth makes a relative link of the worktree point to no folder.
+  const parent = join(emptyRoot(), 'one', 'two');
+  mkdirSync(parent, { recursive: true });
+  const moved = join(parent, 'moved');
+  renameSync(linked, moved);
+
+  expect.soft(gitCommonDir(moved).ok).toBe(false);
+  runGit(main, ['worktree', 'repair', moved]);
+  expect(gitCommonDir(moved)).toEqual(ok(common));
+});
+
+it.each(['absent', 'link'] as const)('refuses a worktree with an %s project record', form => {
+  const { admin, linked } = linkedCheckout();
+  const file = join(admin, 'gitdir');
+  if (form === 'absent') unlinkSync(file);
+  else {
+    const moved = `${file}.saved`;
+    renameSync(file, moved);
+    symlinkSync(moved, file);
+  }
+
+  expect(gitCommonDir(linked)).toEqual(err('NOT_A_PROJECT'));
 });
 
 it('distinguishes no repository, an empty tracked set and a tracked path', () => {

@@ -446,7 +446,7 @@ function checkOpened(
   if (!opened.ok || !current.ok || !sameFile(opened.value, current.value).value) return err('UNTRUSTED_FILE');
   return attempt(() => {
     // Views and triggers of a foreign schema may not call unsafe functions.
-    db.exec('PRAGMA trusted_schema = OFF');
+    db.exec('PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY');
     if (options.readOnly) db.exec('PRAGMA query_only = ON');
     return db.prepare('PRAGMA journal_mode').get()?.journal_mode === 'delete' ? ok(undefined) : err('UNTRUSTED_FILE');
   });

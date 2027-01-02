@@ -67,10 +67,10 @@ function isPrivate(stat: BigIntStats, kind?: PathKind, links = 1n): boolean {
   return kind !== 'directory' && stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
 }
 
-export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): Result<BigIntStats | undefined> {
+export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat, links = 1n): Result<BigIntStats | undefined> {
   const current = statPath(path, stat);
   if (!current.ok || current.value === undefined) return current;
-  if (isPrivate(current.value, kind)) return current;
+  if (isPrivate(current.value, kind, links)) return current;
   return err(isPrivate(current.value, kind, 0n) ? 'CONCURRENT_CHANGE' : 'UNTRUSTED_FILE');
 }
 
@@ -118,8 +118,8 @@ function openPrivate(path: string, access: FileAccess, through = false): Result<
 }
 
 /** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
-function openOnce(path: string, access: FileAccess, through: boolean): Result<OpenPrivate> {
-  const before = inspectPrivate(path, 'file');
+function openOnce(path: string, access: FileAccess, through: boolean, links = 1n): Result<OpenPrivate> {
+  const before = inspectPrivate(path, 'file', undefined, links);
   if (!before.ok) return before;
   const missing = before.value === undefined;
   if (access === 'exclusive' && !missing) return err('CONCURRENT_CHANGE');
@@ -148,7 +148,7 @@ function openOnce(path: string, access: FileAccess, through: boolean): Result<Op
     if (access === 'read' && (current.nlink === 0n || (!same && isPrivate(current, 'file')))) {
       verdict = err('CONCURRENT_CHANGE');
     } else {
-      verdict = same && isPrivate(current, 'file') ? ok(current) : err('UNTRUSTED_FILE');
+      verdict = same && isPrivate(current, 'file', links) ? ok(current) : err('UNTRUSTED_FILE');
     }
   } catch {
     verdict = err('IO_ERROR');
@@ -184,6 +184,48 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
     if (BigInt(count) !== stat.size) return err('CONCURRENT_CHANGE');
     return ok(bytes.subarray(0, count));
   });
+}
+
+/** The caller checks ancestors. Only remove a proven staging name, never the published name. */
+export function repairPublishedFile(
+  path: string, maxBytes: number, matches: (bytes: Buffer) => boolean,
+): boolean {
+  const prefix = `${basename(path)}.`;
+  const isStage = (name: string): boolean => name.startsWith(prefix) &&
+    /^[1-9][0-9]{0,15}\.[0-9a-f]{24}\.tmp(?![\s\S])/u.test(name.slice(prefix.length));
+  const opened = openOnce(path, 'read', false, 2n);
+  if (!opened.ok) return false;
+  const { fd, stat } = opened.value;
+  const folder = dirname(path);
+  try {
+    if (stat.size > BigInt(maxBytes)) return false;
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    if (BigInt(count) !== stat.size || !matches(bytes.subarray(0, count))) return false;
+    const names = listNames(folder, 100_000, () => {
+      const dir = statPath(folder);
+      if (!dir.ok || dir.value === undefined) return dir;
+      return dir.value.isDirectory() && dir.value.uid === stat.uid && (dir.value.mode & 0o022n) === 0n
+        ? dir : err('UNTRUSTED_FILE');
+    });
+    if (!names.ok) return false;
+    const original = (name: string): boolean => {
+      const found = inspectPrivate(name, 'file', undefined, 2n);
+      return found.ok && found.value !== undefined && sameFile(found.value, stat).value &&
+        found.value.size === stat.size && found.value.mtimeNs === stat.mtimeNs;
+    };
+    const stage = names.value.find(name => isStage(name) && original(join(folder, name)));
+    return stage !== undefined && original(path) && unlinkIfPresent(join(folder, stage)).ok;
+  } catch {
+    return false;
+  } finally {
+    try { closeSync(fd); } catch { /* The result stands. */ }
+  }
+}
+
+export function unlinkIfPresent(path: string): Result<void> {
+  try { unlinkSync(path); } catch (cause) { if (errorCode(cause) !== 'ENOENT') return err('IO_ERROR'); }
+  return ok(undefined);
 }
 
 /** Read at most `maxBytes` from the start of a private file. A shorter file gives all its bytes. */
@@ -475,11 +517,16 @@ export function publishNewFile(
     const written = createPrivate(temp, bytes);
     if (!written.ok) return written;
     if (!mayPublish()) return ok('refused');
-    linkSync(temp, path);
-    outcome = 'made';
-  } catch (cause) {
-    if (errorCode(cause) !== 'EEXIST') return err('IO_ERROR');
-    outcome = 'taken';
+    try {
+      linkSync(temp, path);
+      outcome = 'made';
+    } catch (cause) {
+      if (errorCode(cause) !== 'EEXIST') return err('IO_ERROR');
+      repairPublishedFile(path, bytes.length, found => found.equals(bytes));
+      outcome = 'taken';
+    }
+  } catch {
+    return err('IO_ERROR');
   } finally {
     // The name is random and ours. After the link it is the second name of the new file.
     try { unlinkSync(temp); } catch { /* A leftover temp file is harmless. */ }

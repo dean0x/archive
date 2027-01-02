@@ -115,13 +115,16 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   let missingNote: string | undefined;
   let managedRefusal = false;
   let modeChanged = false;
+  const keptFolders: string[] = [];
   // Both digests are taken under the lock, so that a run by another process cannot move one of them.
   const done = lifecycle.withInstallLock(plan.value.root, () => {
     const before = lifecycle.installFingerprint(plan.value.root);
     if (!before.ok) return before;
     const prepare = () => {
       const ignored = lifecycle.ensureSettingsIgnored(plan.value);
-      return ignored.ok ? lifecycle.createProject(plan.value, { managed, consentFile }) : ignored;
+      return ignored.ok ? lifecycle.createProject(plan.value, {
+        managed, consentFile, keptFolder: path => keptFolders.push(path),
+      }) : ignored;
     };
     const existing = lifecycle.existingInitProject(plan.value);
     if (!existing.ok) return err('CONCURRENT_CHANGE');
@@ -209,6 +212,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   return success(unchanged ? 'already initialized' : 'initialized',
     ...(notesUpgraded ? ['The notes store now uses format 2. Version 0.3 cannot read it.'] : []),
     ...(storeNote === undefined ? [] : [storeNote]),
+    ...keptFolders.map(path => `This folder stays: ${JSON.stringify(path)}.`),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(joined === undefined ? [] : foundLines(joined)),
     ...(runnerNote === undefined ? [] : [runnerNote]),

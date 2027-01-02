@@ -6,7 +6,7 @@ import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, inspectPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
-  readPrivateHead, renamePrivate, stagingName, statPath,
+  publishNewFile, readPrivateHead, renamePrivate, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
 
@@ -58,6 +58,22 @@ it('leaves an occupied staging name and its target intact', () => {
   expect(readFileSync(planted, 'utf8')).toBe('old');
   expect(atomicWrite(file, 'new')).toEqual(ok(undefined));
   expect(readFileSync(file, 'utf8')).toBe('new');
+});
+
+it('completes a published file with the same bytes without replacing it', () => {
+  const path = join(root, NAMES.state);
+  const name = stagingName(NAMES.state);
+  if (!name.ok) return expect.unreachable();
+  const temp = join(root, name.value);
+  writeFileSync(temp, 'complete', { mode: 0o600 });
+  fs.linkSync(temp, path);
+  const original = statSync(path);
+
+  expect(publishNewFile(path, Buffer.from('different'), () => true)).toEqual(ok('taken'));
+  expect(existsSync(temp)).toBe(true);
+  expect(publishNewFile(path, Buffer.from('complete'), () => true)).toEqual(ok('taken'));
+  expect(existsSync(temp)).toBe(false);
+  expect(statSync(path)).toMatchObject({ ino: original.ino, nlink: 1 });
 });
 
 it('refuses a linked or non-private file on read, append and replace', () => {

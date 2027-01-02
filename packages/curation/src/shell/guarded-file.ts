@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import {
-  createUserFile, inspectLeaf, isPrivateStat, readLeadingBytes, removePrivateFile, removeUserFile, replaceUserFile,
-  syncDirectory, withUmask,
+  createUserFile, inspectLeaf, isPrivateStat, readLeadingBytes, removePrivateFile, removeUserFile, repairUserPublish,
+  replaceUserFile, syncDirectory, withUmask,
 } from './fsguard.js';
 import type { ArchivePort } from './ports.js';
 
@@ -52,12 +52,20 @@ export interface GuardedFile {
  * the leaf must be a private regular file with one link, and the read uses a no-follow descriptor and the
  * identity that the check saw. A file over `maxBytes` is refused before it is parsed.
  */
-export function readGuarded(p: ProjectRef, name: string, maxBytes: number, guard: FileGuard): Result<GuardedFile | undefined> {
+export function readGuarded(
+  p: ProjectRef, name: string, maxBytes: number, guard: FileGuard, recover?: (bytes: Buffer) => boolean,
+): Result<GuardedFile | undefined> {
   const rel = relativePath(name);
-  const guarded = guard.guardPath(p, rel, 'read');
-  if (!guarded.ok) return guarded;
   const path = storePath(p, rel);
-  const leaf = inspectLeaf(path, 'file');
+  const inspect = () => {
+    const guarded = guard.guardPath(p, rel, 'read');
+    return guarded.ok ? inspectLeaf(path, 'file') : guarded;
+  };
+  let leaf = inspect();
+  if (!leaf.ok && leaf.error.code === 'UNTRUSTED_FILE' && recover !== undefined && curationFolderExists(p, guard).ok) {
+    repairUserPublish(path, maxBytes, recover);
+    leaf = inspect();
+  }
   if (!leaf.ok) return leaf;
   if (leaf.value === undefined) return ok(undefined);
   if (leaf.value.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
@@ -70,9 +78,15 @@ export function readGuarded(p: ProjectRef, name: string, maxBytes: number, guard
 function replaceOnce(p: ProjectRef, name: string, bytes: Uint8Array, deps: FileDeps): Result<void> {
   const rel = relativePath(name);
   const target = storePath(p, rel);
-  const guarded = deps.archive.guardPath(p, rel, 'write');
-  if (!guarded.ok) return guarded;
-  const current = inspectLeaf(target, 'file');
+  const inspect = () => {
+    const guarded = deps.archive.guardPath(p, rel, 'write');
+    return guarded.ok ? inspectLeaf(target, 'file') : guarded;
+  };
+  let current = inspect();
+  if (!current.ok && current.error.code === 'UNTRUSTED_FILE' && curationFolderExists(p, deps.archive).ok) {
+    repairUserPublish(target, bytes.length, found => found.equals(bytes));
+    current = inspect();
+  }
   if (!current.ok) return current;
   const tempRel = relativePath(`${name}.${(deps.nameSuffix ?? randomSuffix)()}.tmp`);
   const tempGuard = deps.archive.guardPath(p, tempRel, 'write');
@@ -84,7 +98,7 @@ function replaceOnce(p: ProjectRef, name: string, bytes: Uint8Array, deps: FileD
     removeUserFile(temp, made.value);
     return err('UNTRUSTED_FILE');
   }
-  const placed = replaceUserFile(temp, made.value, target, current.value);
+  const placed = replaceUserFile(temp, made.value, target, current.value, bytes);
   if (!placed.ok) removeUserFile(temp, made.value);
   return placed;
 }

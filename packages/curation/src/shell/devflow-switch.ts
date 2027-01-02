@@ -144,7 +144,7 @@ function writeConfig(
   const mode = current === undefined ? CREATED_MODE : Number(current.stat.mode & 0o777n);
   const made = createUserFile(temp, bytes, mode, 'discard', 'sync');
   if (!made.ok) return { reason: refusalOf(made.error.code) };
-  const placed = replaceUserFile(temp, made.value, target, current?.stat);
+  const placed = replaceUserFile(temp, made.value, target, current?.stat, bytes);
   if (!placed.ok) {
     removeUserFile(temp, made.value);
     return { reason: refusalOf(placed.error.code) };

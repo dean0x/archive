@@ -9,6 +9,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 If a hard stop interrupts a lesson write, the next lesson job or `archive init` recovers the lessons store. The lessons from before the stop stay. `archive doctor` names the command to run.
 
+Outside Git, `archive init` keeps unrecognized folders and lists them in its report.
+
+If a purge cannot finish, `archive uninstall --purge` lists the folders that stay. Move your own folders to another place, then run it again.
+
+Archive keeps temporary search data in memory.
+
+Archive can resume session capture after a stop during a consent save.
+
+A linked worktree opens the archive only if its project lists it. If you moved a worktree by hand, run `git worktree repair <new path>` in the main checkout.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02

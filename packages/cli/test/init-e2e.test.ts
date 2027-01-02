@@ -84,6 +84,21 @@ it.each([true, false])('writes the data folder, the install record and one hook 
   expect(readRecord(root)).toEqual({ nativeMemoryUntouched: true, hooks: ownHooks(root) });
 });
 
+it('names the folder it keeps and removes only its own leftover folders', async () => {
+  const root = fresh(false);
+  const [other, own, empty] = ['1', '2', '3'].map(digit => join(root, `${NAMES.dataTempPrefix}${digit.repeat(12)}`)) as [string, string, string];
+  for (const folder of [other, own, empty]) mkdirSync(folder, { mode: 0o700 });
+  const note = join(other, 'note.txt');
+  writeFileSync(note, 'keep this', { mode: 0o600 });
+  writeFileSync(join(own, NAMES.project), projectBytes(PROJECT_ID), { mode: 0o600 });
+
+  const run = await runInit(context(root));
+
+  expect.soft(run).toMatchObject({ exitCode: 0, stdout: ['initialized', `This folder stays: ${JSON.stringify(other)}.`] });
+  expect.soft(existsSync(note)).toBe(true);
+  expect(existsSync(own) || existsSync(empty)).toBe(false);
+});
+
 it('refuses managed init without Git and changes nothing', () => {
   const root = fresh(false);
   const before = snapshot(root);

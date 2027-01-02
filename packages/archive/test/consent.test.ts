@@ -1,8 +1,10 @@
-import { chmodSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { stagingName } from '../src/fsx.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { hasConsentMark, readConsent, writeConsentMark } from '../src/capture/consent.js';
@@ -121,6 +123,76 @@ it('writes a complete private mark and never replaces it', () => {
   expect(readFileSync(mark, 'utf8')).toBe(`${FIRST}\n`);
   expect(statSync(mark)).toMatchObject({ ino: before.ino, nlink: 1 });
   expect(before.mode & 0o777).toBe(0o600);
+});
+
+it.each(['read', 'write'] as const)('recovers a complete mark on %s after a stop', action => {
+  expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+  const folder = storePath(p, archivePath(NAMES.marksDir));
+  const mark = join(folder, SESSION);
+  const stage = join(folder, unwrap(stagingName(SESSION)));
+  linkSync(mark, stage);
+
+  if (action === 'read') expect.soft(hasConsentMark(p, SESSION, FIRST)).toBe(true);
+  else expect.soft(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+  expect(existsSync(stage)).toBe(false);
+  expect(statSync(mark).nlink).toBe(1);
+});
+
+it.each(['third name', 'wrong bytes', 'wrong mode'] as const)('keeps both names of a mark with %s', reason => {
+  expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+  const folder = storePath(p, archivePath(NAMES.marksDir));
+  const mark = join(folder, SESSION);
+  const stage = join(folder, unwrap(stagingName(SESSION)));
+  if (reason === 'wrong bytes') writeFileSync(mark, `${NEXT}\n`);
+  if (reason === 'wrong mode') chmodSync(mark, 0o644);
+  linkSync(mark, stage);
+  if (reason === 'third name') linkSync(mark, join(p.root, 'extra-name'));
+
+  expect(hasConsentMark(p, SESSION, FIRST)).toBe(false);
+  expect(writeConsentMark(p, SESSION, FIRST)).toEqual(err('UNTRUSTED_FILE'));
+  expect(existsSync(stage)).toBe(true);
+});
+
+it('saves the mark when another reader completes the file first', () => {
+  const realLink = linkSync;
+  const realUnlink = unlinkSync;
+  const link = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+    realLink(from, to);
+    realUnlink(from);
+  });
+  syncBuiltinESMExports();
+  try {
+    expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+    expect(hasConsentMark(p, SESSION, FIRST)).toBe(true);
+  } finally {
+    link.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it.each([1, 2, 3, 4])('saves the mark when another session start is between its two steps at look %i', look => {
+  expect(writeConsentMark(p, '00000000-0000-4000-8000-00000000000f' as typeof SESSION, FIRST)).toEqual(ok(undefined));
+  const folder = storePath(p, archivePath(NAMES.marksDir));
+  const mark = join(folder, SESSION);
+  const stage = join(folder, unwrap(stagingName(SESSION)));
+  const realLstat = fs.lstatSync;
+  let looks = 0;
+  const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: string, options?: object) => {
+    if (target === mark && ++looks === look) {
+      writeFileSync(stage, `${FIRST}\n`, { mode: 0o600 });
+      linkSync(stage, mark);
+    }
+    return realLstat(target, options);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  try {
+    expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+  } finally {
+    lstat.mockRestore();
+    syncBuiltinESMExports();
+  }
+  expect(hasConsentMark(p, SESSION, FIRST)).toBe(true);
+  expect(statSync(mark).nlink).toBe(1);
 });
 
 it('does not read an incomplete or linked mark as valid', () => {

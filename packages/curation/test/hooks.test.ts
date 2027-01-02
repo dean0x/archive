@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
@@ -270,6 +270,19 @@ describe('the worker start', () => {
       rig.call('Stop');
 
       expect(rig.launches).toHaveLength(1);
+    });
+
+    it('uses a complete hint after a stop and removes its temporary name', () => {
+      const rig = ready(TRIGGER_GAP);
+      writeHint(rig, T0, TRIGGER_GAP);
+      const path = hintPath(rig);
+      const temp = `${path}.0123456789abcdef.tmp`;
+      linkSync(path, temp);
+
+      expect.soft(rig.call('Stop')).toEqual(ok({}));
+      expect(rig.launches).toEqual([]);
+      expect(existsSync(temp)).toBe(false);
+      expect(statSync(path).nlink).toBe(1);
     });
 
     it('treats a hint that does not parse as absent, and a start replaces it', () => {
