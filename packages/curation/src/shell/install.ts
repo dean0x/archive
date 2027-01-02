@@ -65,9 +65,12 @@ function readRecord(p: ProjectRef, deps: RecordDeps): Result<Uint8Array | undefi
   return read.error.code === 'NOT_FOUND' ? ok(undefined) : read;
 }
 
-/** Read only: what the store needs. An absent store is created, a disabled one is reactivated, and any refusal passes. */
+/** Check what the store needs. A writer checks the identity again if SQLite must recover the store first. */
 function planStore(p: ProjectRef, deps: InstallDeps): ShellResult<StoreStep> {
-  const identity = withStore(p, deps, (store, deadline) => withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store)), 'read');
+  const read = (store: Store, deadline: StoreDeadline) => withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  const inspected = withStore(p, deps, read, 'read');
+  const identity = !inspected.ok && inspected.error.code === 'CURATION_STORE_JOURNAL'
+    ? withStore(p, deps, read) : inspected;
   if (identity.ok) return ok(identity.value.enabled ? 'keep' : 'reactivate');
   return identity.error.code === 'NOT_FOUND' ? ok('create') : identity;
 }
@@ -194,9 +197,9 @@ function changeRecords(
 /**
  * Install curation for a project. Every check runs before the first change: the git anchor (a non-git folder
  * refuses with `NO_ANCHOR` and gets no store), the program of the runner on the search path, and the state of the
- * store. A foreign, unknown or unsafe store, including an empty database file that this module cannot prove it made,
- * refuses and stays as it is. Then the store is created, or reactivated with a higher generation, or kept; an enabled
- * store of this project is not touched. The record of the runner is written after the store and only when its bytes
+ * store. SQLite can recover an interrupted write before the store check. If the store check fails, the install stops.
+ * Then the store is created, reactivated with a higher generation, or kept. The record of the runner is written
+ * after the store and only when its bytes
  * differ, so a later call finishes an install that stopped before the record. No credential file is read and no
  * program starts.
  *

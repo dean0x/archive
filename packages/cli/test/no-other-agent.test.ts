@@ -89,8 +89,11 @@ it.each([true, false])('sees no new line and no new file outside the project (Gi
   expect(more.steps[0]?.said).toBe('0 initialized\n');
   // `doctor` names each agent of the table in its report, with the word of its state. Its count of bytes holds
   // `agents.json`, a file in the project that records the yes for the active agents.
+  // The lessons worker can advance the store revision before `doctor` reads it.
   const same = (said: string): string => said
-    .replace(/"state": "(?:active|not-read)"/gu, '"state": "…"').replace(/"bytes": \d+/gu, '"bytes": …');
+    .replace(/"state": "(?:active|not-read)"/gu, '"state": "…"')
+    .replace(/"bytes": \d+/gu, '"bytes": …')
+    .replace(/("identity": \{[^}]*"revision": )\d+/gu, '$1…');
   expect(more.steps.map(step => same(step.said))).toEqual(released.steps.map(step => same(step.said)));
 });
 

@@ -779,7 +779,7 @@ describe.each([['openStore', openStore, 'write'], ['openStoreReadOnly', openStor
       });
     });
 
-    it('refuses a hot rollback journal and changes nothing', () => {
+    it('refuses a malformed rollback journal and changes nothing', () => {
       const { project, curationDir, dbPath } = storeWith(db => {
         writeFileSync(`${db}-journal`, Buffer.concat([Buffer.from(JOURNAL_MAGIC), Buffer.alloc(504)]), { mode: 0o600 });
       });
@@ -1206,7 +1206,7 @@ describe('read-only open beside a running writer', () => {
   });
 });
 
-it('refuses the hot journal after an interrupted upgrade and upgrades all rows after recovery', async () => {
+it('keeps the hot journal on a read and upgrades all rows on a write', async () => {
   const env = legacy();
   seedLegacy(env.dbPath);
   const tables = rawRead(env.dbPath, legacyTables);
@@ -1217,7 +1217,6 @@ it('refuses the hot journal after an interrupted upgrade and upgrades all rows a
     outfile: bundle, bundle: true, platform: 'node', target: 'node22', format: 'esm', conditions: ['@internal/source', 'types'],
   });
   expect(built.warnings).toEqual([]);
-  const before = sha(env.dbPath);
   const child = fileURLToPath(new URL('./fixtures/upgrade-crash-child.mjs', import.meta.url));
   const terminated = spawnSync(process.execPath, ['--no-warnings', child, bundle, env.root], {
     encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL',
@@ -1229,18 +1228,12 @@ it('refuses the hot journal after an interrupted upgrade and upgrades all rows a
   const crashed = snapshot(env.curationDir);
   const journalDigest = sha(journal);
 
-  expect(openStore(env.project, migrationOptions)).toEqual(curationErr('CURATION_STORE_JOURNAL'));
+  expect(openStoreReadOnly(env.project, migrationOptions)).toEqual(curationErr('CURATION_STORE_JOURNAL'));
   expect(snapshot(env.curationDir)).toEqual(crashed);
   expect(sha(journal)).toBe(journalDigest);
 
-  // A writable SQLite connection recovers the original store before the next attempt.
-  raw(env.dbPath, 'SELECT project FROM identity');
+  closeStore(unwrapStore(openStore(env.project, migrationOptions)));
   expect(existsSync(journal)).toBe(false);
-  expect(sha(env.dbPath)).toBe(before);
-  expect(rawRead(env.dbPath, userVersion)).toBe(1);
-  const opened = openStore(env.project, migrationOptions);
-  expect(opened.ok).toBe(true);
-  closeStore(unwrapStore(opened));
   expect(rawRead(env.dbPath, userVersion)).toBe(2);
   expect(rawRead(env.dbPath, db => oldRowsDigest(db, tables))).toBe(rows);
 });
