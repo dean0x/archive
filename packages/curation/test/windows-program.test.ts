@@ -178,6 +178,17 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     expect(environment({ ...vars, Path: root })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
   });
 
+  it('requires one usable search folder for the child', () => {
+    const dir = join(native, '..');
+    const target = join(dir, 'one;two');
+    const junction = join(dir, 'search-link');
+    mkdirSync(target);
+    symlinkSync(target, junction, 'junction');
+    const environment = (Path: string) => programEnv({ root }, archive, { Path, TEMP: dir }, 'CLAUDE_CONFIG_DIR');
+    expect(environment(junction)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(valueOf(environment(`${junction};${dir}`)).PATH).toBe(dir);
+  });
+
   it('passes the exact arguments and only the named variables with no console window', async () => {
     const dir = realpathSync(join(native, '..'));
     const vars = { ...source(), Path: `${root};${dir}`, USERPROFILE: homedir(), TEMP: dir, TMP: root, LANG: 'en',
