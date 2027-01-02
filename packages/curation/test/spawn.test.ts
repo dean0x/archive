@@ -32,7 +32,7 @@ import type { EnvMap, InstallDeps } from '../src/shell/install.js';
 import { setCuratorModel } from '../src/shell/model-config.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { CURATOR_ARGV, createSignInCheck, createVersionRunner, programEnv, runCurator, watch } from '../src/shell/spawn.js';
+import { CURATOR_ARGV, createSignInCheck, createVersionRunner, programEnv, runCurator, stopWindowsTree, watch } from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
@@ -1087,11 +1087,78 @@ function stuckChild(): { readonly child: ChildLike; readonly kills: string[]; re
   return { child: child as unknown as ChildLike, kills, events };
 }
 
+describe('the Windows tree stop', () => {
+  it.each([
+    { source: { SYSTEMROOT: 'D:\\Windows' }, root: 'D:\\Windows' },
+    { source: { SYSTEMROOT: 'relative' }, root: 'C:\\Windows' },
+  ])('uses the Windows folder $root', ({ source, root }) => {
+    const start = vi.fn(() => ({ status: 0 }));
+
+    stopWindowsTree(source, start)(123);
+
+    expect(start).toHaveBeenCalledWith(`${root}\\System32\\taskkill.exe`, ['/PID', '123', '/T', '/F'],
+      expect.objectContaining({ env: { SystemRoot: root } }));
+  });
+
+  it.each([[0, true], [128, true], [1, false], [null, false]] as const)(
+    'reports the outcome of the tree stop for exit status %s', (status, expected) => {
+      expect(stopWindowsTree({}, () => ({ status }))(123)).toBe(expected);
+    },
+  );
+
+  it.each([
+    ['an error', { status: 0, error: new Error('Could not start the tree stop') }],
+    ['a time-out', { status: null, error: Object.assign(new Error('Tree stop took too long'), { code: 'ETIMEDOUT' }) }],
+  ] as const)('reports a failed tree stop after %s', (_title, result) => {
+    expect(stopWindowsTree({}, () => result)(123)).toBe(false);
+  });
+});
+
 describe('the Windows stop handle', () => {
+  it.each([
+    { title: 'reports an error when neither tree stop works', first: false, second: false, expected: { kind: 'unconfirmed' } },
+    { title: 'confirms the stop when the second tree stop works', first: false, second: true, expected: { kind: 'closed', code: 0 } },
+    { title: 'confirms the stop when only the first tree stop works', first: true, second: false, expected: { kind: 'closed', code: 0 } },
+    { title: 'confirms the stop when the first tree stop works before the retry', first: true, second: undefined, expected: { kind: 'closed', code: 0 } },
+  ])('$title', async ({ first, second, expected }) => {
+    const { child, events } = stuckChild();
+    const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
+    const stopTree = vi.fn(() => second ?? false).mockReturnValueOnce(first);
+    const timers: (() => void)[] = [];
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: fn => { timers.push(fn); return () => undefined; } }, limits: { runMs: 100, killMs: 10 },
+    });
+
+    const stopped = run.stop();
+    if (second !== undefined) timers[1]?.();
+    events.emit('close', 0);
+
+    expect(stopTree).toHaveBeenCalledTimes(second === undefined ? 1 : 2);
+    expect(await run.exit).toEqual(expected);
+    expect(await stopped).toEqual(expected.kind === 'closed' ? ok(undefined) : err('IO_ERROR'));
+  });
+
+  it('confirms a program exit with no tree stop', async () => {
+    const { child, events } = stuckChild();
+    const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
+    const stopTree = vi.fn(() => false);
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: () => () => undefined }, limits: { runMs: 100, killMs: 10 },
+    });
+
+    events.emit('close', 0);
+
+    expect(await run.exit).toEqual({ kind: 'closed', code: 0 });
+    expect(await run.stop()).toEqual(ok(undefined));
+    expect(stopTree).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('does not reuse the process ID after exit (exit before first stop: %s)', async exited => {
     const { child, events, kills } = stuckChild();
     const processState = Object.assign(child, { pid: 123, exitCode: exited ? 0 : null, signalCode: null });
-    const stopTree = vi.fn();
+    const stopTree = vi.fn(() => true);
     const timers: (() => void)[] = [];
     const run = watch(processState, '', {
       system: 'windows', stopTree, runner: CLAUDE_CODE,
@@ -1117,7 +1184,7 @@ describe('the Windows stop handle', () => {
   ])('does not stop a tree without a live process ID: %o', async state => {
     const { child, events, kills } = stuckChild();
     const processState = Object.assign(child, { ...state, exitCode: null });
-    const stopTree = vi.fn();
+    const stopTree = vi.fn(() => true);
     const run = watch(processState, '', {
       system: 'windows', stopTree, runner: CLAUDE_CODE,
       timers: { set: () => () => undefined }, limits: { runMs: 100, killMs: 10 },
@@ -1135,7 +1202,7 @@ describe('the Windows stop handle', () => {
     const attempts: number[] = [];
     const timers: (() => void)[] = [];
     const run = watch(processState, '', {
-      system: 'windows', stopTree: pid => { expect(kills).toEqual([]); attempts.push(pid); }, runner: CLAUDE_CODE,
+      system: 'windows', stopTree: pid => { expect(kills).toEqual([]); attempts.push(pid); return true; }, runner: CLAUDE_CODE,
       timers: { set: fn => { timers.push(fn); return () => undefined; } }, limits: { runMs: 100, killMs: 10 },
     });
     const stopped = run.stop();
