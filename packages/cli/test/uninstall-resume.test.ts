@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -74,15 +74,20 @@ it.each([true, false])('reports every folder left by a purge and completes after
 
   const blocked = await runUninstall(context, { purge: true });
   expect.soft(blocked).toMatchObject({ exitCode: 1, stdout: [] });
-  for (const path of [folder, other]) expect.soft(blocked.stderr.some(line => line.includes(JSON.stringify(path)) && line.includes('uninstall --purge'))).toBe(true);
+  for (const path of [folder, other]) {
+    expect.soft(blocked.stderr).toContain(
+      `This folder stays: ${JSON.stringify(path)}. If it is yours, move it to another place. Then run archive uninstall --purge again.`);
+  }
   expect.soft(existsSync(anchorPath(root))).toBe(git);
   expect.soft(existsSync(folder)).toBe(true);
 
   chmodSync(folder, 0o700);
   expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 1 });
   writeFileSync(marker, record, { mode: 0o600 });
-  rmSync(join(other, 'note.txt'));
+  const moved = join(root, 'saved-folder');
+  renameSync(other, moved);
   expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 0, stdout: ['purge finished'] });
+  expect(readFileSync(join(moved, 'note.txt'), 'utf8')).toBe('kept');
   expect(tempNames(parent)).toEqual([]);
   expect(existsSync(anchorPath(root))).toBe(false);
 });

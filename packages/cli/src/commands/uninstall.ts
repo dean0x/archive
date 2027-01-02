@@ -46,7 +46,7 @@ function recallNote(state: RecallRemoval): readonly string[] {
 function uninstallFailure(code: ErrorCode, folders: readonly string[]): CommandResult {
   const failed = failure(code);
   const notes = folders.map(path =>
-    `This folder stays: ${JSON.stringify(path)}. Check it, then run archive uninstall --purge again.`);
+    `This folder stays: ${JSON.stringify(path)}. If it is yours, move it to another place. Then run archive uninstall --purge again.`);
   return { ...failed, stderr: [...failed.stderr, ...notes] };
 }
 
