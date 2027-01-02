@@ -107,7 +107,10 @@ export interface VersionDeps {
   readonly trusted?: TrustedCheck;
 }
 
-/** Run `--version` in the folder of the checked program. Limit the time and the size of the reply. */
+/**
+ * Run `--version` in the folder of the checked program. Limit the time and the size of the reply.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
+ */
 export function probeVersion(path: string, env: NodeJS.ProcessEnv): Result<string> {
   try {
     const stdout = execFileSync(path, ['--version'], {
@@ -142,6 +145,7 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
 /**
  * Ask the program by its status command whether it is signed in. The command has the limits of the version probe and
  * no input, and it starts by argv with no shell. A program with no such command passes: its answer says it.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
  */
 function askSignIn(check: SignInCheck, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
   if (check.by === 'answer') return ok(undefined);
