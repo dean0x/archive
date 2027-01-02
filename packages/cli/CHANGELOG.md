@@ -13,6 +13,8 @@ Outside Git, `archive init` keeps unrecognized folders and lists them in its rep
 
 If a purge cannot finish, `archive uninstall --purge` lists the folders that still need attention. Run it again after you check them.
 
+Archive keeps temporary search data in memory.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02
