@@ -101,6 +101,19 @@ export function pauseMs(ms: number): void {
 
 /** Read the first bytes of a leaf that must still be the inspected file. */
 export function readLeadingBytes(path: string, expected: FileIdentity, length: number): Result<Buffer> {
+  const ends = readFileEnds(path, expected, length, 0);
+  return ends.ok ? ok(ends.value.head) : ends;
+}
+
+export interface FileEnds {
+  readonly head: Buffer;
+  /** Empty if the file is shorter than the tail. */
+  readonly tail: Buffer;
+  readonly size: bigint;
+}
+
+/** Read the first and the last bytes of a leaf that must still be the inspected file, and its size, on one handle. */
+export function readFileEnds(path: string, expected: FileIdentity, headLength: number, tailLength: number): Result<FileEnds> {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
@@ -110,9 +123,12 @@ export function readLeadingBytes(path: string, expected: FileIdentity, length: n
   try {
     const stat = fstatSync(fd, { bigint: true });
     if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file')) return err('UNTRUSTED_FILE');
-    const bytes = Buffer.alloc(length);
-    const count = readSync(fd, bytes, 0, length, 0);
-    return ok(bytes.subarray(0, count));
+    const read = (length: number, position: bigint): Buffer => {
+      const bytes = Buffer.alloc(length);
+      return bytes.subarray(0, readSync(fd, bytes, 0, length, position));
+    };
+    const tailAt = stat.size - BigInt(tailLength);
+    return ok({ head: read(headLength, 0n), tail: read(tailAt < 0n ? 0 : tailLength, tailAt < 0n ? 0n : tailAt), size: stat.size });
   } catch {
     return err('IO_ERROR');
   } finally {

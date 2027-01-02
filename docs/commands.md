@@ -122,7 +122,7 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 
 ### Go back to 0.4.0
 
-1. Run `archive uninstall` of 0.5.0 in each project that uses the archive.
+1. Run `archive uninstall` with the installed 0.5.x version in each project that uses the archive.
 2. Run `npm i -g @dean0x/archive@0.4.0`.
 3. Run `archive init` in each project.
 
