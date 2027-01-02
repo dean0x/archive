@@ -25,4 +25,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: npm run build
       - run: npx vitest run --reporter=verbose packages/curation/test/windows-program.test.ts
