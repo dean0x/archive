@@ -95,8 +95,10 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     const linked = join(native, '..', 'links');
     mkdirSync(linked);
     const link = join(linked, 'claude.exe');
-    symlinkSync(native, link, 'file');
-    expect(valueOf(locate(linked))).toMatchObject({ path: native, launcher: link });
+    const versioned = join(native, '..', '2.1.286.exe');
+    copyFileSync(native, versioned);
+    symlinkSync(versioned, link, 'file');
+    expect(valueOf(locate(linked))).toMatchObject({ path: versioned, launcher: link });
 
     const npm = join(native, '..', 'npm');
     const bin = join(npm, 'node_modules', '@anthropic-ai', 'claude-code', 'bin');
@@ -104,12 +106,32 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     const launcher = join(npm, 'claude.cmd');
     writeFileSync(launcher, '@exit /b 47\r\n');
     expect(locate(npm)).toMatchObject({ ok: false, error: { code: 'CURATION_LAUNCHER' } });
-    expect(valueOf(locate(`${npm};${linked}`))).toMatchObject({ path: native, launcher: link });
+    expect(valueOf(locate(`${npm};${linked}`))).toMatchObject({ path: versioned, launcher: link });
     const exe = join(bin, 'claude.exe');
     copyFileSync(native, exe);
     expect(valueOf(locate(npm))).toMatchObject({ path: exe, launcher });
     const env = valueOf(programEnv({ root }, archive, { ...source(), Path: bin, TEMP: bin }, 'CLAUDE_CONFIG_DIR'));
     expect(valueOf(probeVersion(exe, env)).trim()).toBe('2.1.286 (Claude Code)');
+  });
+
+  it.each(['companion file', 'link'])('requires a supported program at lookup and before start: %s', layout => {
+    const base = join(native, '..');
+    const installed = join(base, `other-${layout}`);
+    mkdirSync(installed);
+    const launcher = join(installed, 'claude.exe');
+    copyFileSync(native, launcher);
+    const record = valueOf(locate(installed));
+    if (layout === 'companion file') {
+      writeFileSync(join(installed, 'claude.shim'), `path = "${native}"\r\n`);
+    } else {
+      const target = join(installed, 'volta-shim.exe');
+      renameSync(launcher, target);
+      symlinkSync(target, launcher, 'file');
+    }
+
+    expect(locate(installed)).toMatchObject({ ok: false, error: { code: 'CURATION_LAUNCHER' } });
+    expect(valueOf(locate(`${installed};${base}`)).path).toBe(native);
+    expect(checkRecorded({ root }, archive, record)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
   });
 
   it('keeps WindowsApps on the child path but skips it for Claude Code', () => {

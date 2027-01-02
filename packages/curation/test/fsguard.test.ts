@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs, {
-  closeSync, constants, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync,
+  closeSync, constants, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
@@ -9,7 +10,7 @@ import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import type { StoreOptions } from '../src/shell/db.js';
-import { createWorkFile, openFileIdentities } from '../src/shell/fsguard.js';
+import { createWorkFile, findOnPath, inspectExecutable, openFileIdentities } from '../src/shell/fsguard.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 
 useHomeTrap();
@@ -24,6 +25,26 @@ afterEach(() => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   rmSync(root, { recursive: true });
+});
+
+it.each(['companion file', 'link'])('only accepts the native program after another install: %s', layout => {
+  const base = realpathSync(root);
+  const installed = join(base, 'other-install');
+  mkdirSync(installed);
+  const native = join(base, 'claude.exe');
+  writeFileSync(native, 'native fixture');
+  const launcher = join(installed, 'claude.exe');
+  if (layout === 'companion file') {
+    writeFileSync(launcher, 'launcher fixture');
+    writeFileSync(join(installed, 'claude.shim'), `path = "${native}"\n`);
+  } else {
+    writeFileSync(join(base, 'volta-shim.exe'), 'launcher fixture');
+    symlinkSync(join(base, 'volta-shim.exe'), launcher, 'file');
+  }
+
+  expect.soft(findOnPath([installed], 'claude', true)).toEqual(ok(null));
+  expect.soft(findOnPath([installed, base], 'claude', true)).toEqual(ok({ path: native, link: true }));
+  expect(inspectExecutable(realpathSync(launcher), true)).toEqual(err('UNTRUSTED_FILE'));
 });
 
 function openScratch(): number {

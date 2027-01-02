@@ -3,7 +3,7 @@ import {
   readSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -610,6 +610,16 @@ function npmClaude(launcher: string): string {
   return join(dirname(launcher), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
 }
 
+function windowsShim(path: string): Result<boolean> {
+  if (basename(path).toLowerCase() === 'volta-shim.exe') return ok(true);
+  if (!/\.exe$/iu.test(path)) return ok(false);
+  try {
+    return ok(lstatSync(`${path.slice(0, -4)}.shim`, { throwIfNoEntry: false })?.isFile() === true);
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+}
+
 /** An unknown launcher does not hide a program further along the search path. */
 function findWindowsProgram(dirs: readonly string[], name: string): Result<{ path: string; link: boolean } | null> {
   if (!/^[a-z0-9_-]{1,64}$/iu.test(name)) return err('BAD_INPUT');
@@ -626,8 +636,14 @@ function findWindowsProgram(dirs: readonly string[], name: string): Result<{ pat
       }
       try {
         const path = join(realpathSync(dirname(candidate)), file);
-        if (suffix === 'exe') return ok({ path, link: true });
-        if (file.toLowerCase() === 'claude.cmd' && lstatSync(npmClaude(path))) return ok({ path, link: true });
+        if (suffix === 'exe') {
+          const target = physicalPath(path);
+          const shim = target.ok ? windowsShim(target.value) : ok(false);
+          if (!shim.ok) return shim;
+          if (!shim.value) return ok({ path, link: true });
+        } else if (file.toLowerCase() === 'claude.cmd' && lstatSync(npmClaude(path))) {
+          return ok({ path, link: true });
+        }
       } catch (cause) {
         if (suffix === 'exe' || errorCode(cause) !== 'ENOENT') return err('UNTRUSTED_FILE');
       }
@@ -679,7 +695,11 @@ export function inspectExecutable(path: string, windows = false): Result<BigIntS
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
   }
-  if (windows) return stat.isFile() && /\.exe$/iu.test(path) ? ok(stat) : err('UNTRUSTED_FILE');
+  if (windows) {
+    if (!stat.isFile() || !/\.exe$/iu.test(path)) return err('UNTRUSTED_FILE');
+    const shim = windowsShim(path);
+    return shim.ok && !shim.value ? ok(stat) : err('UNTRUSTED_FILE');
+  }
   const safe = stat.isFile() && ownsExecutable(stat) && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
   return safe ? ok(stat) : err('UNTRUSTED_FILE');
 }
