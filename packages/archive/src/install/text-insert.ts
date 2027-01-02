@@ -6,7 +6,7 @@ import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import {
   createPrivate, inspectPrivate, publishNewFile, readPrivate, readUserFile, removePrivate, repairPublishedFile,
-  replaceUserFile, statPath, syncDirectory,
+  replaceUserFile, sameFileVersion, statPath, syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
 import { system } from '../system.js';
@@ -878,7 +878,13 @@ export function insertIntoFile(
   let made: BigIntStats | undefined;
   const written = writeOver(opened.value, file, bytes, {
     prepare: () => {
-      if (!kept) {
+      if (made !== undefined) {
+        const current = inspectPrivate(backup, 'file');
+        if (!current.ok || !sameFileVersion(current.value, made)) {
+          made = undefined;
+          return err('CONCURRENT_CHANGE');
+        }
+      } else if (!kept) {
         const copy = writeNew(backup, file.bytes);
         if (!copy.ok) return copy;
         made = copy.value;
