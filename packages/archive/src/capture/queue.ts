@@ -6,7 +6,7 @@ import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueNam
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
   createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, sameFile,
-  statPath, withSourceHandle, writePrivateUnsynced,
+  sameFileVersion, statPath, withSourceHandle, writePrivateUnsynced,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
 import { HOOK_FILE_WAIT_MS, system, whileBusy } from '../system.js';
@@ -109,8 +109,10 @@ function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = 
 }
 
 function moveQueued(
-  p: ProjectRef, from: string, to: string, expected: BigIntStats, rules: BusyRules, limitMs?: number,
+  p: ProjectRef, from: string, to: string, expected: BigIntStats, rules: BusyRules, end?: number,
 ): Result<void> {
+  let previous: BigIntStats | undefined;
+  let keep = false;
   try {
     return whileBusy(() => {
       if (rules.busyLimitMs > 0) {
@@ -120,15 +122,25 @@ function moveQueued(
         }
         const source = inspectPrivate(from, 'file');
         if (!source.ok) return source;
+        if (previous !== undefined && !sameFileVersion(source.value, previous)) {
+          keep = true;
+          return err('CONCURRENT_CHANGE');
+        }
         const target = inspectPrivate(to, 'file');
         if (!target.ok) return target;
         if (!sameFile(source.value, expected).value || target.value !== undefined) return err('CONCURRENT_CHANGE');
+        previous = source.value;
       }
       renameSync(from, to);
+      keep = true;
       return ok(undefined);
-    }, limitMs, rules);
+    }, end === undefined ? undefined : end - performance.now(), rules);
   } catch {
     return err('IO_ERROR');
+  } finally {
+    if (!keep && end !== undefined) {
+      removePrivate(from, rules.busyLimitMs > 0 ? { expected, limitMs: end - performance.now(), rules } : undefined);
+    }
   }
 }
 
@@ -148,11 +160,8 @@ export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions
   const written = writePrivateUnsynced(temp, bytes);
   if (!written.ok) return written;
   const rules = options.rules ?? system;
-  const end = performance.now() + HOOK_FILE_WAIT_MS;
-  const moved = moveQueued(p, temp, target, written.value, rules, end - performance.now());
-  if (moved.ok) return ok('queued');
-  removePrivate(temp, rules.busyLimitMs > 0 ? { expected: written.value, limitMs: end - performance.now(), rules } : undefined);
-  return moved;
+  const moved = moveQueued(p, temp, target, written.value, rules, performance.now() + HOOK_FILE_WAIT_MS);
+  return moved.ok ? ok('queued') : moved;
 }
 
 function gitEntry(folder: string): Result<'directory' | 'file' | undefined> {

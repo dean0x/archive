@@ -87,7 +87,7 @@ describe('enqueue', () => {
     }
   });
 
-  it.each(['target', 'temp'])('keeps a new file at the queue %s name after a wait', which => {
+  it.each(['target', 'temp', 'edited temp'])('keeps other bytes at the queue %s name after a wait', which => {
     const next = join(p.root, 'next');
     writeFileSync(next, 'other item', { mode: 0o600 });
     let changed = '';
@@ -97,7 +97,8 @@ describe('enqueue', () => {
       throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
     });
     const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
-      fs.renameSync(next, changed);
+      if (which === 'edited temp') writeFileSync(changed, 'other item');
+      else fs.renameSync(next, changed);
       return 'timed-out';
     });
     syncBuiltinESMExports();

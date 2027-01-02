@@ -80,6 +80,10 @@ export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined)
   return ok(a.dev === b.dev && a.ino === b.ino);
 }
 
+export function sameFileVersion(a: BigIntStats | undefined, b: BigIntStats | undefined): boolean {
+  return sameFile(a, b).value && a?.size === b?.size && a?.mtimeNs === b?.mtimeNs;
+}
+
 export function makePrivateDir(path: string): Result<void> {
   const before = inspectPrivate(path, 'directory');
   if (!before.ok) return before;
@@ -374,13 +378,14 @@ function removeWithWait(run: () => Result<void>, options: RemoveOptions = {}): R
 function removeChecked(
   inspect: () => Result<BigIntStats | undefined>, remove: () => void, options: RemoveOptions = {},
 ): Result<void> {
-  let expected = options.expected;
+  let previous: BigIntStats | undefined;
   return removeWithWait(() => {
     const current = inspect();
     if (!current.ok) return current;
+    if (previous !== undefined && !sameFileVersion(current.value, previous)) return err('CONCURRENT_CHANGE');
     if (current.value === undefined) return ok(undefined);
-    if (expected !== undefined && !sameFile(current.value, expected).value) return err('CONCURRENT_CHANGE');
-    expected = current.value;
+    if (options.expected !== undefined && !sameFile(current.value, options.expected).value) return err('CONCURRENT_CHANGE');
+    previous = current.value;
     remove();
     return ok(undefined);
   }, options);
@@ -430,16 +435,22 @@ export function stageWrite(
     created = undefined;
   };
   const commit = (): Result<void> => {
+    let previous: { target: BigIntStats | undefined; temp: BigIntStats } | undefined;
     const move = (): Result<void> => {
       const after = inspectPrivate(path, 'file');
       if (!after.ok) return after;
-      const old = before.value;
       const current = after.value;
-      if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
+      if (previous === undefined && !sameFile(current, before.value).value) return err('CONCURRENT_CHANGE');
       const staged = inspectPrivate(temp, 'file');
+      if (staged.ok && previous !== undefined && !sameFileVersion(staged.value, previous.temp)) {
+        created = undefined;
+        return err('CONCURRENT_CHANGE');
+      }
+      if (previous !== undefined && !sameFileVersion(current, previous.target)) return err('CONCURRENT_CHANGE');
       if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
         return err('UNTRUSTED_FILE');
       }
+      previous = { target: current, temp: staged.value };
       renameSync(temp, path);
       created = undefined;
       return ok(undefined);
@@ -622,7 +633,7 @@ export function renamePrivate(from: string, to: string): Result<void> {
       if (source.value === undefined) return err(before === undefined ? 'NOT_FOUND' : 'CONCURRENT_CHANGE');
       const target = inspectPrivate(to, 'file');
       if (!target.ok) return target;
-      if (before !== undefined && (!sameFile(source.value, before.source).value || !sameFile(target.value, before.target).value)) {
+      if (before !== undefined && (!sameFileVersion(source.value, before.source) || !sameFileVersion(target.value, before.target))) {
         return err('CONCURRENT_CHANGE');
       }
       before = { source: source.value, target: target.value };

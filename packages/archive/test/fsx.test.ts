@@ -1,4 +1,4 @@
-import fs, { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import {
   publishNewFile, readPrivateHead, removePrivate, renamePrivate, replaceUserFile, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
-import { rulesFor } from '../src/system.js';
+import { rulesFor, system } from '../src/system.js';
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
@@ -337,6 +337,35 @@ it('keeps a new file at the name of a held file', () => {
 
   expect(removePrivate(file, { rules: rulesFor('win32') })).toEqual(err('CONCURRENT_CHANGE'));
   expect(readFileSync(file, 'utf8')).toBe('second');
+});
+
+it.each(['delete', 'replace', 'move'] as const)('keeps an edit to a held private file after %s', operation => {
+  const file = join(root, 'held');
+  const source = join(root, 'source');
+  const edit = operation === 'delete' ? 'edit' : 'edited';
+  writeFileSync(file, 'before', { mode: 0o600 });
+  utimesSync(file, 1, 1);
+  writeFileSync(source, 'new', { mode: 0o600 });
+  const { busyLimitMs } = system;
+  Object.defineProperty(system, 'busyLimitMs', { value: rulesFor('win32').busyLimitMs });
+  vi.spyOn(performance, 'now').mockReturnValue(0);
+  vi.spyOn(fs, operation === 'delete' ? 'unlinkSync' : 'renameSync').mockImplementationOnce(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+    writeFileSync(file, edit);
+    utimesSync(file, 1, operation === 'delete' ? 1 : 2);
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  try {
+    const run = { delete: () => removePrivate(file), replace: () => atomicWrite(file, 'new'), move: () => renamePrivate(source, file) };
+    expect.soft(run[operation]()).toEqual(err('CONCURRENT_CHANGE'));
+    expect(existsSync(file) && readFileSync(file, 'utf8')).toBe(edit);
+  } finally {
+    Object.defineProperty(system, 'busyLimitMs', { value: busyLimitMs });
+  }
 });
 
 it('limits the number of attempts even if the clock stops', () => {
