@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 - The curation library can find, start and stop Claude Code on Windows. The `archive` command does not yet run on Windows.
+- If curation cannot confirm that Claude Code ended after a stop, it keeps its claim on the store. A purge then waits, also on macOS and Linux.
 
 ## [0.5.1] - 2027-01-02
 
