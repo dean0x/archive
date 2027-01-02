@@ -1,0 +1,2 @@
+# Each checkout has LF line endings, also where Git is set to CRLF.
+* text=auto eol=lf
