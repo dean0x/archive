@@ -13,7 +13,7 @@ import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
-import { STORE_DIR, STORE_FILE, withTx } from './db.js';
+import { STORE_DIR, STORE_FILE, recoveryCommand, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
 import type { Refusal, SwitchEnv } from './devflow-switch.js';
@@ -25,6 +25,7 @@ import type { ArchivePort } from './ports.js';
 import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
 import { strayEntries } from './purge-files.js';
+import { callDeadline } from './purge-tx.js';
 import { damaged, int } from './rows.js';
 import { curatorStatus, readRunnerState } from './runner-choice.js';
 import { createVersionRunner } from './spawn.js';
@@ -62,7 +63,12 @@ export interface DoctorReport extends CallSummary {
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
-  readonly store: { readonly state: 'absent' | 'open' | 'refused'; readonly check: Check; readonly upgradeNote?: string };
+  readonly store: {
+    readonly state: 'absent' | 'open' | 'refused' | 'recovery-needed';
+    readonly check: Check;
+    readonly upgradeNote?: string;
+    readonly recoveryNote?: string;
+  };
   readonly identity: { readonly enabled: boolean; readonly generation: number; readonly revision: number } | null;
   readonly pending: { readonly forgetRows: number; readonly purgeDebt: boolean };
   readonly parkedBatches: number;
@@ -216,6 +222,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const anchor = deps.archive.readAnchorSibling(p, INSTALL_RECORD_NAME);
   const opened = withStore(p, deps, (store, deadline) => readFacts(store, p, deps, deadline), 'read');
   const facts = opened.ok ? opened.value : undefined;
+  const command = !opened.ok && opened.error.code === 'CURATION_STORE_JOURNAL'
+    ? recoveryCommand(p, { archive: deps.archive, deadline: callDeadline(deps) }) : undefined;
+  const refusedState = command !== undefined ? 'recovery-needed' : 'refused';
+  const closedState = !opened.ok && opened.error.code === 'NOT_FOUND' ? 'absent' : refusedState;
   const stray = strayEntries(p, deps.archive);
   const program = executableOf(p, deps);
   const { executable, row } = program;
@@ -238,9 +248,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
     store: {
-      state: opened.ok ? 'open' : opened.error.code === 'NOT_FOUND' ? 'absent' : 'refused',
+      state: opened.ok ? 'open' : closedState,
       check: opened.ok || opened.error.code === 'NOT_FOUND' ? 'ok' : checkOf(opened),
       ...(facts?.upgradePending === true ? { upgradeNote: 'The store waits for the format 2 upgrade.' } : {}),
+      ...(command === undefined ? {} : { recoveryNote: `Run ${command} to recover the lessons store.` }),
     },
     identity: facts?.identity ?? null,
     pending: { forgetRows: facts?.forgetRows ?? 0, purgeDebt: facts?.purgeDebt ?? false },
