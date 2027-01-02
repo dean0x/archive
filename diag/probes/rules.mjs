@@ -2,7 +2,7 @@
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { attempt, clean, folder, icacls, list, run, say, times, userId, word } from './lib.mjs';
+import { attempt, clean, folder, icacls, list, run, say, times, word } from './lib.mjs';
 
 const access = await import('../../packages/archive/dist/access.js');
 const me = access.currentUser();
@@ -57,19 +57,30 @@ for (const count of [2_000, 8_000]) {
 }
 
 // 4. A file with a list of its own, and the new file that would take its place.
-const plain = text => text.replaceAll(/;([A-Z]*?)ID;/gu, ';$1;').replace(/^D:(?:P?AI)?/u, 'D:');
 for (const [name, where] of Object.entries({ 'usual folder': folder(join(homedir(), 'x4')), 'temp folder': folder(join(realpathSync.native(tmpdir()), 'x4')) })) {
   const file = join(where, 'settings.json');
   writeFileSync(file, '{}');
   const fresh = join(where, 'new');
   writeFileSync(fresh, '');
-  const compare = () => { const [old, next] = [access.readAccess(file), access.readAccess(fresh)]; return { old: clean(old), equal: plain(old) === plain(next) }; };
+  const compare = () => ({ old: clean(access.readAccess(file)), keeps: access.newFileKeepsAccess(file) });
   say(`settings, ${name}: no list of its own`, compare());
-  icacls(file, '/inheritance:r', '/grant:r', `*${userId()}:F`, '/q');
-  say(`settings, ${name}: list of its own`, compare());
+  icacls(file, '/inheritance:r', '/remove:g', '*S-1-5-32-544', '/q');
+  say(`settings, ${name}: smaller list of its own`, compare());
+  say(`settings, ${name}: time of the check`, times(5, () => access.newFileKeepsAccess(file)));
   renameSync(fresh, file);
   say(`settings, ${name}: after a replace`, clean(access.readAccess(file)));
 }
+
+// 4b. A change of the list changes a time that lstat gives, and how long the cheap check takes.
+const before = lstatSync(store, { bigint: true }).ctimeNs;
+icacls(store, '/grant', '*S-1-5-32-545:(OI)(CI)(R)', '/q');
+say('list changed: the time changed too', lstatSync(store, { bigint: true }).ctimeNs !== before);
+say('list changed: the check', access.checkAccess(store));
+say('above: lists only, all folders', times(3, () => access.foldersAbove(store).map(path => access.readAccess(path))));
+
+// 4c. Where Git says that it is, and its Bash.
+const core = run('git', ['--exec-path']).text.trim();
+say('Git: its folder', { core, bash: ['..', '../..', '../../..'].map(up => join(core, up, 'bin', 'bash.exe')).filter(path => existsSync(path)) });
 
 // 5. Only Node has the file open. What can move, and what does each order of the checks accept?
 const base = folder(join(homedir(), 'x5'));

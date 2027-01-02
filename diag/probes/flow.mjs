@@ -3,11 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { say, sleep } from './lib.mjs';
+import { closeFolder, say, sleep } from './lib.mjs';
 
 const windows = process.platform === 'win32';
 const bin = process.env.PROBE_BIN ?? realpathSync.native(join(import.meta.dirname, '..', '..', 'packages', 'cli', 'dist', 'bin.js'));
 const top = realpathSync.native(mkdtempSync(join(windows ? 'C:\\' : tmpdir(), 'flow-')));
+if (windows) closeFolder(top);
 const home = join(top, 'home');
 const root = join(top, 'repo');
 for (const dir of [join(home, '.claude', 'projects'), root, join(top, 'temp')]) mkdirSync(dir, { recursive: true });

@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, normalize } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { Deadline, MAINTENANCE_HOLD_MS } from './deadline.js';
-import { checkAccess } from './access.js';
+import { checkAccess, checkFoldersAbove } from './access.js';
 import { createPrivate, inspectPrivate } from './fsx.js';
 import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath, storePath } from './guards.js';
 import { recheckProject } from './project.js';
@@ -16,6 +16,8 @@ const MAX_WAIT_MS = 0x7fffffff;
 export interface LockOptions {
   readonly clock?: () => number;
   readonly beforeBegin?: () => void;
+  /** The run removes the store, so its own list does not count. */
+  readonly removal?: boolean;
 }
 
 function emptyLock(path: string, create: boolean): Result<BigIntStats | undefined> {
@@ -68,12 +70,15 @@ async function withEmptyLockAsync<T>(
   }
 }
 
-function projectLockPath(p: ProjectRef, name: string): Result<string> {
+function projectLockPath(p: ProjectRef, name: string, removal = false): Result<string> {
   const active = recheckProject(p);
   if (!active.ok) return active;
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
-  const access = checkAccess(p.storeDir);
+  const above = checkFoldersAbove(p.storeDir);
+  if (!above.ok) return above;
+  // A store that others can read must still go away.
+  const access = removal ? ok(undefined) : checkAccess(p.storeDir);
   if (!access.ok) return access;
   for (const suffix of ['', NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix]) {
     const safe = guardPath(p, archivePath(name + suffix), 'write');
@@ -83,15 +88,15 @@ function projectLockPath(p: ProjectRef, name: string): Result<string> {
 }
 
 function underProjectLock<T>(
-  p: ProjectRef, name: string, waitMs: number, create: boolean, fn: () => Result<T>, beforeBegin?: () => void,
+  p: ProjectRef, name: string, waitMs: number, create: boolean, fn: () => Result<T>, options?: LockOptions,
 ): Result<T> {
-  const path = projectLockPath(p, name);
+  const path = projectLockPath(p, name, options?.removal);
   if (!path.ok) return path;
   return withEmptyLock(path.value, waitMs, create, () => {
     if (!recheckProject(p).ok) return err('NOT_ACTIVE');
     const files = checkWriterFiles(p);
     return files.ok ? fn() : files;
-  }, beforeBegin);
+  }, options?.beforeBegin);
 }
 
 export function withLock<T>(
@@ -101,11 +106,11 @@ export function withLock<T>(
   return underProjectLock(p, NAMES.lock, waitMs, true, () => {
     const deadline = Deadline.start(deadlineMs, options?.clock);
     return deadline.ok ? fn(deadline.value) : deadline;
-  }, options?.beforeBegin);
+  }, options);
 }
 
-export function withMaintLock<T>(p: ProjectRef, fn: () => Result<T>): Result<T> {
-  return underProjectLock(p, NAMES.maintenanceLock, 0, true, fn);
+export function withMaintLock<T>(p: ProjectRef, fn: () => Result<T>, options?: LockOptions): Result<T> {
+  return underProjectLock(p, NAMES.maintenanceLock, 0, true, fn, options);
 }
 
 /**

@@ -6,6 +6,8 @@ import { readUserFile, statPath } from '../fsx.js';
 import { PROJECT_PATH, archivePath, checkAdoptable, guardPath, readAnchorId, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { checkLegacyGitStore, resolveInstallProject } from '../project.js';
+import { checkAccess, checkFoldersAbove, wrongInside } from '../access.js';
+import { system } from '../system.js';
 import { ensureSettingsIgnored } from './exclude.js';
 import { probeFts5 } from './fts5.js';
 import { readSettings } from './settings-file.js';
@@ -65,6 +67,19 @@ export function checkInstallStore(location: ProjectLocation): Result<void> {
   return checkLegacyGitStore(location, 'install');
 }
 
+/** An existing store is adopted only if each name in it has the list of the store. */
+function checkTree(store: string): Result<void> {
+  const folder = statPath(store);
+  if (!folder.ok || folder.value === undefined || !system.hasAccessList) return folder.ok ? ok(undefined) : folder;
+  const top = checkAccess(store);
+  if (!top.ok) return top;
+  try {
+    return wrongInside(store).length === 0 ? ok(undefined) : err('UNTRUSTED_FILE');
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+}
+
 /**
  * The preflight of `init` (contract 9.1). Check the store before Git excludes the local settings. Fail in
  * this order: ROOT_REFUSED, NOT_A_PROJECT, FTS5_MISSING, SETTINGS_UNTRUSTED, SETTINGS_UNPARSABLE, UNTRUSTED_FILE,
@@ -85,12 +100,16 @@ export function preflightInit(cwd: string, options: PreflightOptions = {}): Resu
     return located;
   }
   const location = located.value;
+  const above = checkFoldersAbove(location.storeDir, true);
+  if (!above.ok) return above;
   const fts5 = probe(node);
   if (!fts5.ok) return fts5;
   const settings = readSettings(location.root);
   if (!settings.ok) return settings;
   const store = checkInstallStore(location);
   if (!store.ok) return store;
+  const tree = checkTree(location.storeDir);
+  if (!tree.ok) return tree;
   if (options.deferSettingsIgnore === true) return ok(location);
   const ignored = ensureSettingsIgnored(location);
   return ignored.ok ? ok(location) : ignored;

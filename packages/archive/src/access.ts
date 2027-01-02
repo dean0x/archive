@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
@@ -134,11 +135,31 @@ export function foldersAbove(store: string): readonly string[] {
 
 export const placeOf = (folder: string, index: number): Place => dirname(folder) === folder ? 'drive' : index === 0 ? 'parent' : 'above';
 
-/** The first folder above the store that another account can change. */
+/** The uppermost folder above the store that another account can change. A change there can close the folders in it. */
 export function openFolder(store: string, me: User = currentUser()): string | undefined {
   const folders = foldersAbove(store);
   const lists = readFullAccess(folders);
-  return folders.find((folder, index) => othersCanChange(lists[index] ?? '', placeOf(folder, index), me));
+  return folders.findLast((folder, index) => othersCanChange(lists[index] ?? '', placeOf(folder, index), me));
+}
+
+const closed = new Set<string>();
+
+/**
+ * Refuse a store below a folder that another account can change: it could put another store in this place. `init` also
+ * asks for the owner of each folder, which needs a slower program. Each later run asks for the lists only.
+ */
+export function checkFoldersAbove(store: string, owners = false): Result<void> {
+  if (!system.hasAccessList || closed.has(store)) return ok(undefined);
+  try {
+    const me = currentUser();
+    const open = owners ? openFolder(store, me)
+      : foldersAbove(store).find((folder, index) => othersCanChange(`O:SY${readAccess(folder)}`, placeOf(folder, index), me));
+    if (open !== undefined) return err('SHARED_FOLDER');
+  } catch {
+    return err('SHARED_FOLDER');
+  }
+  closed.add(store);
+  return ok(undefined);
 }
 
 /** Who can write below the home of the user can already run programs as this user, so the report of the tool goes there. */
@@ -155,6 +176,20 @@ function savedAccess(folder: string, args: readonly string[]): string {
 
 export const readAccess = (folder: string): string => savedAccess(folder, []).split(/\r?\n/u)[1] ?? '';
 
+const ownEntries = (text: string): string => text.replace(/^D:[A-Z]*/u, 'D:').replaceAll(/;((?:OI|CI|NP|IO)*)ID;/gu, ';$1;');
+
+/** True if a new file in this folder gets the same rights as the file that it would replace. */
+export function newFileKeepsAccess(path: string): boolean {
+  if (!system.hasAccessList) return true;
+  const fresh = join(dirname(path), `.archive-${randomBytes(6).toString('hex')}`);
+  writeFileSync(fresh, '', { flag: 'wx' });
+  try {
+    return ownEntries(readAccess(path)) === ownEntries(readAccess(fresh));
+  } finally {
+    unlinkSync(fresh);
+  }
+}
+
 /** The names in a store whose list is not exactly the one that they get from the store. Each name comes with its list. */
 export function wrongInside(store: string, me: User = currentUser()): readonly string[] {
   const lines = savedAccess(store, ['/t', '/l']).split(/\r?\n/u);
@@ -166,18 +201,25 @@ export function wrongInside(store: string, me: User = currentUser()): readonly s
   return wrong;
 }
 
-const checked = new Set<string>();
+/** The store folder when its list was read. A change of the list changes this time too. */
+const checked = new Map<string, string>();
+const mark = (folder: string): string => {
+  const { dev, ino, ctimeNs } = lstatSync(folder, { bigint: true });
+  return `${dev} ${ino} ${ctimeNs}`;
+};
 
-/** Check the list one time in each process. A system with file modes has no list to check. */
+/** Check the list. A process that checked it before reads it again only after a change of the folder. */
 export function checkAccess(folder: string): Result<void> {
-  if (!system.hasAccessList || checked.has(folder)) return ok(undefined);
+  if (!system.hasAccessList) return ok(undefined);
   try {
+    const now = mark(folder);
+    if (checked.get(folder) === now) return ok(undefined);
     if (!isStoreAccess(readAccess(folder), currentUser())) return err('UNTRUSTED_FILE');
+    checked.set(folder, now);
+    return ok(undefined);
   } catch {
     return err('UNTRUSTED_FILE');
   }
-  checked.add(folder);
-  return ok(undefined);
 }
 
 /** Give a new folder its list, then read the list back. */

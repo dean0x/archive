@@ -42,5 +42,6 @@ export function waitForWrites(p: ProjectRef): Result<void> {
  * with a 2 s wait. Both stay held until `fn` returns.
  */
 export function withPurgeLocks<T>(p: ProjectRef, fn: () => Result<T>): Result<T> {
-  return withMaintLock(p, () => withLock(p, PURGE_LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, () => fn()));
+  const options = { removal: true };
+  return withMaintLock(p, () => withLock(p, PURGE_LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, () => fn(), options), options);
 }

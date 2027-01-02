@@ -75,6 +75,12 @@ export function folder(path) {
   return path;
 }
 
+/** Take the rights of all signed-in accounts away from a new folder on the drive. The folders in it follow. */
+export function closeFolder(path) {
+  icacls(path, '/inheritance:d', '/q');
+  icacls(path, '/remove:g', '*S-1-5-11', '/q');
+}
+
 /** Start a script of this folder and wait until it prints `ready`. */
 export function helper(script, args, options = {}) {
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(import.meta.dirname, script), ...args], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, ...options });

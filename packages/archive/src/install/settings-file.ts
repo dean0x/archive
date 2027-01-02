@@ -5,6 +5,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { readUserFile, replaceUserFile, statPath } from '../fsx.js';
 import { checkClaudeDir } from '../guards.js';
+import { newFileKeepsAccess } from '../access.js';
 import { recheckProject } from '../project.js';
 import type { HookSpec } from './hook-command.js';
 
@@ -208,6 +209,8 @@ function apply(root: string, change: Change, options: SettingsOptions | undefine
   if (bytes.length > MAX_BYTES) return err('INPUT_TOO_LARGE');
   const dir = ensureClaudeDir(root);
   if (!dir.ok) return dir;
+  // A replace would give the file the rights of its folder.
+  if (read.value.stat !== undefined && !newFileKeepsAccess(settingsPath(root))) return err('SETTINGS_UNTRUSTED');
   const mode = read.value.stat === undefined ? NEW_FILE_MODE : Number(read.value.stat.mode & 0o777n);
   const written = replaceUserFile(settingsPath(root), bytes, mode, () => {
     options?.afterParse?.();

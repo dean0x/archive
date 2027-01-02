@@ -3,11 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { icacls, list, run, say, sleep } from './lib.mjs';
+import { closeFolder, icacls, list, run, say, sleep } from './lib.mjs';
 
 const windows = process.platform === 'win32';
 const bin = realpathSync.native(join(import.meta.dirname, '..', '..', 'packages', 'cli', 'dist', 'bin.js'));
 const top = realpathSync.native(mkdtempSync(join(windows ? 'C:\\' : tmpdir(), 'more-')));
+if (windows) closeFolder(top);
 const home = join(top, 'home');
 for (const dir of [join(home, '.claude', 'projects'), join(top, 'temp')]) mkdirSync(dir, { recursive: true });
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(HOME|USERPROFILE|CLAUDE|ARCHIVE|GIT_|PROBE)/iu.test(name)));
@@ -120,6 +121,26 @@ if (windows) {
   say('wide list: forget', cli(one, ['forget', A]));
   say('wide list: remove', cli(one, ['uninstall', '--purge']));
   say('wide list: store is gone', !existsSync(store));
+
+  // 7b. Other accounts get a right on a folder above the store, before init and after it.
+  const shared = join(top, 'shared');
+  mkdirSync(shared);
+  icacls(shared, '/grant', '*S-1-5-11:(OI)(CI)M', '/q');
+  const inside = project('inside', true, shared);
+  say('shared: init', cli(inside, ['init']));
+  say('shared: names', readdirSync(join(inside, '.git')).filter(name => name.includes('archive')));
+  icacls(shared, '/remove:g', '*S-1-5-11', '/q');
+  say('shared: init after the right is gone', cli(inside, ['init']));
+  icacls(shared, '/grant', '*S-1-5-11:(OI)(CI)M', '/q');
+  say('shared again: hook', hook(inside, session(inside, 'the cashew question', '33333333-3333-4333-8333-333333333333')));
+  await sleep(4_000);
+  say('shared again: files', files(join(inside, '.git', 'archive-store')));
+  say('shared again: forget', cli(inside, ['forget', A]));
+  say('shared again: remove', cli(inside, ['uninstall', '--purge']));
+  icacls(shared, '/remove:g', '*S-1-5-11', '/q');
+  say('closed again: hook', hook(inside, join(home, '.claude', 'projects', inside.replaceAll(/[^A-Za-z0-9]/gu, '-'), '33333333-3333-4333-8333-333333333333.jsonl')));
+  say('closed again: search finds it', await finds(inside, 'cashew'));
+  say('closed again: remove', cli(inside, ['uninstall', '--purge']));
 
   // 8. A disk with no access lists.
   writeFileSync(join(top, 'disk.txt'), [`create vdisk file="${join(top, 'y.vhdx')}" maximum=300 type=expandable`, 'attach vdisk', 'convert mbr', 'create partition primary', 'format fs=exfat quick label=probe', 'assign letter=Y', ''].join('\r\n'));

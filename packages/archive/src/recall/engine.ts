@@ -5,6 +5,7 @@ import type { ArchiveEvent, EventKind, ProjectRef, Result, SessionId } from '@in
 import { readEvents, resolveCitation } from '../api.js';
 import { openReader } from '../index/db.js';
 import type { IndexReader, SqlRow, Statement } from '../index/db.js';
+import { checkAccess } from '../access.js';
 import { recheckProject } from '../project.js';
 import { findHeader, readStartedHeader } from '../store/headers.js';
 import { isOtherAgent } from '../store/side-file.js';
@@ -175,10 +176,15 @@ function collect(reader: IndexReader, query: SearchQuery, filter: Filter): Resul
  * generation that still holds the rows of a forgotten session. They are read again after the query, so a session that
  * was forgotten during it does not show.
  */
+function readable(p: ProjectRef): Result<void> {
+  const project = recheckProject(p);
+  return project.ok ? checkAccess(p.storeDir) : project;
+}
+
 function findHits(p: ProjectRef, input: unknown): Result<{ readonly entries: RecallEntry[]; readonly terms: readonly string[] }> {
   const params = parseSearchParams(input);
   if (!params.ok) return params;
-  const project = recheckProject(p);
+  const project = readable(p);
   if (!project.ok) return project;
   const deleted = deletedSessions(p);
   if (!deleted.ok) return deleted;
@@ -243,7 +249,7 @@ function neighbours(p: ProjectRef, id: SessionId, seq: number, context: number):
 export function show(p: ProjectRef, input: unknown): Result<string> {
   const params = parseShowParams(input);
   if (!params.ok) return params;
-  const project = recheckProject(p);
+  const project = readable(p);
   if (!project.ok) return project;
   const [name = '', digits = ''] = params.value.citation.split('#');
   const seq = Number(digits);
