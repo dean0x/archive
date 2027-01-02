@@ -276,12 +276,12 @@ type SpawnTreeStop = (file: string, args: readonly string[], options: SpawnSyncO
 /** Use the system program to stop the tree. Wait only up to the limit. */
 export function stopWindowsTree(source: EnvMap, start: SpawnTreeStop = spawnSync): StopTree {
   const value = envValue(source, 'SystemRoot', 'windows');
-  const root = isPhysicalPath(value, 'windows') ? value : 'C:\\Windows';
-  const path = win32.join(root, 'System32', 'taskkill.exe');
+  const systemFolder = isPhysicalPath(value, 'windows') ? value : 'C:\\Windows';
+  const path = win32.join(systemFolder, 'System32', 'taskkill.exe');
   return pid => {
     const result = start(path, ['/PID', String(pid), '/T', '/F'], {
       shell: false, windowsHide: true, stdio: 'ignore', timeout: STOP_TREE_MS, killSignal: 'SIGKILL',
-      env: { SystemRoot: root },
+      env: { SystemRoot: systemFolder },
     });
     // Status 128 means the program already ended.
     return result.error === undefined && (result.status === 0 || result.status === 128);
