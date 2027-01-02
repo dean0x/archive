@@ -4,7 +4,7 @@ import { enableCompileCache } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
-import { helpFor, UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
+import { helpFor, UNKNOWN_COMMAND_LINES, USAGE_LINES, windowsExitCode } from './usage.js';
 
 /** The version of the published package. The build replaces this name with the version in package.json. */
 declare const __CLI_VERSION__: string;
@@ -77,8 +77,12 @@ if (command !== 'hook' && command !== NAMES.captureWorkerCommand && command !== 
 }
 // A help request runs no command. The hook and the worker commands have no help, so their path does not change.
 const help = helpFor(process.argv.slice(2));
+const windowsExit = windowsExitCode(process.platform, command);
 if (help !== undefined) {
   write(process.stdout, help);
+} else if (windowsExit !== undefined) {
+  if (windowsExit === 1) write(process.stderr, ['The archive does not run on Windows yet.']);
+  process.exitCode = windowsExit;
 } else if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget' || command === 'redact' || command === 'reindex') {
   // The lifecycle and maintenance commands run in a terminal. They print fixed text and ids, and set the exit code; they never throw.
   try {

@@ -2,7 +2,7 @@
 
 ## Install the CLI
 
-Use Node.js 22.22.0 or later on macOS or Linux. The archive needs Git, also for a folder without Git. Install the CLI globally. A local npm install is not supported for the CLI.
+Use Node.js 22.22.0 or later on macOS or Linux. The archive does not run on Windows yet. The archive needs Git, also for a folder without Git. Install the CLI globally. A local npm install is not supported for the CLI.
 
 ```sh
 npm i -g @dean0x/archive
@@ -10,7 +10,7 @@ npm i -g @dean0x/archive
 
 The package includes curation. You do not need to install the separate curation library.
 
-The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
+The archive supports file locks on macOS and Linux. On other systems that can start the archive, an operation that needs a lock stops with `IO_ERROR`.
 
 Open a terminal in the project folder that you want to archive. Run `archive init`. [Your data](privacy.md) tells you where the store is and which settings `init` writes. Submodules, separate Git folders and bare repositories are not supported.
 
