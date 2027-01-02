@@ -566,8 +566,8 @@ describe('the package boundary: the activation sits in the cli, and the package 
     expect(Object.keys(curation).sort()).toEqual([
       // `init` takes a curator by name, and names the program that writes the lessons.
       'checkUpgrade', 'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install', 'loadCuration',
-      'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker', 'runNotesCommand',
-      'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
+      'missingRunnerNote', 'notesStoreVersion', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 

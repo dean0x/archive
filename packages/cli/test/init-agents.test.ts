@@ -81,16 +81,19 @@ const writeDecision = (root: string, text: string): void => writeFileSync(agents
 const fromUpdate = JSON.stringify({ v: 1, agents: { codex: { since: '2026-12-29T00:00:00.000Z', scope: 'from-update' } }, off: [] });
 
 /** The counts that the last scan left for Codex, under its present entry. */
-function scanned(root: string, waiting: number, more: Readonly<{ startedElsewhere?: number }> = {}): void {
+function scanned(root: string, waiting: number, startedElsewhere?: number): void {
   writeDecision(root, fromUpdate);
   const p = active(root);
   const decision = readDecision(p);
   if (decision.state !== 'valid') throw new Error('no decision');
   const codex = {
     cover: coverText(decision.decision.agents['codex']), stored: 0, waiting, folderGone: 0, noAnswer: 0, held: 0,
-    overLimit: 0, tooLarge: 0, unknownRows: 0, ...more,
+    overLimit: 0, tooLarge: 0, unknownRows: 0,
   };
-  unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, listed: new Set(), counts: { codex } }));
+  unwrap(writeCache(p, {
+    sessions: new Map(), folders: [], stamp: null, listed: new Set(), counts: { codex },
+    ...(startedElsewhere === undefined ? {} : { startedElsewhere: { codex: startedElsewhere } }),
+  }));
 }
 
 describe('init with other active agents', () => {
@@ -175,7 +178,7 @@ describe('init with other active agents', () => {
     present('.codex/sessions');
     const root = project();
     await runInit(context(root));
-    scanned(root, 0, { startedElsewhere: 2 });
+    scanned(root, 0, 2);
 
     const { stdout } = await runDoctor(context(root));
 
