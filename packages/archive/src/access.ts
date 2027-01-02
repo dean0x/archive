@@ -7,13 +7,15 @@ import type { Result } from '@internal/contract';
 import { system } from './system.js';
 
 /**
- * Who may read the store on Windows. The access list of the store folder names only this user and the system, and it
- * takes nothing from the folder above. Each new file and folder in it gets the same list from it. Both programs give
- * the ids of accounts, so no answer depends on the language of Windows.
+ * Who may read the store on Windows. The access list of the store folder names only this user and the system. A third
+ * entry says that the owner as such can only read the list, so an owner that is not this user can not change it. Each new
+ * file and folder in the store gets the same list. Both programs give the ids of accounts, so no answer depends on the
+ * language of Windows.
  */
 
 const TIMEOUT_MS = 5_000;
 const SYSTEM = 'S-1-5-18';
+const OWNER = 'S-1-3-4';
 const USER_ID = /^S-1-(?:5-21|12-1)(?:-\d{1,10}){4}$/u;
 const ENTRY = /\(([^()]*)\)/gu;
 
@@ -46,18 +48,21 @@ export function readAccess(folder: string): string {
 /** The short form `LA` is the first administrator of the computer. */
 const names = (account: string, id: string): boolean => account === id || (account === 'LA' && id.endsWith('-500'));
 
-/** True if only this user and the system have a right, this user has each right, and nothing comes from above. */
+/** True if only this user and the system have a right, this user has each right, and the owner as such has none. */
 export function isPrivateAccess(list: string, id: string): boolean {
-  const flags = /^D:([A-Z]*)\(/u.exec(list)?.[1];
-  if (flags === undefined || !flags.startsWith('P')) return false;
+  if (!/^D:[A-Z]*\(/u.test(list)) return false;
   let full = false;
+  let owner = false;
   for (const [, entry = ''] of list.matchAll(ENTRY)) {
     const [type, inherit, rights, , , account = '', ...more] = entry.split(';');
+    if (type !== 'A' || more.length > 0 || inherit?.replace('ID', '') !== 'OICI') return false;
     const own = names(account, id);
-    if (type !== 'A' || more.length > 0 || (!own && account !== 'SY' && account !== SYSTEM)) return false;
-    full ||= own && rights === 'FA' && inherit === 'OICI';
+    const asOwner = (account === 'OW' || account === OWNER) && rights === 'RC';
+    if (!own && !asOwner && account !== 'SY' && account !== SYSTEM) return false;
+    full ||= own && rights === 'FA';
+    owner ||= asOwner;
   }
-  return full;
+  return full && owner;
 }
 
 const checked = new Set<string>();
@@ -65,8 +70,6 @@ const checked = new Set<string>();
 /** Check the access list one time in each process. A system with file modes has no list to check. */
 export function checkAccess(folder: string): Result<void> {
   if (!system.hasAccessList || checked.has(folder)) return ok(undefined);
-  // Only on this measurement branch: the helpers of the tests make stores with no list.
-  if (process.env['VITEST'] !== undefined) return ok(undefined);
   try {
     if (!isPrivateAccess(readAccess(folder), userId())) return err('UNTRUSTED_FILE');
   } catch {
@@ -80,7 +83,7 @@ export function checkAccess(folder: string): Result<void> {
 export function setAccess(folder: string): Result<void> {
   if (!system.hasAccessList) return ok(undefined);
   try {
-    run('icacls.exe', [folder, '/inheritance:r', '/grant:r', `*${SYSTEM}:(OI)(CI)F`, `*${userId()}:(OI)(CI)F`, '/q']);
+    run('icacls.exe', [folder, '/inheritance:r', '/grant:r', `*${SYSTEM}:(OI)(CI)F`, `*${userId()}:(OI)(CI)F`, `*${OWNER}:(OI)(CI)(RC)`, '/q']);
   } catch {
     return err('UNTRUSTED_FILE');
   }

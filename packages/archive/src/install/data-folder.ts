@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory, whileBusy } from '../fsx.js';
-import { setAccess } from '../access.js';
+import { checkAccess, setAccess } from '../access.js';
 import { gitCommonDir, gitOriginUrl } from '../git.js';
 import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -168,7 +168,7 @@ function completeDataFolder(location: ProjectLocation): Result<void> {
     const written = createPrivate(path, IGNORE_ALL);
     if (!written.ok) return written;
   }
-  const access = setAccess(location.storeDir);
+  const access = checkAccess(location.storeDir);
   if (!access.ok) return access;
   const archive = join(NAMES.dataDir, NAMES.archiveDir);
   const archivePath = storePath(location, archive);

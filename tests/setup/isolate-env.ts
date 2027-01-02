@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -13,6 +14,12 @@ for (const key of Object.keys(process.env)) {
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+if (process.platform === 'win32') {
+  // Each store that a test makes below the home gets this access list.
+  const tool = (name: string, args: readonly string[]) => execFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name), args, { encoding: 'utf8' });
+  const id = /"(S-1-[0-9-]+)"\s*$/u.exec(tool('whoami.exe', ['/user', '/fo', 'csv', '/nh']))?.[1] ?? '';
+  tool('icacls.exe', [home, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', `*${id}:(OI)(CI)F`, '*S-1-3-4:(OI)(CI)(RC)', '/q']);
+}
 
 // No test runs the program of a real agent. The first PATH entries hold one of each that fails at once, so that the code
 // under test, and every child that it starts, finds it before any real one. A test that needs a working program puts a

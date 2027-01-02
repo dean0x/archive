@@ -8,7 +8,7 @@ folder(join(base, '.git'));
 writeFileSync(join(base, 'plain.txt'), 'made-up');
 const temp = join(base, '.git', '.tmp-1');
 mkdirSync(temp);
-icacls(temp, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', `*${userId()}:(OI)(CI)F`, '/q');
+icacls(temp, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', `*${userId()}:(OI)(CI)F`, '*S-1-3-4:(OI)(CI)(RC)', '/q');
 mkdirSync(join(temp, 'events'));
 writeFileSync(join(temp, 'events', 'f.txt'), 'made-up');
 renameSync(temp, join(base, '.git', 'store'));

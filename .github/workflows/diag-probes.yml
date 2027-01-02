@@ -3,7 +3,7 @@ name: Windows measurements
 on:
   push:
     branches: [diag/windows-archive]
-    paths: ['diag/probes/**', '.github/workflows/diag-probes.yml']
+    paths: ['packages/**', 'diag/probes/**', '.github/workflows/diag-probes.yml']
 
 permissions:
   contents: read
@@ -56,4 +56,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node --disable-warning=ExperimentalWarning diag/probes/flow.mjs
-        timeout-minutes: 12
+        timeout-minutes: 8
+      - run: node --disable-warning=ExperimentalWarning diag/probes/flow2.mjs
+        if: always()
+        timeout-minutes: 8
