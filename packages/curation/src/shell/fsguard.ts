@@ -536,8 +536,9 @@ export function replaceUserFile(
   if (!sameFile(source.value, made)) return err('UNTRUSTED_FILE');
   const target = inspectUserLeaf(to, 'file');
   if (!target.ok) {
-    if (replaced === undefined && expected !== undefined && repairUserPublish(to, expected.length, bytes => bytes.equals(expected))) {
-      return err('CONCURRENT_CHANGE');
+    if (replaced === undefined && expected !== undefined) {
+      repairUserPublish(to, expected.length, bytes => bytes.equals(expected));
+      if (inspectUserLeaf(to, 'file').ok) return err('CONCURRENT_CHANGE');
     }
     return target;
   }
