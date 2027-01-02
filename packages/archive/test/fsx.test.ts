@@ -6,7 +6,7 @@ import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, inspectPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
-  publishNewFile, readPrivateHead, renamePrivate, stagingName, statPath,
+  publishNewFile, readPrivateHead, renamePrivate, replaceUserFile, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
 import { rulesFor } from '../src/system.js';
@@ -283,6 +283,41 @@ it('fails closed on SunOS before it lists descriptors', () => {
   const list = vi.fn(() => ['0']);
   expect(openFileDescriptors(list, rulesFor('sunos'))).toEqual(err('IO_ERROR'));
   expect(list).not.toHaveBeenCalled();
+});
+
+it('keeps a change to a held file and returns the check error', () => {
+  const file = join(root, 'user-file');
+  writeFileSync(file, 'before');
+  const rename = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  const wait = vi.spyOn(Atomics, 'wait').mockImplementation(() => {
+    writeFileSync(file, 'changed');
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  const result = replaceUserFile(file, Buffer.from('after'), 0o600, () =>
+    readFileSync(file, 'utf8') === 'before' ? ok(undefined) : err('CONCURRENT_CHANGE'), rulesFor('win32'));
+
+  expect(result).toEqual(err('CONCURRENT_CHANGE'));
+  expect(wait).toHaveBeenCalledTimes(1);
+  expect(rename).toHaveBeenCalledTimes(1);
+  expect(readFileSync(file, 'utf8')).toBe('changed');
+});
+
+it('makes one attempt and does not wait for a held file on macOS', () => {
+  const file = join(root, 'user-file');
+  const rename = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  const wait = vi.spyOn(Atomics, 'wait');
+  syncBuiltinESMExports();
+
+  expect(replaceUserFile(file, Buffer.from('after'), 0o600, () => ok(undefined), rulesFor('darwin')))
+    .toEqual(err('IO_ERROR'));
+  expect(rename).toHaveBeenCalledTimes(1);
+  expect(wait).not.toHaveBeenCalled();
 });
 
 it('reads only the head of a private file and refuses a link', () => {

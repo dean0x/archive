@@ -2,7 +2,6 @@ import { constants, realpathSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { normalize } from 'node:path';
 
-/** File rules for the host. */
 export interface SystemRules {
   readonly isOwn: (stat: Pick<BigIntStats, 'uid'>) => boolean;
   readonly hasMode: (stat: Pick<BigIntStats, 'mode'>, mode: number) => boolean;
@@ -49,12 +48,10 @@ const windows: SystemRules = {
 };
 
 export function rulesFor(platform: NodeJS.Platform): SystemRules {
-  switch (platform) {
-    case 'win32': return windows;
-    case 'darwin': return { ...posix, openFilesFolder: '/dev/fd' };
-    case 'linux': return { ...posix, openFilesFolder: '/proc/self/fd' };
-    default: return posix;
-  }
+  if (platform === 'win32') return windows;
+  if (platform === 'darwin') return { ...posix, openFilesFolder: '/dev/fd' };
+  if (platform === 'linux') return { ...posix, openFilesFolder: '/proc/self/fd' };
+  return posix;
 }
 
 export const system = rulesFor(process.platform);

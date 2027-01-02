@@ -1,13 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { readSync, renameSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueName } from '@internal/contract';
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
-  createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
-  withSourceHandle,
+  createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, sameFile,
+  statPath, withSourceHandle, writePrivateUnsynced,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
+import { HOOK_FILE_WAIT_MS, system, whileBusy } from '../system.js';
+import type { BusyRules } from '../system.js';
 
 /** The queue holds about this many items. The bound is soft (contract 9.1b). */
 export const QUEUE_BOUND = 5_000;
@@ -33,6 +36,7 @@ export interface EnqueueOptions {
   /** The soft bound. A test passes a small one. */
   readonly bound?: number;
   readonly clock?: () => number;
+  readonly rules?: BusyRules;
 }
 
 export type Enqueued = 'queued' | 'overflow';
@@ -104,6 +108,30 @@ function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = 
   return target.ok ? ok({ kind: 'item', bytes, temp: temp.value, target: target.value }) : target;
 }
 
+function moveQueued(
+  p: ProjectRef, from: string, to: string, expected: BigIntStats, rules: BusyRules, limitMs?: number,
+): Result<void> {
+  try {
+    return whileBusy(() => {
+      if (rules.busyLimitMs > 0) {
+        for (const path of [from, to]) {
+          const safe = guarded(p, basename(path), 'write');
+          if (!safe.ok) return safe;
+        }
+        const source = inspectPrivate(from, 'file');
+        if (!source.ok) return source;
+        const target = inspectPrivate(to, 'file');
+        if (!target.ok) return target;
+        if (!sameFile(source.value, expected).value || target.value !== undefined) return err('CONCURRENT_CHANGE');
+      }
+      renameSync(from, to);
+      return ok(undefined);
+    }, limitMs, rules);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
 /**
  * The hook parent writes one work item (contract 9.1b): ids only, no path, no cwd, no text. The checks and the folder
  * come first (`planEnqueue`). The item goes to a temp name, then is renamed, so the worker never sees a partial item.
@@ -117,15 +145,14 @@ export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions
     return made.ok || made.error.code === 'CONCURRENT_CHANGE' ? ok('overflow') : made;
   }
   const { bytes, temp, target } = plan.value;
-  const written = createPrivateUnsynced(temp, bytes);
+  const written = writePrivateUnsynced(temp, bytes);
   if (!written.ok) return written;
-  try {
-    renameSync(temp, target);
-    return ok('queued');
-  } catch {
-    removePrivate(temp);
-    return err('IO_ERROR');
-  }
+  const rules = options.rules ?? system;
+  const end = performance.now() + HOOK_FILE_WAIT_MS;
+  const moved = moveQueued(p, temp, target, written.value, rules, end - performance.now());
+  if (moved.ok) return ok('queued');
+  removePrivate(temp, rules.busyLimitMs > 0 ? { expected: written.value, limitMs: end - performance.now(), rules } : undefined);
+  return moved;
 }
 
 function gitEntry(folder: string): Result<'directory' | 'file' | undefined> {
@@ -283,12 +310,8 @@ export function claimOverflow(p: ProjectRef): Result<'claimed' | 'continuing' | 
   const raised = inspectPrivate(flag.value, 'file');
   if (!raised.ok) return raised;
   if (raised.value === undefined) return ok('none');
-  try {
-    renameSync(flag.value, claimed.value);
-  } catch {
-    return err('IO_ERROR');
-  }
-  return ok('claimed');
+  const moved = moveQueued(p, flag.value, claimed.value, raised.value, system);
+  return moved.ok ? ok('claimed') : moved;
 }
 
 /** Call under the main lock, after the last page of every folder. */
