@@ -6,12 +6,13 @@ import type { BigIntStats } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { system, whileBusy } from '@internal/archive';
 
 // A small local copy of the file checks that the archive keeps internal.
 // The archive guard still runs first; these checks add the file type and the identity of each leaf.
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
-const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const NO_FOLLOW = system.noFollow;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
 const MAX_OPEN_FILES = 4_096;
 const MAX_DESCRIPTOR = 0x7fffffff;
@@ -28,9 +29,9 @@ function errorCode(cause: unknown): unknown {
 export function isPrivateStat(
   stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
 ): boolean {
-  if (stat.uid !== BigInt(uid)) return false;
-  if (kind === 'directory') return stat.isDirectory() && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return stat.isFile() && stat.nlink === 1n && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  if (!system.hasAccessList && stat.uid !== BigInt(uid)) return false;
+  if (kind === 'directory') return stat.isDirectory() && system.hasMode(stat, DIR_MODE);
+  return stat.isFile() && stat.nlink === 1n && system.hasMode(stat, FILE_MODE);
 }
 
 /** Return the stat of a private leaf, undefined when absent, or UNTRUSTED_FILE for anything else. */
@@ -85,7 +86,7 @@ export function removeCreatedEmptyFile(path: string, created: FileIdentity): Res
     return err('UNTRUSTED_FILE');
   }
   try {
-    unlinkSync(path);
+    whileBusy(() => unlinkSync(path));
     return ok(undefined);
   } catch {
     return err('IO_ERROR');
@@ -156,8 +157,10 @@ function descriptorIds(path: string, list: DescriptorLister): Result<readonly nu
 
 /** Regular files that this process holds open. Node does not expose the SQLite descriptor. */
 export function openFileIdentities(list: DescriptorLister = readdirSync): Result<ReadonlyMap<number, BigIntStats>> {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd', list);
+  // Windows has no such list. There the path of an open database is the proof, see `holdsFile`.
+  if (!system.movesOpenFolders) return ok(new Map());
+  if (system.openFilesFolder === undefined) return err('IO_ERROR');
+  const ids = descriptorIds(system.openFilesFolder, list);
   if (!ids.ok) return ids;
   const files = new Map<number, BigIntStats>();
   for (const fd of ids.value) {
@@ -215,6 +218,18 @@ export function newFileMatches(
   return err('LOCK_BUSY');
 }
 
+/**
+ * Prove that a connection to `path` holds the inspected file open. Windows refuses to move or delete a file that SQLite
+ * has open, so there the path names the file of the connection from the open on.
+ */
+export function holdsFile(
+  before: ReadonlyMap<number, BigIntStats>, path: string, expected: FileIdentity, timeLeftMs?: () => number,
+): Result<void> {
+  if (system.movesOpenFolders) return newFileMatches(before, expected, timeLeftMs);
+  const now = inspectLeaf(path, 'file');
+  return now.ok && sameFile(now.value, expected) ? ok(undefined) : err('NOT_ACTIVE');
+}
+
 /** Append to a leaf that must still be the inspected file. Report 'full' without writing past the cap. */
 export function appendWithin(
   path: string, expected: FileIdentity, bytes: Uint8Array, cap: number, format: 'bytes' | 'line' = 'bytes',
@@ -250,7 +265,7 @@ export function renameLeaf(from: string, expected: FileIdentity, to: string): Re
   if (!current.ok) return current;
   if (!sameFile(current.value, expected)) return err('UNTRUSTED_FILE');
   try {
-    renameSync(from, to);
+    whileBusy(() => renameSync(from, to));
     return ok(undefined);
   } catch {
     return err('IO_ERROR');
@@ -279,7 +294,7 @@ export interface ChainPart {
 function isUserStat(
   stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
 ): boolean {
-  if (stat.uid !== BigInt(uid) || (stat.mode & OTHER_WRITE) !== 0n) return false;
+  if (!system.hasAccessList && (stat.uid !== BigInt(uid) || (stat.mode & OTHER_WRITE) !== 0n)) return false;
   return kind === 'directory' ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n;
 }
 
@@ -438,6 +453,7 @@ export function createUserDirectory(path: string, mode: number): Result<BigIntSt
 /** Sync a folder of the user, so the names in it are durable. The descriptor must show a folder of the user. */
 export function syncDirectory(path: string): Result<void> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  if (!system.flushesFolders) return ok(undefined);
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | NO_FOLLOW);
@@ -460,7 +476,7 @@ export function syncUserFile(path: string, expected: FileIdentity): Result<void>
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    fd = openSync(path, (system.flushAccess === 'update' ? constants.O_RDWR : constants.O_RDONLY) | NO_FOLLOW);
   } catch {
     return err('UNTRUSTED_FILE');
   }
@@ -494,7 +510,7 @@ export function replaceUserFile(
   }
   try {
     if (replaced === undefined) linkSync(from, to);
-    else renameSync(from, to);
+    else whileBusy(() => renameSync(from, to));
   } catch (cause) {
     return errorCode(cause) === 'EEXIST' ? err('CONCURRENT_CHANGE') : err('IO_ERROR');
   }
@@ -512,7 +528,7 @@ export function removeUserFile(path: string, expected: FileIdentity): Result<voi
   if (!current.ok) return current;
   if (!sameFile(current.value, expected)) return err('UNTRUSTED_FILE');
   try {
-    unlinkSync(path);
+    whileBusy(() => unlinkSync(path));
     return ok(undefined);
   } catch {
     return err('IO_ERROR');
@@ -672,7 +688,7 @@ export function inspectTempRoot(path: string): Result<string> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   let physical: string;
   try {
-    physical = realpathSync(path);
+    physical = system.realPath(path);
   } catch {
     return err('UNTRUSTED_FILE');
   }
@@ -762,7 +778,7 @@ export function removePrivateFile(path: string): Result<boolean> {
   if (!current.ok) return current;
   if (current.value === undefined) return ok(false);
   try {
-    unlinkSync(path);
+    whileBusy(() => unlinkSync(path));
     return ok(true);
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? ok(false) : err('IO_ERROR');
@@ -789,7 +805,7 @@ export function removeEmptyPrivateDirectory(path: string): Result<void> {
   if (!dir.ok) return dir;
   if (dir.value === undefined) return ok(undefined);
   try {
-    rmdirSync(path);
+    whileBusy(() => rmdirSync(path));
     return ok(undefined);
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');

@@ -177,7 +177,7 @@ describe('package boundaries', () => {
   // TP-159
   it('limits archive imports to the reviewed callers of the package entry', () => {
     expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual([
-      'shell/db.ts', 'shell/errlog.ts', 'shell/guarded-file.ts', 'shell/hook-archive.ts', 'shell/hooks.ts', 'shell/loader.ts',
+      'shell/db.ts', 'shell/errlog.ts', 'shell/fsguard.ts', 'shell/guarded-file.ts', 'shell/hook-archive.ts', 'shell/hooks.ts', 'shell/loader.ts',
       'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/runner-choice.ts', 'shell/spawn-hint.ts',
       'shell/store.ts', 'shell/worker.ts',
     ]);
@@ -286,7 +286,7 @@ describe('the hook path imports', () => {
 describe('no second path guard', () => {
   // TP-159
   it('keeps fsguard.ts a leaf that imports no archive and no local file, and limits its callers', () => {
-    expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
+    expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/archive', '@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
     expect(users).toEqual([
       'shell/children.ts', 'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',

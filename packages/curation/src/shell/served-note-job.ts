@@ -1,4 +1,5 @@
 import { homedir, tmpdir } from 'node:os';
+import { parse } from 'node:path';
 import type { ProjectRef } from '@internal/contract';
 import { hookArchive } from './hook-archive.js';
 import { startNoteJob } from './hooks.js';
@@ -7,7 +8,7 @@ import { createLauncher } from './launch.js';
 import type { SpawnFunction } from './launch.js';
 
 /** The folders to try as the working directory of a worker. */
-export const outsideFolders = (): readonly string[] => [tmpdir(), homedir(), '/'];
+export const outsideFolders = (): readonly string[] => [tmpdir(), homedir(), parse(process.execPath).root];
 
 export interface ServedNoteJob {
   readonly entry: string | undefined;

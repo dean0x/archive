@@ -19,7 +19,7 @@ const PUBLIC_API = [
   'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'projectFolders', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'sessionOrigins', 'settingsFile', 'showRecall',
-  'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
+  'standaloneWorkerProject', 'storePath', 'system', 'uninstall', 'whileBusy', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -107,9 +107,9 @@ it('returns fixed errors for hostile input at every callable public entry point'
     standaloneWorkerProject: [[proxy], 'NOT_ACTIVE'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath' | 'readConsent' | 'writeConsentMark' | 'hasConsentMark' | 'isManagedProject'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath' | 'readConsent' | 'writeConsentMark' | 'hasConsentMark' | 'isManagedProject' | 'system' | 'whileBusy'>, [unknown[], ErrorCode]>;
 
-  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, readConsent, writeConsentMark, hasConsentMark, isManagedProject, ...api } = archive;
+  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, readConsent, writeConsentMark, hasConsentMark, isManagedProject, system: _system, whileBusy: _whileBusy, ...api } = archive;
   // The pure mapper receives only a checked project and a guarded logical name.
   expect(storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());

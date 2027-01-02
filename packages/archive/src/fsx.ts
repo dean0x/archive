@@ -7,7 +7,7 @@ import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseStagingName } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { system } from './system.js';
+import { system, whileBusy } from './system.js';
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
@@ -73,22 +73,6 @@ export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): 
   if (!current.ok || current.value === undefined) return current;
   if (isPrivate(current.value, kind)) return current;
   return err(isPrivate(current.value, kind, 0n) ? 'CONCURRENT_CHANGE' : 'UNTRUSTED_FILE');
-}
-
-/**
- * Do a replace or a delete. While another program holds the file, try again for a short time. The last failure stays.
- */
-export function whileBusy<T>(run: () => T, limitMs: number = system.busyLimitMs): T {
-  const end = performance.now() + limitMs;
-  for (let wait = 5; ; wait = Math.min(wait * 2, 50)) {
-    try {
-      return run();
-    } catch (cause) {
-      const code = errorCode(cause);
-      if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || performance.now() + wait > end) throw cause;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
-    }
-  }
 }
 
 export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {

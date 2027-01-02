@@ -1,5 +1,5 @@
 // Who may read a folder: the form of the lists, what new files get, and what each command costs.
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attempt, clean, folder, icacls, list, run, say, sleep, times, userId, whoami, word } from './lib.mjs';
@@ -62,6 +62,7 @@ say('old: file with an entry of its own after reset', list(join(old, 'sub', 'wid
 say('old: top after reset', list(old));
 say('target of the junction is equal after reset', before === list(away));
 say('junction in old', list(join(old, 'sub', 'junction')));
+say('lstat of a junction', (() => { const s = lstatSync(join(old, 'sub', 'junction')); return { link: s.isSymbolicLink(), folder: s.isDirectory() }; })());
 
 // The owner.
 const owner = icacls(store, '/setowner', `*${user}`, '/T', '/C', '/L', '/q');

@@ -23,6 +23,7 @@ export { hookEntries, resolveInstallCommand } from './install/hook-command.js';
 export type { HookSpec } from './install/hook-command.js';
 export { install, ownedHooks, recordHooks, uninstall } from './install/install.js';
 export { doctor, loadLifecycle } from './install/launch.js';
+export { system, whileBusy } from './system.js';
 export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';

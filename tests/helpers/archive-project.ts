@@ -14,7 +14,7 @@ export function projectBytes(id = PROJECT_ID): string {
 
 /** A project folder with no data folder yet. */
 export function emptyRoot(git = false): string {
-  const root = realpathSync.native(mkdtempSync(join(homedir(), 'project-')));
+  const root = (realpathSync.native ?? realpathSync)(mkdtempSync(join(homedir(), 'project-')));
   if (git) initGitRepo(root);
   return root;
 }

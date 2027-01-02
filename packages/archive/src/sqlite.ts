@@ -66,14 +66,14 @@ export function connectionDescriptor(
 type HeldFile = () => Result<BigIntStats>;
 type OpenFiles = ReadonlyMap<number, BigIntStats>;
 
-const openFilesNow = (): Result<OpenFiles> => system.openFilesFolder === undefined ? ok(new Map()) : openFileDescriptors();
+const openFilesNow = (): Result<OpenFiles> => system.movesOpenFolders ? openFileDescriptors() : ok(new Map());
 
 /**
  * The proof that a connection holds the inspected file. Windows lists no open files, but it refuses to move or delete a
  * file that SQLite has open, and each folder above it. So the path names the file of the connection from the open on.
  */
 function heldFile(before: OpenFiles, path: string, expected: BigIntStats): Result<HeldFile> {
-  if (system.openFilesFolder !== undefined) {
+  if (system.movesOpenFolders) {
     const fd = connectionDescriptor(before, expected);
     return fd.ok ? ok(() => descriptorStat(fd.value)) : fd;
   }

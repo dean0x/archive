@@ -5,9 +5,10 @@ import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueNam
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
   createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
-  whileBusy, withSourceHandle,
+  withSourceHandle,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
+import { whileBusy } from '../system.js';
 
 /** The queue holds about this many items. The bound is soft (contract 9.1b). */
 export const QUEUE_BOUND = 5_000;

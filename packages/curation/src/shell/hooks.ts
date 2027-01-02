@@ -1,5 +1,5 @@
-import { isManagedProject } from '@internal/archive';
-import { isAbsolute, normalize, relative } from 'node:path';
+import { isManagedProject, system } from '@internal/archive';
+import { isAbsolute, normalize, relative, sep } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
@@ -65,7 +65,7 @@ const nothing = (): Outcome => ok({});
 
 function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
-  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function outsideFolder(root: string, candidates: readonly string[]): string | undefined {
@@ -78,7 +78,7 @@ function outsideFolder(root: string, candidates: readonly string[]): string | un
  */
 function workerEnv(source: HookEnv, root: string): Readonly<Record<string, string>> {
   const env: Record<string, string> = {};
-  for (const key of COPIED_ENV) {
+  for (const key of [...COPIED_ENV, ...system.workerVariables]) {
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }

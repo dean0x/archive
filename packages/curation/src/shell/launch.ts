@@ -36,7 +36,7 @@ export function createLauncher(options: LauncherOptions): Launcher {
       const child = run(
         options.execPath ?? process.execPath,
         ['--disable-warning=ExperimentalWarning', entry.value, NAMES.curationWorkerCommand],
-        { shell: false, detached: true, stdio: 'ignore', cwd: request.cwd, env: { ...request.env } },
+        { shell: false, detached: true, stdio: 'ignore', windowsHide: true, cwd: request.cwd, env: { ...request.env } },
       );
       // A start that fails later must not raise an unhandled error in the hook parent.
       child.on('error', () => undefined);

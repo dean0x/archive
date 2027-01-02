@@ -5,21 +5,21 @@ import { normalize } from 'node:path';
 /** The rules that differ between the systems. This file is the one owner: no other file asks for the platform. */
 export interface SystemRules {
   /** True if the file belongs to this user. Windows gives no owner: there the access list of the store is the proof. */
-  readonly isOwn: (stat: BigIntStats) => boolean;
+  readonly isOwn: (stat: Pick<BigIntStats, 'uid'>) => boolean;
   /** True if the file has exactly this mode. Windows gives no mode. */
-  readonly hasMode: (stat: BigIntStats, mode: number) => boolean;
+  readonly hasMode: (stat: Pick<BigIntStats, 'mode'>, mode: number) => boolean;
   /** The mode bits that are set out of these. */
-  readonly modeBits: (stat: BigIntStats, bits: number) => number;
+  readonly modeBits: (stat: Pick<BigIntStats, 'mode'>, bits: number) => number;
   readonly noFollow: number;
   readonly folderOnly: number;
-  /** The folder that lists the open files of this process. With none, the path of an open database is the proof. */
+  /** The folder that lists the open files of this process. */
   readonly openFilesFolder: string | undefined;
   /** Windows flushes a file only through a handle that can write. */
   readonly flushAccess: 'read' | 'update';
   readonly flushesFolders: boolean;
   /** How long a replace or a delete is tried again while another program holds the file, in milliseconds. */
   readonly busyLimitMs: number;
-  /** A folder can move while a file in it is open. */
+  /** An open file, and a folder that holds one, can move. If not, the path of an open database is the proof of its file. */
   readonly movesOpenFolders: boolean;
   /** One text for each folder: links resolved, and on Windows also the letter case, short names and `subst` drives. */
   readonly realPath: (path: string) => string;
@@ -65,3 +65,19 @@ const windows: SystemRules = {
 };
 
 export const system: SystemRules = process.platform === 'win32' ? windows : posix;
+
+const LAST_PAUSE_MS = 50;
+
+/** Do a replace or a delete. While another program holds the file, try again for a short time. The last failure stays. */
+export function whileBusy<T>(run: () => T, limitMs: number = system.busyLimitMs): T {
+  const end = performance.now() + limitMs;
+  for (let wait = 5; ; wait = Math.min(wait * 2, LAST_PAUSE_MS)) {
+    try {
+      return run();
+    } catch (cause) {
+      const code = typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
+      if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || performance.now() + wait > end) throw cause;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+}

@@ -13,7 +13,7 @@ import { claimIsLive } from '../core/claim-lease.js';
 import { SCHEMA_1, SCHEMA_2 } from './db-schema.js';
 import { int } from './rows.js';
 import {
-  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, pauseMs, readLeadingBytes,
+  createEmptyFile, inspectLeaf, makeDirectory, holdsFile, openFileIdentities, pauseMs, readLeadingBytes,
   removeCreatedEmptyFile, sameFile, withUmask,
 } from './fsguard.js';
 import { archive, noStages } from './ports.js';
@@ -391,7 +391,7 @@ function connect(path: string, expected: BigIntStats, readOnly: boolean, deadlin
   } catch (cause) {
     return sqliteFailure(cause);
   }
-  const held = newFileMatches(before.value, expected, () => busyMs(deadline));
+  const held = holdsFile(before.value, path, expected, () => busyMs(deadline));
   if (!held.ok) {
     discard(db);
     return held;
