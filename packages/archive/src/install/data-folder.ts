@@ -27,6 +27,7 @@ export interface CreateOptions {
   readonly consentFile?: string | undefined;
   /** A test seam, injected only. */
   readonly reached?: (point: CreatePoint) => void;
+  /** Report a folder that init did not remove. */
   readonly keptFolder?: (path: string) => void;
 }
 
@@ -78,18 +79,18 @@ function sweepLeftovers(location: ProjectLocation, anchor: ProjectId | null, kep
     const folder = join(parent, name);
     const entry = inspectPrivate(folder, 'directory');
     if (entry.ok && entry.value === undefined) continue;
-    if (location.commonDir !== null) {
-      if (anchor === null || !entry.ok) continue;
-      const marker = readProjectFile(join(folder, NAMES.project));
-      if (marker.ok && marker.value === anchor && checkUntracked(location, name, parent).ok) removeTree(folder);
-      continue;
-    }
-    const markerPath = join(folder, NAMES.project);
     if (!entry.ok) {
       kept?.(folder);
       continue;
     }
-    const removed = readProjectFile(markerPath).ok ? removeTree(folder, markerPath) : removePrivateDir(folder);
+    const markerPath = join(folder, NAMES.project);
+    const marker = readProjectFile(markerPath);
+    const proven = marker.ok && (location.commonDir === null || marker.value === anchor);
+    if ((location.commonDir !== null && !proven) || !checkUntracked(location, name, parent).ok) {
+      kept?.(folder);
+      continue;
+    }
+    const removed = proven ? removeTree(folder, markerPath) : removePrivateDir(folder);
     if (!removed.ok) kept?.(folder);
   }
 }

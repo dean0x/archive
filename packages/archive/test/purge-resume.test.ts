@@ -136,7 +136,7 @@ it('leaves a folder with the temp name that this tool did not write', () => {
   const target = leftoverFolder(root, 'target-folder');
   symlinkSync(target, join(root, `${NAMES.dataTempPrefix}cccccccccccc`));
   const before = snapshot(root);
-  expect(finishPurge(root)).toEqual(ok(false));
+  expect(finishPurge(root)).toEqual(err('UNTRUSTED_FILE'));
   expect(snapshot(root)).toEqual(before);
 });
 

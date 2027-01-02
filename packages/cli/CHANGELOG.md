@@ -11,6 +11,8 @@ If a hard stop interrupts a lesson write, the next lesson job or `archive init` 
 
 Outside Git, `archive init` keeps unrecognized folders and lists them in its report.
 
+If a purge cannot finish, `archive uninstall --purge` lists the folders that still need attention. Run it again after you check them.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02
