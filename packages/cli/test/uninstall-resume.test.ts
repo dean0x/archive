@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
 import { NAMES } from '@internal/contract';
@@ -56,6 +56,63 @@ it.each(STOPS)('finishes a purge that was killed after the step %s (Git: %s), an
   expect(existsSync(anchorPath(root))).toBe(false);
   expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
   expect(unwrap(checkActiveProject(root)).projectId).not.toBe(firstId);
+});
+
+it.each([true, false])('reports every folder left by a purge and completes after repair (Git: %s)', async git => {
+  const { root, context, storeDir } = await initialized(git);
+  expect(await runUninstall(context, { purge: false })).toMatchObject({ exitCode: 0 });
+  killPurgeAfter(root, 'renamed');
+  const parent = dirname(storeDir);
+  const folder = join(parent, tempNames(parent)[0] ?? 'missing');
+  const marker = join(folder, NAMES.project);
+  const record = readFileSync(marker);
+  const other = join(parent, `${NAMES.dataTempPrefix}0123456789ab`);
+  mkdirSync(other, { mode: 0o700 });
+  writeFileSync(join(other, 'note.txt'), 'kept', { mode: 0o600 });
+  rmSync(marker);
+  chmodSync(folder, 0o755);
+
+  const blocked = await runUninstall(context, { purge: true });
+  expect.soft(blocked).toMatchObject({ exitCode: 1, stdout: [] });
+  for (const path of [folder, other]) {
+    expect.soft(blocked.stderr).toContain(
+      `This folder stays: ${JSON.stringify(path)}. If it is yours, move it to another place. Then run archive uninstall --purge again.`);
+  }
+  expect.soft(existsSync(anchorPath(root))).toBe(git);
+  expect.soft(existsSync(folder)).toBe(true);
+
+  chmodSync(folder, 0o700);
+  expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 1 });
+  writeFileSync(marker, record, { mode: 0o600 });
+  const moved = join(root, 'saved-folder');
+  renameSync(other, moved);
+  expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 0, stdout: ['purge finished'] });
+  expect(readFileSync(join(moved, 'note.txt'), 'utf8')).toBe('kept');
+  expect(tempNames(parent)).toEqual([]);
+  expect(existsSync(anchorPath(root))).toBe(false);
+});
+
+it('reports an older folder after init and keeps the anchor until purge removes it', async () => {
+  const { root, context, storeDir } = await initialized(true);
+  expect(await runUninstall(context, { purge: false })).toMatchObject({ exitCode: 0 });
+  killPurgeAfter(root, 'renamed');
+  const parent = dirname(storeDir);
+  const folder = join(parent, tempNames(parent)[0] ?? 'missing');
+  chmodSync(folder, 0o755);
+
+  const init = await runInit(context);
+  expect.soft(init.stdout).toContain(`This folder stays: ${JSON.stringify(folder)}.`);
+  const purge = await runUninstall(context, { purge: true });
+  expect.soft(purge.exitCode).toBe(1);
+  expect.soft(purge.stderr.join('\n')).toContain(JSON.stringify(folder));
+  expect.soft(existsSync(anchorPath(root))).toBe(true);
+  expect.soft(existsSync(storeDir)).toBe(false);
+  expect.soft(existsSync(folder)).toBe(true);
+
+  chmodSync(folder, 0o700);
+  expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 0, stdout: ['purge finished'] });
+  expect(tempNames(parent)).toEqual([]);
+  expect(existsSync(anchorPath(root))).toBe(false);
 });
 
 it('reports the data of a stopped purge in doctor, and reports nothing more after the finish', async () => {

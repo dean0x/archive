@@ -3,7 +3,7 @@ import { mkdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
-import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
+import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, removePrivateDir, statPath, syncDirectory } from '../fsx.js';
 import { gitCommonDir, gitOriginUrl } from '../git.js';
 import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -27,6 +27,8 @@ export interface CreateOptions {
   readonly consentFile?: string | undefined;
   /** A test seam, injected only. */
   readonly reached?: (point: CreatePoint) => void;
+  /** Report a folder that init did not remove. */
+  readonly keptFolder?: (path: string) => void;
 }
 
 /** The origin URL with no userinfo, no query and no fragment (contract 2.2). */
@@ -67,22 +69,29 @@ function projectFile(id: ProjectId, remote: string | null, { managed, consentFil
   })}\n`;
 }
 
-/** Remove private temp folders. In Git, the identity must also match the anchor. */
-function sweepLeftovers(location: ProjectLocation, anchor: ProjectId | null): void {
+/** Remove only proven temp folders. In Git, the identity must match the anchor. */
+function sweepLeftovers(location: ProjectLocation, anchor: ProjectId | null, kept?: CreateOptions['keptFolder']): void {
   const parent = dirname(location.storeDir);
   if (!checkRemovalFolder(parent).ok) return;
   const names = listTempFolders(parent);
   if (!names.ok) return;
   for (const name of names.value) {
     const folder = join(parent, name);
-    if (location.commonDir !== null) {
-      if (anchor === null) continue;
-      const entry = inspectPrivate(folder, 'directory');
-      if (!entry.ok || entry.value === undefined) continue;
-      const marker = readProjectFile(join(folder, NAMES.project));
-      if (!marker.ok || marker.value !== anchor) continue;
+    const entry = inspectPrivate(folder, 'directory');
+    if (entry.ok && entry.value === undefined) continue;
+    if (!entry.ok) {
+      kept?.(folder);
+      continue;
     }
-    if (checkUntracked(location, name, parent).ok) removeTree(folder);
+    const markerPath = join(folder, NAMES.project);
+    const marker = readProjectFile(markerPath);
+    const proven = marker.ok && (location.commonDir === null || marker.value === anchor);
+    if ((location.commonDir !== null && !proven) || !checkUntracked(location, name, parent).ok) {
+      kept?.(folder);
+      continue;
+    }
+    const removed = proven ? removeTree(folder, markerPath) : removePrivateDir(folder);
+    if (!removed.ok) kept?.(folder);
   }
 }
 
@@ -197,7 +206,7 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
   if (!parsed.ok) return parsed;
   const legacy = unchanged(checkLegacyGitStore(location, 'install'));
   if (!legacy.ok) return legacy;
-  sweepLeftovers(location, anchor.value);
+  sweepLeftovers(location, anchor.value, options.keptFolder);
   const newAnchor = anchor.value === null && location.commonDir !== null;
   if (newAnchor) {
     const written = writeAnchor(location, parsed.value);

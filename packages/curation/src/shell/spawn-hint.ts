@@ -26,7 +26,12 @@ export interface SeenHint {
 }
 
 export function readHint(p: ProjectRef, guard: FileGuard): Result<SeenHint> {
-  const read = readGuarded(p, HINT_FILE, HINT_MAX_BYTES, guard);
+  const read = readGuarded(p, HINT_FILE, HINT_MAX_BYTES, guard, bytes => {
+    const hint = parseHint(bytes);
+    if (!hint.ok) return false;
+    const exact = encodeHint(hint.value);
+    return exact.ok && bytes.equals(exact.value);
+  });
   if (!read.ok) return read;
   if (read.value === undefined) return ok({ hint: undefined, stat: undefined });
   const parsed = parseHint(read.value.bytes);
@@ -35,7 +40,7 @@ export function readHint(p: ProjectRef, guard: FileGuard): Result<SeenHint> {
 
 /** True when the forget marker is present and well formed. */
 export function forgetPending(p: ProjectRef, guard: FileGuard): Result<boolean> {
-  const read = readGuarded(p, MARKER_FILE, MARKER_MAX_BYTES, guard);
+  const read = readGuarded(p, MARKER_FILE, MARKER_MAX_BYTES, guard, bytes => bytes.equals(encodeMarker()));
   if (!read.ok) return read;
   return ok(read.value !== undefined && parseMarker(read.value.bytes).ok);
 }
@@ -108,7 +113,7 @@ function publish(
     removeUserFile(temp, made.value);
     return err('UNTRUSTED_FILE');
   }
-  const placed = replaceUserFile(temp, made.value, hintPath, undefined);
+  const placed = replaceUserFile(temp, made.value, hintPath, undefined, bytes);
   if (placed.ok) return ok('claimed');
   removeUserFile(temp, made.value);
   return placed.error.code === 'CONCURRENT_CHANGE' ? ok('lost') : placed;

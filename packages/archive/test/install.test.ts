@@ -132,8 +132,8 @@ it('removes the leftover temp folder of a crash only when this tool wrote it', (
   symlinkSync(target, link);
   unwrap(createProject(plan(root)));
   expect(existsSync(own)).toBe(false);
-  expect(existsSync(withFile)).toBe(false);
-  // A folder with open permissions, another name and a link are not ours. They stay, and init still completes.
+  expect(readFileSync(join(withFile, NAMES.project), 'utf8')).toBe('{"partial');
+  // Folders without proof stay, and init still completes.
   expect(existsSync(wideOpen)).toBe(true);
   expect(readFileSync(join(other, 'keep.txt'), 'utf8')).toBe('kept');
   expect(readFileSync(join(target, 'keep.txt'), 'utf8')).toBe('kept');

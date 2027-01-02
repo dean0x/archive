@@ -16,6 +16,7 @@ export type PurgePoint = 'renamed' | 'synced' | 'removed' | 'anchor-removed';
 export interface PurgeOptions {
   /** A test seam, injected only. */
   readonly reached?: (point: PurgePoint) => void;
+  readonly blockedFolder?: (path: string) => void;
 }
 
 /** What a purge that stopped halfway leaves behind, found with no change to any file. */
@@ -85,6 +86,10 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
   const removed = removeTree(gone, join(gone, NAMES.project));
   if (!removed.ok) return removed;
   reached('removed');
+  const id = readAnchorId(location.value);
+  if (!id.ok) return id;
+  const leftovers = finishFolders(location.value, id.value, options.blockedFolder);
+  if (!leftovers.ok) return leftovers;
   const anchor = removeAnchor(location.value);
   if (!anchor.ok) return anchor;
   reached('anchor-removed');
@@ -94,24 +99,23 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
 /**
  * Remove one temp folder if this tool wrote it. The proof is a valid `project.json` in the folder whose id matches the
  * anchor (no anchor, no match needed), or a tree with no file at all. A name that fits the shape is never proof. A
- * folder that is not ours stays and gives `false`. A folder that is ours but fails a check gives its code and stays.
+ * folder that fails a check stays and gives an error. An absent folder gives `false`.
  */
 function finishFolder(location: ProjectLocation, parent: string, name: string, anchor: ProjectId | null): Result<boolean> {
   const folder = join(parent, name);
   const own = inspectPrivate(folder, 'directory');
-  if (!own.ok || own.value === undefined) return ok(false);
+  if (!own.ok) return own;
+  if (own.value === undefined) return ok(false);
   const tree = collectTree(folder);
+  if (!tree.ok) return tree.error.code === 'NOT_FOUND' ? ok(false) : tree;
   const id = readProjectFile(join(folder, NAMES.project));
-  if (id.ok) {
-    if (anchor !== null && id.value !== anchor) return ok(false);
-  } else if (!tree.ok || tree.value.files.length > 0) {
-    return ok(false);
-  }
+  if (id.ok ? anchor !== null && id.value !== anchor : tree.value.files.length > 0) return err('UNTRUSTED_FILE');
   const untracked = checkUntracked(location, name, parent);
   if (!untracked.ok) return untracked;
-  if (!tree.ok) return tree;
   const removed = removeTree(folder, join(folder, NAMES.project));
-  return removed.ok ? ok(true) : removed;
+  if (removed.ok) return ok(true);
+  const left = statPath(folder);
+  return left.ok && left.value === undefined ? ok(false) : removed;
 }
 
 function storeAbsent(location: ProjectLocation): Result<boolean> {
@@ -152,7 +156,7 @@ function recoveryParents(location: ProjectLocation): Result<readonly string[]> {
  * when it removed something and `false` when nothing was left. A project folder that other users can write gives
  * `UNTRUSTED_FILE` and nothing is removed.
  */
-export function finishPurge(root: string): Result<boolean> {
+export function finishPurge(root: string, blockedFolder?: (path: string) => void): Result<boolean> {
   const located = resolveInstallProject(root);
   if (!located.ok) return located;
   const location = located.value;
@@ -164,21 +168,34 @@ export function finishPurge(root: string): Result<boolean> {
   if (!safe.ok) return safe;
   const anchor = readAnchorId(location);
   if (!anchor.ok) return anchor;
+  const finished = finishFolders(location, anchor.value, blockedFolder);
+  if (!finished.ok || anchor.value === null) return finished;
+  const removed = removeAnchor(location);
+  return removed.ok ? ok(true) : removed;
+}
+
+function finishFolders(location: ProjectLocation, anchor: ProjectId | null, blockedFolder?: PurgeOptions['blockedFolder']): Result<boolean> {
   const parents = recoveryParents(location);
   if (!parents.ok) return parents;
   let finished = false;
+  let blocked: Result<boolean> | undefined;
   for (const parent of parents.value) {
     const names = listTempFolders(parent);
-    if (!names.ok) return names;
+    if (!names.ok) {
+      blocked ??= names;
+      blockedFolder?.(parent);
+      continue;
+    }
     for (const name of names.value) {
-      const done = finishFolder(location, parent, name, anchor.value);
-      if (!done.ok) return done;
-      finished = finished || done.value;
+      const done = finishFolder(location, parent, name, anchor);
+      if (done.ok) finished = finished || done.value;
+      else {
+        blocked ??= done;
+        blockedFolder?.(join(parent, name));
+      }
     }
   }
-  if (anchor.value === null) return ok(finished);
-  const removed = removeAnchor(location);
-  return removed.ok ? ok(true) : removed;
+  return blocked ?? ok(finished);
 }
 
 /** Look for what a purge that stopped halfway leaves. It changes no file and takes no lock, so `finishPurge` decides again. */

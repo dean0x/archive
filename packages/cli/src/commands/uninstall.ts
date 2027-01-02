@@ -43,6 +43,13 @@ function recallNote(state: RecallRemoval): readonly string[] {
   return [];
 }
 
+function uninstallFailure(code: ErrorCode, folders: readonly string[]): CommandResult {
+  const failed = failure(code);
+  const notes = folders.map(path =>
+    `This folder stays: ${JSON.stringify(path)}. If it is yours, move it to another place. Then run archive uninstall --purge again.`);
+  return { ...failed, stderr: [...failed.stderr, ...notes] };
+}
+
 type InstallLifecycle = Extract<Awaited<ReturnType<typeof loadLifecycle>>, { ok: true }>['value'];
 type Cleanup = { readonly refused: true } | {
   readonly refused: false;
@@ -67,6 +74,7 @@ function uninstallWithoutStore(context: CommandContext, purge: boolean, code: Er
   const { root, storeDir } = found.value;
   const allowed = lifecycle.checkRemovalFolders(found.value);
   if (!allowed.ok) return failure(allowed.error.code);
+  const blockedFolders: string[] = [];
   const done = lifecycle.withInstallLock<Cleanup>(root, () => {
     const checked = lifecycle.findMissingInstall(root);
     if (!checked.ok) return checked;
@@ -81,13 +89,13 @@ function uninstallWithoutStore(context: CommandContext, purge: boolean, code: Er
     if (!hooks.value.removed && hooks.value.lookAlike && recall.value !== 'removed') return ok({ refused: true });
     const machine = leave(lifecycle, root, context);
     if (!machine.ok) return machine;
-    const finished = purge ? lifecycle.finishPurge(root) : ok(false);
+    const finished = purge ? lifecycle.finishPurge(root, path => blockedFolders.push(path)) : ok(false);
     if (!finished.ok) return finished;
     return ok({
       refused: false, hooks: hooks.value, recall: recall.value, machine: machine.value, finished: finished.value,
     } as const);
   });
-  if (!done.ok) return failure(done.error.code);
+  if (!done.ok) return uninstallFailure(done.error.code, blockedFolders);
   if (done.value.refused) {
     const failed = failure('SETTINGS_UNTRUSTED');
     return { ...failed, stderr: [...failed.stderr, FOREIGN_HOOK] };
@@ -139,6 +147,7 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
 
   let recallNotes: readonly string[] = [];
   let machineNotes: readonly string[] = [];
+  const blockedFolders: string[] = [];
   const removeRecall = (): Result<void> => {
     const removed = lifecycle.removeMcp(p.root, { node: context.node, entry: context.entry }, { env: context.env ?? process.env });
     if (!removed.ok) return removed;
@@ -182,10 +191,10 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
       if (!recall.ok) return recall;
       // A worker that still saw the install record can have listed the project again. It does not wait for this run.
       const again = leaveList();
-      return again.ok ? lifecycle.purgeData(p) : again;
+      return again.ok ? lifecycle.purgeData(p, { blockedFolder: path => blockedFolders.push(path) }) : again;
     });
   });
-  if (!done.ok) return failure(done.error.code);
+  if (!done.ok) return uninstallFailure(done.error.code, blockedFolders);
   const notes = [...recallNotes, ...machineNotes];
   if (!options.purge) return success('uninstalled', ...notes);
   const summary = lifecycle.unusedLegacyStoreNote(p) === undefined ? 'uninstalled and purged'

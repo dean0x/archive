@@ -138,7 +138,7 @@ Your 0.5.0 choices stay in `agents.json`. If you ran `archive init` with 0.5.0 b
 - `archive curation status`, `list`, `show`, and `archive doctor` read both store formats. They do not upgrade the store.
 - Session start and `archive notes` read notes from the index and do not upgrade the store.
 - The first run that can write the notes store changes it to format 2. On this store, version 0.3.1 says: `UNTRUSTED_FILE: A project file or folder did not pass its checks.` The store has the new format. This message does not mean a file is damaged. Use version 0.4.0 or later. There is no way back to 0.3 with that store.
-- If a write needs an upgrade in a DevFlow-managed project, a stand-alone command gives `UPGRADE_MANAGED`. Use `devflow archive …` for that write.
+- If a write needs an upgrade or a recovery in a DevFlow-managed project, a stand-alone command gives `UPGRADE_MANAGED`. Use `devflow archive …` for that write.
 - To end managed mode, use `archive init --stand-alone`. This command can upgrade the store only after it saves the stand-alone mode.
 - If a lock or a running curator blocks the update, the worker or a later curation command can try again. Read commands can still show the old notes while the update waits.
 

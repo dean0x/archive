@@ -9,6 +9,8 @@ import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { stagingName } from '../src/fsx.js';
+import { makeOwn } from '../src/install/own-file.js';
 import {
   insertElement, insertIntoFile, insertMember, readValue, removeBackup, removeElement, removeFromFile, removeMember,
   replaceElement, replaceInFile, replaceMember, unnamedBackup,
@@ -613,6 +615,25 @@ describe('a change of the file', () => {
     expect(readFileSync(file, 'utf8')).toBe(`{\n  "mcpServers": {\n    "archive": ${VALUE}\n  }\n}\n`);
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(names()).toEqual(['config.json']);
+  });
+
+  it('uses the completed file after a stop before the temporary name goes', () => {
+    expect(insertIntoFile(file, add, { create: true })).toMatchObject({ ok: true, value: { state: 'inserted' } });
+    fs.linkSync(file, join(folder, unwrap(stagingName('config.json'))));
+
+    expect(insertIntoFile(file, add, { create: true })).toEqual(ok({ state: 'exists', equal: true }));
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it('uses a complete entry file after a stop before the temporary name goes', () => {
+    const place = { base: folder, folders: ['entry'], file: 'record.json' };
+    const bytes = Buffer.from('{}\n');
+    expect(makeOwn(place, bytes)).toEqual(ok('made'));
+    const entry = join(folder, 'entry', place.file);
+    fs.linkSync(entry, join(dirname(entry), unwrap(stagingName(place.file))));
+
+    expect(makeOwn(place, bytes)).toEqual(ok('same'));
+    expect(statSync(entry).nlink).toBe(1);
   });
 
   it('makes no file in a folder that is absent or open to others, and none over another writer', () => {

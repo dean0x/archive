@@ -179,6 +179,18 @@ async function codesUnderChurn(root: string, open: () => Result<unknown>): Promi
   return codes;
 }
 
+it.runIf(hostLists).each([true, false])('keeps temporary database data in memory (read only: %s)', readOnly => {
+  const path = join(initializedRoot(), 'store.db');
+  writeFileSync(path, '', { mode: 0o600 });
+  const db = unwrap(openDatabase(path, lstatSync(path, { bigint: true }), { readOnly, waitMs: 10 }));
+  try {
+    const setting = unwrap(db.prepare('PRAGMA temp_store'));
+    expect(unwrap(setting.get())?.temp_store).toBe(2);
+  } finally {
+    db.close();
+  }
+});
+
 describe.runIf(hostLists)('an open beside other open files of the process', () => {
   it('gives LOCK_BUSY from openDatabase when another file stays open', () => {
     expect(crowdedOpen()).toEqual(err('LOCK_BUSY'));

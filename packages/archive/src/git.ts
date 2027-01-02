@@ -1,9 +1,10 @@
+import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { statPath } from './fsx.js';
+import { readUserFile, statPath } from './fsx.js';
 
 /** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
 const GIT_TIMEOUT_MS = 10_000;
@@ -135,6 +136,19 @@ function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Re
   return ok({ common, admin, top });
 }
 
+/** The project record must name this linked worktree. */
+function pointsBack(admin: string, top: string): boolean {
+  const file = readUserFile(join(admin, 'gitdir'), 64 * 1024);
+  if (!file.ok || file.value === undefined || !isUtf8(file.value.bytes)) return false;
+  const name = file.value.bytes.toString('utf8').replace(/\r?\n$/u, '');
+  if (name.length === 0 || CONTROL.test(name)) return false;
+  try {
+    return realpathSync.native(resolve(admin, name)) === join(realpathSync.native(top), NAMES.gitDir);
+  } catch {
+    return false;
+  }
+}
+
 export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | null> {
   const layout = gitLayout(cwd, call);
   if (!layout.ok) return layout;
@@ -148,6 +162,7 @@ export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | n
     const stat = statPath(dir);
     if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
+  if (!pointsBack(admin, top)) return err('NOT_A_PROJECT');
   const main = gitLayout(dirname(common), call);
   if (!main.ok) return main;
   return main.value?.admin === common && main.value.common === common &&

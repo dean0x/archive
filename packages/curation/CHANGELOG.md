@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Curation can use the lessons store again after a hard stop during a write. All lessons from before the stop stay.
 
+Curation can use the last saved start time after an interrupted save.
+
 ## [0.5.0] - 2027-01-02
 
 This is the curation library of Archive 0.5.0. That version of the `archive` command also stores the sessions of OpenCode, Goose, Cline, Crush and Aider. The store of the notes does not change.
