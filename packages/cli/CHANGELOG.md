@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 If a hard stop interrupts a lesson write, the next lesson job or `archive init` recovers the lessons store. The lessons from before the stop stay. `archive doctor` names the command to run.
 
+Outside Git, `archive init` keeps unrecognized folders and lists them in its report.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02
