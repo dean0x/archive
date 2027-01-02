@@ -1,5 +1,4 @@
 import { isUtf8 } from 'node:buffer';
-import { realpathSync } from 'node:fs';
 import { isAbsolute, join, normalize, sep } from 'node:path';
 import {
   ERROR_MESSAGES, NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject,
@@ -9,6 +8,7 @@ import type { ProjectFile, ProjectId, ProjectRef, Result } from '@internal/contr
 import { inspectPrivate, listPrivateDir, readPrivate, statPath } from './fsx.js';
 import type { PathKind, PathStat } from './fsx.js';
 import { gitCommonDir, gitTracked } from './git.js';
+import { system } from './system.js';
 
 const MAX_DEPTH = 256;
 const MAX_ADOPT_ENTRIES = 100_000;
@@ -187,7 +187,7 @@ function ownerPath(path: string, kind: PathKind, stat?: PathStat): Result<boolea
   if (!item.ok) return item;
   if (item.value === undefined) return ok(false);
   const rightType = kind === 'file' ? item.value.isFile() && item.value.nlink === 1n : item.value.isDirectory();
-  return rightType && item.value.uid === BigInt(process.getuid?.() ?? -1) ? ok(true) : err('UNTRUSTED_FILE');
+  return rightType && system.isOwn(item.value) ? ok(true) : err('UNTRUSTED_FILE');
 }
 
 type CommonLocation = Pick<ProjectLocation, 'root' | 'commonDir'>;
@@ -225,7 +225,7 @@ export function checkClaudeDir(root: string, stat?: PathStat): Result<void> {
   if (!dir.ok) return failure;
   if (dir.value) {
     try {
-      if (realpathSync(claude) !== claude) return failure;
+      if (system.realPath(claude) !== claude) return failure;
     } catch {
       return failure;
     }

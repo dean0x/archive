@@ -7,6 +7,7 @@ import type { Result } from '@internal/contract';
 import {
   descriptorStat, inspectPrivate, inspectSource, openFileDescriptors, readPrivateHead, readSourceHead, sameFile,
 } from './fsx.js';
+import { system } from './system.js';
 
 function sqliteError(cause: unknown): Result<never> {
   if (typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number') {
@@ -61,8 +62,31 @@ export function connectionDescriptor(
   return err('LOCK_BUSY');
 }
 
-function verifyIdentity(path: string, fd: number): Result<void> {
-  const locked = descriptorStat(fd);
+/** The status of the file that a connection holds open. */
+type HeldFile = () => Result<BigIntStats>;
+type OpenFiles = ReadonlyMap<number, BigIntStats>;
+
+const openFilesNow = (): Result<OpenFiles> => system.openFilesFolder === undefined ? ok(new Map()) : openFileDescriptors();
+
+/**
+ * The proof that a connection holds the inspected file. Windows lists no open files, but it refuses to move or delete a
+ * file that SQLite has open, and each folder above it. So the path names the file of the connection from the open on.
+ */
+function heldFile(before: OpenFiles, path: string, expected: BigIntStats): Result<HeldFile> {
+  if (system.openFilesFolder !== undefined) {
+    const fd = connectionDescriptor(before, expected);
+    return fd.ok ? ok(() => descriptorStat(fd.value)) : fd;
+  }
+  const held: HeldFile = () => {
+    const now = inspectPrivate(path, 'file');
+    return now.ok && now.value !== undefined ? ok(now.value) : err('NOT_ACTIVE');
+  };
+  const now = held();
+  return now.ok && sameFile(now.value, expected).value ? ok(held) : err('NOT_ACTIVE');
+}
+
+function verifyIdentity(path: string, held: HeldFile): Result<void> {
+  const locked = held();
   const pathStat = inspectPrivate(path, 'file');
   if (!locked.ok || !pathStat.ok || locked.value.size !== 0n || !sameFile(locked.value, pathStat.value).value) {
     return err('NOT_ACTIVE');
@@ -70,7 +94,7 @@ function verifyIdentity(path: string, fd: number): Result<void> {
   return ok(undefined);
 }
 
-function beginExclusive(db: DatabaseSync, path: string, fd: number): Result<void> {
+function beginExclusive(db: DatabaseSync, path: string, held: HeldFile): Result<void> {
   try {
     db.exec('BEGIN EXCLUSIVE');
     return ok(undefined);
@@ -79,7 +103,7 @@ function beginExclusive(db: DatabaseSync, path: string, fd: number): Result<void
     // left its path is not a worker of this project any more.
     const failure = sqliteError(cause);
     const waited = !failure.ok && failure.error.code === 'LOCK_BUSY';
-    return waited || verifyIdentity(path, fd).ok ? failure : err('NOT_ACTIVE');
+    return waited || verifyIdentity(path, held).ok ? failure : err('NOT_ACTIVE');
   }
 }
 
@@ -92,7 +116,7 @@ interface ExclusiveHold {
 function acquireExclusive(
   path: string, expected: BigIntStats, waitMs: number, beforeBegin?: () => void,
 ): Result<ExclusiveHold> {
-  const opened = openFileDescriptors();
+  const opened = openFilesNow();
   if (!opened.ok) return opened;
   let db: DatabaseSync;
   try {
@@ -103,17 +127,17 @@ function acquireExclusive(
   let refusal: Result<never> | undefined;
   let begun = false;
   try {
-    const fd = connectionDescriptor(opened.value, expected);
-    if (!fd.ok) {
-      refusal = fd;
+    const held = heldFile(opened.value, path, expected);
+    if (!held.ok) {
+      refusal = held;
     } else {
       beforeBegin?.();
-      const started = beginExclusive(db, path, fd.value);
+      const started = beginExclusive(db, path, held.value);
       if (!started.ok) {
         refusal = started;
       } else {
         begun = true;
-        const identity = verifyIdentity(path, fd.value);
+        const identity = verifyIdentity(path, held.value);
         if (!identity.ok) refusal = identity;
         else if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') refusal = err('UNTRUSTED_FILE');
       }
@@ -439,9 +463,9 @@ function rollbackJournalOnly(path: string): Result<void> {
 function checkOpened(
   db: DatabaseSync, path: string, before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats, options: OpenOptions,
 ): Result<void> {
-  const fd = connectionDescriptor(before, expected);
-  if (!fd.ok) return err(fd.error.code === 'LOCK_BUSY' ? 'LOCK_BUSY' : 'UNTRUSTED_FILE');
-  const opened = descriptorStat(fd.value);
+  const held = heldFile(before, path, expected);
+  if (!held.ok) return err(held.error.code === 'LOCK_BUSY' ? 'LOCK_BUSY' : 'UNTRUSTED_FILE');
+  const opened = held.value();
   const current = inspectPrivate(path, 'file');
   if (!opened.ok || !current.ok || !sameFile(opened.value, current.value).value) return err('UNTRUSTED_FILE');
   return attempt(() => {
@@ -460,7 +484,7 @@ function checkOpened(
 export function openDatabase(path: string, expected: BigIntStats, options: OpenOptions): Result<Database> {
   const header = rollbackJournalOnly(path);
   if (!header.ok) return header;
-  const before = openFileDescriptors();
+  const before = openFilesNow();
   if (!before.ok) return before;
   let db: DatabaseSync;
   try {

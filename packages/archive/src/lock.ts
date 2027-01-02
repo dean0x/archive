@@ -1,13 +1,14 @@
-import { realpathSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, normalize } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { Deadline, MAINTENANCE_HOLD_MS } from './deadline.js';
+import { checkAccess } from './access.js';
 import { createPrivate, inspectPrivate } from './fsx.js';
 import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath, storePath } from './guards.js';
 import { recheckProject } from './project.js';
 import { exclusiveTransaction, exclusiveTransactionAsync } from './sqlite.js';
+import { system } from './system.js';
 
 const heldPaths = new Set<string>();
 const MAX_WAIT_MS = 0x7fffffff;
@@ -72,6 +73,8 @@ function projectLockPath(p: ProjectRef, name: string): Result<string> {
   if (!active.ok) return active;
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
+  const access = checkAccess(p.storeDir);
+  if (!access.ok) return access;
   for (const suffix of ['', NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix]) {
     const safe = guardPath(p, archivePath(name + suffix), 'write');
     if (!safe.ok) return safe;
@@ -131,7 +134,7 @@ export function withFileLock<T>(path: string, waitMs: number, fn: () => Result<T
   const dir = dirname(path);
   const name = basename(path);
   try {
-    if (realpathSync(dir) !== dir) return err('UNTRUSTED_FILE');
+    if (system.realPath(dir) !== dir) return err('UNTRUSTED_FILE');
   } catch {
     return err('UNTRUSTED_FILE');
   }

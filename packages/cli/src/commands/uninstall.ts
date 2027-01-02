@@ -168,7 +168,7 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
     // A folder that the purge refuses must stop the run now, before any lock file, participant or hook changes.
     const allowed = lifecycle.checkPurgeAllowed(p);
     if (!allowed.ok) return allowed;
-    return lifecycle.withPurgeLocks(p, () => {
+    const purged = lifecycle.withPurgeLocks(p, () => {
       // The active store can be the older one in the project folder. Name the exact folder before any data goes.
       context.progress?.(`Remove the store ${p.storeDir}`);
       // Before any data goes, so that a failed write leaves the project whole for a new run.
@@ -182,8 +182,10 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
       if (!recall.ok) return recall;
       // A worker that still saw the install record can have listed the project again. It does not wait for this run.
       const again = leaveList();
-      return again.ok ? lifecycle.purgeData(p) : again;
+      return again.ok && !lifecycle.purgeNeedsClosedLocks() ? lifecycle.purgeData(p) : again;
     });
+    // The install lock is still held, and the install record is gone.
+    return purged.ok && lifecycle.purgeNeedsClosedLocks() ? lifecycle.purgeData(p) : purged;
   });
   if (!done.ok) return failure(done.error.code);
   const notes = [...recallNotes, ...machineNotes];

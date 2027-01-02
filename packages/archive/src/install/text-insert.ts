@@ -10,6 +10,7 @@ import {
   syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
+import { system } from '../system.js';
 
 /**
  * Add, remove or replace one member or one list element of a JSON file that a person and another tool own. An addition
@@ -687,8 +688,7 @@ export interface FileInsertOptions extends FileChangeOptions {
 export function ownFolder(folder: string): Result<BigIntStats | undefined> {
   const stat = statPath(folder);
   if (!stat.ok || stat.value === undefined) return stat;
-  const own = stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) &&
-    (stat.value.mode & 0o022n) === 0n;
+  const own = stat.value.isDirectory() && system.isOwn(stat.value) && system.modeBits(stat.value, 0o022) === 0;
   return own ? stat : err('UNTRUSTED_FILE');
 }
 

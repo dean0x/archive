@@ -3,7 +3,8 @@ import { mkdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
-import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
+import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory, whileBusy } from '../fsx.js';
+import { setAccess } from '../access.js';
 import { gitCommonDir, gitOriginUrl } from '../git.js';
 import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -110,6 +111,8 @@ function buildDataFolder(
   try {
     mkdirSync(temp, 0o700);
     made = true;
+    const access = setAccess(temp);
+    if (!access.ok) return access;
     reached('made');
     for (const [name, bytes, point] of [
       [NAMES.project, projectFile(id, projectRemote(root, location.commonDir !== null), options), 'project'],
@@ -139,7 +142,7 @@ function buildDataFolder(
       const current = resolveInstallProject(root);
       if (!current.ok || current.value.root !== root || current.value.storeDir !== data) return err('CONCURRENT_CHANGE');
     }
-    renameSync(temp, data);
+    whileBusy(() => renameSync(temp, data));
     made = false;
     reached('renamed');
     const flushed = syncDirectory(parent);
@@ -165,6 +168,8 @@ function completeDataFolder(location: ProjectLocation): Result<void> {
     const written = createPrivate(path, IGNORE_ALL);
     if (!written.ok) return written;
   }
+  const access = setAccess(location.storeDir);
+  if (!access.ok) return access;
   const archive = join(NAMES.dataDir, NAMES.archiveDir);
   const archivePath = storePath(location, archive);
   const safe = unchanged(guardPath(location, archive, 'write'));

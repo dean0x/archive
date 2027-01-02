@@ -5,7 +5,7 @@ import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueNam
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
   createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
-  withSourceHandle,
+  whileBusy, withSourceHandle,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
 
@@ -120,7 +120,7 @@ export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions
   const written = createPrivateUnsynced(temp, bytes);
   if (!written.ok) return written;
   try {
-    renameSync(temp, target);
+    whileBusy(() => renameSync(temp, target), 30);
     return ok('queued');
   } catch {
     removePrivate(temp);
@@ -284,7 +284,7 @@ export function claimOverflow(p: ProjectRef): Result<'claimed' | 'continuing' | 
   if (!raised.ok) return raised;
   if (raised.value === undefined) return ok('none');
   try {
-    renameSync(flag.value, claimed.value);
+    whileBusy(() => renameSync(flag.value, claimed.value));
   } catch {
     return err('IO_ERROR');
   }

@@ -8,7 +8,7 @@ import { cleanUnstoredHooks, installHooks } from './install.js';
 import { joinAgents } from './join-agents.js';
 import { registerMcp, removeMcp } from './mcp-register.js';
 import { installFingerprint } from './preflight.js';
-import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge, findPurgeLeftover, purgeData } from './purge.js';
+import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge, findPurgeLeftover, purgeData, purgeNeedsClosedLocks } from './purge.js';
 
 /**
  * The steps of `init` and `uninstall` that need the lock, SQLite, the redaction engine or a child process. A hook
@@ -16,7 +16,7 @@ import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge
  */
 export const lifecycle = Object.freeze({
   addableEntry, checkPurgeAllowed, checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge,
-  findPurgeLeftover, installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, registerMcp, removeMcp,
+  findPurgeLeftover, installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, purgeNeedsClosedLocks, registerMcp, removeMcp,
   ensureSettingsIgnored, existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode,
   unusedLegacyStoreNote, waitForWrites, withInstallLock, withPurgeLocks,
 });

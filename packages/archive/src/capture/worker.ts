@@ -936,7 +936,7 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
 const ENV_KEYS = [
   // PATH, TMPDIR and LANG are for the programs of other agents.
   'HOME', 'PATH', 'TMPDIR', 'LANG', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv,
-  NAMES.consentFileEnv, NAMES.startReasonEnv, EXTRA_WAKE_ENV,
+  NAMES.consentFileEnv, NAMES.startReasonEnv, EXTRA_WAKE_ENV, 'USERPROFILE',
 ] as const;
 
 /**

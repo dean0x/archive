@@ -16,7 +16,7 @@ const LEAD_LINES = 16;
  */
 export function sourceRoot(env: NodeJS.ProcessEnv): Result<string> {
   const config = env[NAMES.claudeConfigDirEnv];
-  const home = env['HOME'];
+  const home = env['HOME'] || env['USERPROFILE'];
   const base = config !== undefined && config !== '' ? config : home === undefined || home === '' ? undefined : join(home, NAMES.claudeDir);
   if (base === undefined || !isAbsolute(base) || normalize(base) !== base || CONTROL.test(base)) return err('BAD_INPUT');
   try {

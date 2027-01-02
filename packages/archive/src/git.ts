@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath } from './fsx.js';
+import { system } from './system.js';
 
 /** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
 const GIT_TIMEOUT_MS = 10_000;
@@ -128,10 +129,11 @@ function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Re
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
-  const [common, admin, top] = stdout.toString('utf8').split('\n', 4);
+  const answers = stdout.toString('utf8').split('\n', 4);
+  const [common, admin, top] = answers.map(system.fromGit);
   // A bare repository has no top level. A submodule adds a line for its superproject.
   if (!absoluteGitPath(common) || !absoluteGitPath(admin) || !absoluteGitPath(top) ||
-    !Buffer.from(`${common}\n${admin}\n${top}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
+    !Buffer.from(`${answers.slice(0, 3).join('\n')}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
   return ok({ common, admin, top });
 }
 
@@ -188,7 +190,7 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
     else if (line === 'bare') bare = true;
     else if (line.startsWith('worktree ')) {
       flush();
-      const path = line.slice('worktree '.length);
+      const path = system.fromGit(line.slice('worktree '.length));
       if (isAbsolute(path) && normalize(path) === path && !CONTROL.test(path)) current = path;
     }
     if (folders.length > MAX_WORKTREES) return err('INPUT_TOO_LARGE');

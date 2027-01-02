@@ -19,10 +19,13 @@ export interface Registration {
   readonly purge?: PurgeParticipant;
 }
 
-export const registry: readonly Registration[] = Object.freeze([
+const ALL: readonly Registration[] = Object.freeze([
   { name: NAMES.archiveDir, handlers, install, uninstall, doctor },
   {
     name: NAMES.curationDir, handlers: createHandlers({ entry: process.argv[1] }), load: loadCuration, install: curationInstall,
     uninstall: curationUninstall, checkUpgrade, doctor: curationDoctor, forget, purge,
   },
 ]);
+
+/** The lessons do not run on Windows yet. */
+export const registry: readonly Registration[] = process.platform === 'win32' ? ALL.filter(entry => entry.name !== NAMES.curationDir) : ALL;

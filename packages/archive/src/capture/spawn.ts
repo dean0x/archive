@@ -2,13 +2,14 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, normalize, relative } from 'node:path';
+import { isAbsolute, normalize, parse, relative, sep } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { settingEnvKey, settingsOnlyVariables } from '../agents/settings-places.js';
 import { AGENT_TABLE, activeVariables, isHomePath } from '../agents/table.js';
 import type { AgentTable } from '../agents/table.js';
 import { raiseWake } from '../agents/wake.js';
+import { system } from '../system.js';
 import { workerPidState } from './pid.js';
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
@@ -75,7 +76,7 @@ export function workerEnv(
   source: NodeJS.ProcessEnv, root: string, reason: StartReason, table: AgentTable = AGENT_TABLE,
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const key of COPIED) {
+  for (const key of [...COPIED, ...system.workerVariables]) {
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
@@ -100,7 +101,7 @@ export function workerEnv(
 
 function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
-  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function outsideFolder(root: string, candidates: readonly string[]): string | undefined {
@@ -120,7 +121,7 @@ function outsideFolder(root: string, candidates: readonly string[]): string | un
 export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<void> {
   const { entry } = options;
   if (!isAbsolute(entry) || normalize(entry) !== entry || CONTROL.test(entry)) return err('BAD_INPUT');
-  const cwd = outsideFolder(p.root, options.outside ?? [tmpdir(), homedir(), '/']);
+  const cwd = outsideFolder(p.root, options.outside ?? [tmpdir(), homedir(), parse(process.execPath).root]);
   if (cwd === undefined) return err('IO_ERROR');
   try {
     const run: SpawnFunction = options.spawn ?? ((command, args, spawnOptions) => nodeSpawn(command, [...args], spawnOptions));
@@ -129,7 +130,7 @@ export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<
     const child = run(
       options.execPath ?? process.execPath,
       ['--disable-warning=ExperimentalWarning', entry, NAMES.captureWorkerCommand],
-      { shell: false, detached: true, stdio: 'ignore', cwd, env },
+      { shell: false, detached: true, stdio: 'ignore', windowsHide: true, cwd, env },
     );
     // A start that fails later must not raise an unhandled error in the hook parent.
     child.on('error', () => undefined);

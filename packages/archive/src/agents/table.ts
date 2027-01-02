@@ -1,6 +1,7 @@
 import { isAbsolute, join, normalize, sep } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result, SOURCE_KEYS } from '@internal/contract';
+import { system } from '../system.js';
 
 /**
  * The fixed facts of each agent: data and small pure functions. The hook parent loads this module through the start
@@ -48,7 +49,7 @@ export type AgentTable = readonly AgentRow[];
 const at = (name: string, ...below: string[]): AgentVariable => ({ name, below });
 const QWEN = ['projects/*/chats', 'projects/*/chats/archive'] as const;
 
-export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
+const ROWS: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'claude-code', product: 'Claude Code', variables: [at('CLAUDE_CONFIG_DIR', 'projects')],
     place: ['.claude/projects'], emptyIsUnset: true, class: 1, wayOut: 'start-hook', mcp: 'command', hook: 'present',
@@ -116,6 +117,10 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: false,
   },
 ]);
+
+/** Windows reads only Claude Code. */
+export const AGENT_TABLE: AgentTable = system.hasAccessList
+  ? Object.freeze(ROWS.map(row => Object.freeze({ ...row, active: row.key === 'claude-code' }))) : ROWS;
 
 /**
  * Is an agent other than Claude Code active? With none, this machine has no work for other agents: no list, no entry and

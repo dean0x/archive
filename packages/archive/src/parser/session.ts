@@ -1,4 +1,4 @@
-import { isAbsolute, relative } from 'node:path';
+import { isAbsolute, relative, sep } from 'node:path';
 import { NAMES, err, ok, parseJson, parseSessionId, parseSubagentFileName } from '@internal/contract';
 import type {
   ArchiveEvent, EventKind, ProjectRef, Result, SessionHeader, SessionId, SourceFileOffset, SourceOffsets,
@@ -393,8 +393,8 @@ async function redactDrafts(redact: Redact, drafts: readonly Draft[], head: stri
 function relativeCwd(root: string, cwd: string | undefined): string {
   if (cwd === undefined || !isAbsolute(cwd)) return '.';
   const path = relative(root, cwd);
-  if (path === '' || path === '..' || path.startsWith('../') || isAbsolute(path)) return '.';
-  return path;
+  if (path === '' || path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)) return '.';
+  return path.replaceAll(sep, '/');
 }
 
 /** The title of a session, from the redacted text of its first prompt. */

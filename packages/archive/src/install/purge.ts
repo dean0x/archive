@@ -2,16 +2,23 @@ import { renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
-import { inspectPrivate, removePrivate, statPath, syncDirectory } from '../fsx.js';
+import { inspectPrivate, removePrivate, statPath, syncDirectory, whileBusy } from '../fsx.js';
 import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { recheckProject, resolveInstallProject } from '../project.js';
+import { system } from '../system.js';
 import { installLockPath } from './install-lock.js';
 import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
 import { checkRemovalFolder, collectTree, removeTree } from './tree.js';
 
 /** The steps of a purge, in order. A test seam reports each one after it is done. */
 export type PurgePoint = 'renamed' | 'synced' | 'removed' | 'anchor-removed';
+
+/** A worker or a search that still has a file of the store open ends in this time. */
+const PURGE_WAIT_MS = 5_000;
+
+/** True if the purge has to close both locks before the folder can move. */
+export const purgeNeedsClosedLocks = (): boolean => !system.movesOpenFolders;
 
 export interface PurgeOptions {
   /** A test seam, injected only. */
@@ -74,9 +81,9 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
   const parent = dirname(data);
   const gone = newTempPath(parent);
   try {
-    renameSync(data, gone);
+    whileBusy(() => renameSync(data, gone), system.movesOpenFolders ? 0 : PURGE_WAIT_MS);
   } catch {
-    return err('IO_ERROR');
+    return err(system.movesOpenFolders ? 'IO_ERROR' : 'LOCK_BUSY');
   }
   reached('renamed');
   const synced = syncDirectory(parent);
