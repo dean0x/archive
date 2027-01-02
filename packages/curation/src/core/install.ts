@@ -87,18 +87,29 @@ export function sameExecutable(a: InstallRecord, b: InstallRecord): boolean {
   return a.path === b.path && a.dev === b.dev && a.ino === b.ino;
 }
 
+/** A Windows folder can have a final slash in the search path or the temp variable. Check the result before use. */
+export const windowsDirectory = (value: string): string => value.replaceAll('/', '\\').replace(/\\$/u, '');
+
+export type SearchUse = 'program' | 'child';
+
+/** The Claude alias in WindowsApps starts the desktop app, not Claude Code. Keep it only on the child search path. */
+export function windowsSearchDirectory(path: string, use: SearchUse): boolean {
+  if (!isPhysicalPath(path, 'windows') || path.includes(';')) return false;
+  return use === 'child' || !path.toLowerCase().endsWith('\\windowsapps');
+}
+
 /**
  * The folders of a search path value, in order. An empty or relative entry means the current folder in a shell, so
  * it is never searched. A repeated entry counts once. At most `MAX_PATH_DIRECTORIES` entries are read.
  */
-export function pathDirectories(value: string | undefined, system: SystemName = 'posix'): readonly string[] {
+export function pathDirectories(value: string | undefined, system: SystemName = 'posix', use: SearchUse = 'child'): readonly string[] {
   if (value === undefined) return [];
   const seen = new Set<string>();
   for (const entry of value.split(SYSTEMS[system].separator, MAX_PATH_DIRECTORIES)) {
     if (system === 'windows') {
       const unquoted = entry.startsWith('"') && entry.endsWith('"') ? entry.slice(1, -1) : entry;
-      const path = unquoted.replaceAll('/', '\\').replace(/\\$/u, '');
-      if (isPhysicalPath(path, system)) seen.add(path);
+      const path = windowsDirectory(unquoted);
+      if (windowsSearchDirectory(path, use)) seen.add(path);
     } else if (entry.startsWith('/') && entry.length <= MAX_PATH_BYTES && !CONTROL.test(entry)) seen.add(entry);
   }
   return [...seen];

@@ -91,12 +91,13 @@ export const notesStoreVersion: Lifecycle['notesStoreVersion'] = p => loaded?.no
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
 /** The line of `init` about the runner that is set. A call before the load gives none. */
 export const writerNote = (p: ProjectRef): string | undefined => loaded?.writerNote(p);
-/** The line of `init` while the program of the set runner is not found. A call before the load gives none. */
+/** `init` reports a missing or unsupported program. `doctor` asks only for the unsupported case. */
 export const missingRunnerNote: Lifecycle['missingRunnerNote'] = (p, unsupportedOnly) => loaded?.missingRunnerNote(p, unsupportedOnly);
 export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
   step(lifecycle => lifecycle.setCuratorModel(p, model));
 /** The names that `init --curator` takes in this version. A call before the load gives none. */
 export const curatorNames = (): readonly string[] => loaded?.curatorNames() ?? [];
+/** Check a requested curator before `init` writes. An unsupported install adds a note to the refusal. */
 export const findCurator: Lifecycle['findCurator'] = (p, agent) => loaded?.findCurator(p, agent) ?? err('INTERNAL');
 /** `init --curator`: set this curator before the install of the modules, which then finds it set. */
 export const chooseCurator = (p: ProjectRef, agent: string): Result<boolean> =>

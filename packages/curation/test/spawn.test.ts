@@ -25,14 +25,14 @@ import { CLAUDE_CODE, CODEX_DRAFT, PI_DRAFT, RUNNERS, runnerOf } from '../src/co
 import type { Runner } from '../src/core/runners.js';
 import { parseDelta } from '../src/core/schema.js';
 import { logCurationError } from '../src/shell/errlog.js';
-import { executableIdentity } from '../src/shell/executable.js';
+import * as executable from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
 import { install } from '../src/shell/install.js';
 import type { EnvMap, InstallDeps } from '../src/shell/install.js';
 import { setCuratorModel } from '../src/shell/model-config.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { CURATOR_ARGV, createSignInCheck, createVersionRunner, runCurator, watch } from '../src/shell/spawn.js';
+import { CURATOR_ARGV, createSignInCheck, createVersionRunner, programEnv, runCurator, watch } from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
@@ -482,6 +482,27 @@ describe('the child arguments and input', () => {
 });
 
 describe('the child environment', () => {
+  it.each([
+    {
+      system: 'windows',
+      path: 'C:\\Tools',
+      source: { PATH: 'C:\\Tools', SYSTEMROOT: 'C:\\Windows', home: 'C:\\Other', HOME: 'C:\\Home',
+        tEmP: 'C:\\Temp', claude_config_dir: 'C:\\Config' },
+      expected: { SystemRoot: 'C:\\Windows', HOME: 'C:\\Home', TEMP: 'C:\\Temp', TMP: 'C:\\Temp', CLAUDE_CONFIG_DIR: 'C:\\Config' },
+    },
+    { system: 'posix', path: '/tools', source: { PATH: '/tools', home: '/home/user' }, expected: {} },
+  ] as const)('uses the variable names for $system', ({ system, path, source, expected }) => {
+    const search = vi.spyOn(executable, 'safeSearchPath').mockReturnValue(ok(path));
+    const folder = vi.spyOn(executable, 'safeConfigDirectory').mockImplementation((_p, _archive, value) => value);
+    try {
+      const env = programEnv({ root: '/project' }, { projectFolders: () => ok([]) }, { ...source }, 'CLAUDE_CONFIG_DIR', system);
+      expect(env).toEqual(ok({ PATH: path, [NAMES.internalEnv]: '1', ...expected }));
+    } finally {
+      folder.mockRestore();
+      search.mockRestore();
+    }
+  });
+
   // TP-48
   it('TP-48 gives the child only the allow list, the recursion guard and the two context switches', async () => {
     const r = rig({ mode: 'valid' });
@@ -1087,6 +1108,27 @@ describe('the Windows stop handle', () => {
     expect(await stopped).toEqual(ok(undefined));
   });
 
+  it.each([
+    { pid: 123, signalCode: 'SIGTERM' as const },
+    { pid: undefined, signalCode: null },
+    { pid: 0, signalCode: null },
+    { pid: -1, signalCode: null },
+    { pid: 1.5, signalCode: null },
+  ])('does not stop a tree without a live process ID: %o', async state => {
+    const { child, events, kills } = stuckChild();
+    const processState = Object.assign(child, { ...state, exitCode: null });
+    const stopTree = vi.fn();
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: () => () => undefined }, limits: { runMs: 100, killMs: 10 },
+    });
+    const stopped = run.stop();
+    events.emit('close', null);
+    expect(await stopped).toEqual(ok(undefined));
+    expect(stopTree).not.toHaveBeenCalled();
+    expect(kills).toEqual([]);
+  });
+
   it('tries the tree again before forcing the root and bounds the wait for exit', async () => {
     const { child, kills } = stuckChild();
     const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });
@@ -1325,7 +1367,7 @@ function draftRig(runner: Runner, fixture: string, config: Readonly<Record<strin
   chmodSync(path, 0o755);
   writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
   expect(install(project.project, installDeps(fakeClaude({}).dir)).ok).toBe(true);
-  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner, trusted: p => executableIdentity(p, archive, path) } };
+  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner, trusted: p => executable.executableIdentity(p, archive, path) } };
 }
 
 const codexRig = (config: Readonly<Record<string, unknown>>): CodexRig => draftRig(CODEX_ROW, CODEX_FIXTURE, config);

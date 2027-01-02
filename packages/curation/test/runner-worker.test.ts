@@ -2,14 +2,14 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync } from '
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
-import { toContractResult } from '../src/core/errors.js';
+import { describe, expect, it, vi } from 'vitest';
+import { curationErr, toContractResult } from '../src/core/errors.js';
 import { encodeInstallRecord, INSTALL_RECORD_NAME } from '../src/core/install.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import type { RunnerAgent, RunnerRecord } from '../src/core/runner-record.js';
 import { CLAUDE_CODE } from '../src/core/runners.js';
 import { closeStore, openStore } from '../src/shell/db.js';
-import { locateProgram } from '../src/shell/executable.js';
+import * as executable from '../src/shell/executable.js';
 import { commitPlan } from '../src/shell/store.js';
 import { createWorkerDeps } from '../src/shell/worker.js';
 import type { WorkerDeps, WorkerOutcome } from '../src/shell/worker.js';
@@ -46,7 +46,7 @@ function openRig(...names: readonly RunnerAgent[]): Rig {
 }
 
 const identityOf = (rig: Rig, programs: StandIns, name: ProgramName) =>
-  unwrap(toContractResult(locateProgram(rig.project.project, rig.tap.archive, name, { PATH: programs.path() })));
+  unwrap(toContractResult(executable.locateProgram(rig.project.project, rig.tap.archive, name, { PATH: programs.path() })));
 
 /** A project whose fixed runner is Codex or Pi, with its stand-in. */
 function fixedRig(programs: StandIns, agent: 'codex' | 'pi', provider?: string): Rig {
@@ -138,6 +138,23 @@ describe('a worker with the open choice', () => {
     programs.add('codex');
     rig.advance(60 * 60 * 1000);
     expect(await run(rig, programs)).toMatchObject({ status: 'committed', mode: 'extract' });
+  });
+
+  it('waits without a charge when only an unsupported Windows install is present', async () => {
+    const programs = standIns();
+    const rig = openRig('claude-code');
+    rig.seed(2, 3);
+    const before = recordText(rig, RUNNER_RECORD_NAME);
+    const find = vi.spyOn(executable, 'locateProgram').mockReturnValue(curationErr('CURATION_LAUNCHER'));
+    try {
+      expect(await run(rig, programs)).toMatchObject({ status: 'idle', reason: 'no-runner' });
+      expect(recordText(rig, RUNNER_RECORD_NAME)).toBe(before);
+      expect(programs.starts()).toEqual([]);
+      expect(usedSlots(rig)).toBe(0);
+      expect(rig.errorCodes()).toEqual([]);
+    } finally {
+      find.mockRestore();
+    }
   });
 
   it('ends the choice at the first answer that it can not read', async () => {

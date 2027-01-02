@@ -69,7 +69,7 @@ export interface Lifecycle {
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
   readonly writerNote: (p: ProjectRef) => string | undefined;
-  /** The line of `init` while the set runner has no program: none on the search path, and the recorded one can not start. */
+  /** Explain why the lessons wait. `doctor` asks only about an unsupported install, with or without a set runner. */
   readonly missingRunnerNote: (p: ProjectRef, unsupportedOnly?: boolean) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   /** The names that `init --curator` takes in this version. */
@@ -122,8 +122,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   /** The mode of `init`, as the install asks it. */
   const initRunner = (p: ProjectRef) => readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
   /** The row and the record of the set runner. `undefined`: none is set, or this version has no row for it. */
-  const fixedRunner = (p: ProjectRef) => {
-    const state = initRunner(p);
+  const fixedRunner = (state: ReturnType<typeof initRunner>) => {
     if (!state.ok || state.value.kind !== 'fixed') return undefined;
     const row = runnerOf(state.value.agent, options.runners);
     return row === undefined ? undefined : { row, record: state.value.record };
@@ -147,7 +146,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
     },
     writerNote: p => {
-      const fixed = fixedRunner(p);
+      const fixed = fixedRunner(initRunner(p));
       return fixed === undefined ? undefined : writerLine(fixed.row, fixed.record?.provider ?? null);
     },
     missingRunnerNote: (p, unsupportedOnly = false) => {
@@ -162,7 +161,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
         }
         return note;
       }
-      const fixed = fixedRunner(p);
+      const fixed = fixedRunner(state);
       // A recorded program that can still start does not need a note.
       if (fixed === undefined || validateRunner(p, fixed.row.agent, installDeps).ok) return undefined;
       const found = findRunner(p, installDeps, fixed.row.agent);

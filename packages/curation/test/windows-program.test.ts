@@ -49,16 +49,17 @@ function ownIds(dir: string, files = ID_FILES): number[] {
   });
 }
 
+// On Windows, Node adds these variables if the parent has them and the child environment omits them.
+const OS_ADDED = ['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME', 'WINDIR'];
+
 async function cleanUp(dir: string, child: ChildLike): Promise<void> {
   writeFileSync(join(dir, 'cancel'), 'cancel');
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  // Stop each process by its own ID, even if the test never received the ready file.
+  // Each stand-in checks the cancel file. Use saved IDs only to confirm exit, never to stop a process.
   await waitFor(() => {
     const ids = new Set(ownIds(dir, [...ID_FILES, 'start-1', 'start-2']));
     if (child.pid !== undefined) ids.add(child.pid);
-    const live = [...ids].filter(alive);
-    for (const pid of live) process.kill(pid, 'SIGKILL');
-    return live.length === 0;
+    return [...ids].every(pid => !alive(pid));
   }, 'A stand-in child did not exit');
 }
 
@@ -111,6 +112,18 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     expect(valueOf(probeVersion(exe, env)).trim()).toBe('2.1.286 (Claude Code)');
   });
 
+  it('keeps WindowsApps on the child path but skips it for Claude Code', () => {
+    const base = join(native, '..');
+    const apps = join(base, 'WindowsApps');
+    mkdirSync(apps);
+    copyFileSync(native, join(apps, 'claude.exe'));
+    expect(locate(apps)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    const Path = `${apps};${base}`;
+    expect(valueOf(locate(Path)).path).toBe(native);
+    const env = valueOf(programEnv({ root }, archive, { Path, TEMP: `${base}\\` }, 'CLAUDE_CONFIG_DIR'));
+    expect(env).toMatchObject({ PATH: Path, TEMP: base, TMP: base });
+  });
+
   it('keeps the record usable after the native program file changes', () => {
     const base = join(native, '..', 'replace');
     mkdirSync(base);
@@ -132,6 +145,10 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     copyFileSync(native, projectProgram);
     expect(locate(root)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
     expect(executableIdentity({ root }, archive, projectProgram)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    const links = join(native, '..', 'project-links');
+    mkdirSync(links);
+    symlinkSync(projectProgram, join(links, 'claude.exe'), 'file');
+    expect(locate(links)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
     const noSuffix = join(native, '..', 'program.bin');
     copyFileSync(native, noSuffix);
     expect(executableIdentity({ root }, archive, noSuffix)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
@@ -141,11 +158,24 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
       copyFileSync(native, join(outside, 'claude.exe'));
       expect(locate(outside)).toMatchObject({ ok: false, error: { code: 'CURATION_LAUNCHER' } });
       expect(valueOf(locate(`${outside};${join(native, '..')}`)).path).toBe(native);
-      const accepted = locateProgram({ root }, archive, 'claude', { Path: outside, ProgramFiles: outside });
-      expect(accepted.ok).toBe(true);
+      const accepted = valueOf(locateProgram({ root }, archive, 'claude', { Path: outside, ProgramFiles: outside }));
+      expect(checkRecorded({ root }, archive, accepted, 'windows', {})).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      const launcher = join(outside, 'link');
+      mkdirSync(launcher);
+      symlinkSync(native, join(launcher, 'claude.exe'), 'file');
+      expect(locate(launcher)).toMatchObject({ ok: false, error: { code: 'CURATION_LAUNCHER' } });
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it('checks both temp variables and refuses a child with no usable search path or temp root', () => {
+    const dir = join(native, '..');
+    const vars = { Path: dir, TEMP: '', TMP: `${dir}\\`, CLAUDE_CONFIG_DIR: root };
+    const environment = (source: NodeJS.ProcessEnv) => programEnv({ root }, archive, source, 'CLAUDE_CONFIG_DIR');
+    expect(valueOf(environment(vars))).toEqual({ PATH: dir, TEMP: dir, TMP: dir, [NAMES.internalEnv]: '1' });
+    expect(environment({ ...vars, TEMP: root })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(environment({ ...vars, Path: root })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
   });
 
   it('passes the exact arguments and only the named variables with no console window', async () => {
@@ -160,20 +190,46 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
     try {
       expect(await run.exit).toEqual({ kind: 'closed', code: 0 });
       const dump: unknown = JSON.parse(run.output().stdout.toString('utf8'));
-      expect(dump).toEqual({ args, console: false, env: {
-        ...source(), PATH: dir, USERPROFILE: homedir(), TEMP: dir, TMP: dir, LANG: 'en',
-        CLAUDE_CONFIG_DIR: dir, [NAMES.internalEnv]: '1',
-      } });
+      expect(env).toEqual({ ...source(), PATH: dir, USERPROFILE: homedir(), TEMP: dir, TMP: dir, LANG: 'en',
+        CLAUDE_CONFIG_DIR: dir, [NAMES.internalEnv]: '1' });
+      const childEnv = { ...env };
+      for (const name of OS_ADDED) {
+        const value = process.env[name];
+        if (value !== undefined) childEnv[name] = value;
+      }
+      expect(dump).not.toHaveProperty('env.OTHER_VALUE');
+      expect(dump).toStrictEqual({ args, console: false, env: childEnv });
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }
   }, 50_000);
 
-  it.each(['request', 'timeout', 'output'])('stops the program, child and grandchild on %s', async trigger => {
+  function startTree() {
     const dir = mkdtempSync(join(native, '..', 'tree-'));
     const vars = { ...source(), Path: join(native, '..'), TEMP: dir };
     const env = valueOf(programEnv({ root }, archive, vars, 'CLAUDE_CONFIG_DIR'));
-    const child = startProgram(native, ['tree', '0'], dir, env);
+    return { dir, vars, child: startProgram(native, ['tree', '0'], dir, env) };
+  }
+
+  it('leaves the grandchild alive when only the program stops', async () => {
+    const { dir, child } = startTree();
+    let exited = false;
+    child.on('error', () => undefined);
+    child.on('exit', () => { exited = true; });
+    try {
+      await waitFor(() => existsSync(join(dir, 'ready')) && ownIds(dir).length === 3, 'The process tree did not start');
+      const grandchild = ownIds(dir, ['pid-2'])[0];
+      if (grandchild === undefined) throw new Error('Expected a grandchild process ID');
+      expect(child.kill()).toBe(true);
+      await waitFor(() => exited, 'The program did not exit');
+      expect(alive(grandchild)).toBe(true);
+    } finally {
+      await cleanUp(dir, child);
+    }
+  }, 105_000);
+
+  it.each(['request', 'timeout', 'output'])('stops the program, child and grandchild on %s', async trigger => {
+    const { dir, vars, child } = startTree();
     const timeout: (() => void)[] = [];
     const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(vars),
       limits: { runMs: 60_000, killMs: 5_000 }, timers: { set: (fn, ms) => {

@@ -171,6 +171,13 @@ export function helpFor(argv: readonly string[]): readonly string[] | undefined 
   return asked ? COMMAND_HELP[command] : undefined;
 }
 
+/** The Windows exit code for a command. Undefined keeps normal help, version or usage dispatch. */
+export function windowsExitCode(platform: NodeJS.Platform, command: string | undefined): 0 | 1 | undefined {
+  if (platform !== 'win32' || command === undefined) return undefined;
+  if (command === 'hook' || command === NAMES.captureWorkerCommand || command === NAMES.curationWorkerCommand) return 0;
+  return isPublicCommand(command) ? 1 : undefined;
+}
+
 /** The refusal of an unknown command. It never repeats the argument, like every other refusal of the CLI. */
 export const UNKNOWN_COMMAND_LINES: readonly string[] = Object.freeze([
   `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}`,

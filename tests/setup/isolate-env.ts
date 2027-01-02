@@ -11,7 +11,7 @@ for (const key of Object.keys(process.env)) {
   if (isInheritedOverride(key)) delete process.env[key];
 }
 process.env.HOME = home;
-if (process.platform === 'win32') process.env.USERPROFILE = home;
+process.env.USERPROFILE = home;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 
 // No test runs the program of a real agent. The first PATH entries hold one of each that fails at once, so that the code

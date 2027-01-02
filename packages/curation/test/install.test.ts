@@ -29,7 +29,7 @@ import { doctor } from '../src/shell/doctor.js';
 import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
-import { windowsProgramFolders } from '../src/shell/executable.js';
+import { programSearchPath, safeSearchDirectories, windowsProgramFolders } from '../src/shell/executable.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
@@ -207,6 +207,14 @@ describe('core', () => {
     expect(pathDirectories(many, 'windows')).toHaveLength(64);
   });
 
+  it('skips the desktop app alias only for the Windows program search', () => {
+    const path = String.raw`C:\WindowsApps;"D:/Apps/wInDoWsApPs/";C:\WindowsApps\bin;C:\OtherWindowsApps`;
+    const child = pathDirectories(path, 'windows');
+    expect(child).toEqual(['C:\\WindowsApps', 'D:\\Apps\\wInDoWsApPs', 'C:\\WindowsApps\\bin', 'C:\\OtherWindowsApps']);
+    expect(pathDirectories(path, 'windows', 'program')).toEqual(['C:\\WindowsApps\\bin', 'C:\\OtherWindowsApps']);
+    expect(pathDirectories('/bin/WindowsApps', 'posix', 'program')).toEqual(['/bin/WindowsApps']);
+  });
+
   it('keeps Windows program records but refuses paths that Windows can reinterpret', () => {
     const path = 'C:\\Programs\\claude.exe';
     const record = { path, dev: '12', ino: '34', launcher: path };
@@ -217,6 +225,19 @@ describe('core', () => {
       'C:\\a:b', 'C:/a/b', '\\\\server\\share\\a', '\\\\?\\C:\\a', 'C:\\a\\b\u0007', 'C:\\a<', 'C:\\a>']) {
       expect(isPhysicalPath(value, 'windows'), value).toBe(false);
     }
+  });
+
+  it('finds the Windows search path without regard to letter case', () => {
+    const source = { pAtH: 'C:\\Tools' };
+    expect(programSearchPath(source, 'windows')).toBe('C:\\Tools');
+    expect(programSearchPath({ ...source, PATH: 'D:\\Tools' }, 'windows')).toBe('D:\\Tools');
+    expect(programSearchPath(source, 'posix')).toBeUndefined();
+  });
+
+  it('finds Windows program folders without regard to letter case', () => {
+    const source = { PROGRAMFILES: 'C:\\Other', ProgramFiles: 'C:\\Programs',
+      'programfiles(X86)': 'C:\\Programs86', PROGRAMW6432: 'D:\\Programs' };
+    expect(windowsProgramFolders(source, 'D:\\Home')).toEqual(['D:\\Home', 'C:\\Programs', 'C:\\Programs86', 'D:\\Programs']);
   });
 
   it('uses only complete drive paths for the places that can hold a Windows program', () => {
@@ -231,6 +252,24 @@ describe('core', () => {
     expect(parseVersion('version 2.1.12')).toBeUndefined();
     expect(parseVersion('2.1.12; rm -rf')).toBeUndefined();
     expect(parseVersion('')).toBeUndefined();
+  });
+});
+
+describe('the project folders in a search', () => {
+  it('uses one set of project folders for the whole search', () => {
+    const { project } = setup();
+    const first = tool().dir;
+    const second = tool().dir;
+    const projectFolders = vi.fn(() => ok([project.root, first]));
+    const path = [project.root, first, second].join(':');
+    expect(safeSearchDirectories(project, { projectFolders }, path, 'posix')).toEqual(ok([second]));
+    expect(projectFolders).toHaveBeenCalledOnce();
+  });
+
+  it('refuses the search if the archive cannot name the folders', () => {
+    const { project } = setup();
+    const unavailable = { projectFolders: () => err('IO_ERROR') };
+    expect(safeSearchDirectories(project, unavailable, tool().dir, 'posix')).toEqual(err('IO_ERROR'));
   });
 });
 
