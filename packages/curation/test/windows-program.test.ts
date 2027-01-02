@@ -49,14 +49,8 @@ function ownIds(dir: string, files = ID_FILES): number[] {
   });
 }
 
-// On Windows, Node can add these system variables even with an explicit environment.
-const OS_ADDED = new Set(['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME', 'WINDIR']);
-
-function withoutOsVariables(dump: unknown): unknown {
-  if (typeof dump !== 'object' || dump === null || !('env' in dump) || typeof dump.env !== 'object' || dump.env === null) return dump;
-  const entries = Object.entries(dump.env).filter(([key, value]) => !OS_ADDED.has(key.toUpperCase()) || value !== process.env[key]);
-  return { ...dump, env: Object.fromEntries(entries) };
-}
+// On Windows, Node adds these variables if the parent has them and the child environment omits them.
+const OS_ADDED = ['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME', 'WINDIR'];
 
 async function cleanUp(dir: string, child: ChildLike): Promise<void> {
   writeFileSync(join(dir, 'cancel'), 'cancel');
@@ -198,17 +192,44 @@ describe.skipIf(process.platform !== 'win32')('Claude Code on Windows', () => {
       const dump: unknown = JSON.parse(run.output().stdout.toString('utf8'));
       expect(env).toEqual({ ...source(), PATH: dir, USERPROFILE: homedir(), TEMP: dir, TMP: dir, LANG: 'en',
         CLAUDE_CONFIG_DIR: dir, [NAMES.internalEnv]: '1' });
-      expect(withoutOsVariables(dump)).toEqual({ args, console: false, env });
+      const childEnv = { ...env };
+      for (const name of OS_ADDED) {
+        const value = process.env[name];
+        if (value !== undefined) childEnv[name] = value;
+      }
+      expect(dump).not.toHaveProperty('env.OTHER_VALUE');
+      expect(dump).toStrictEqual({ args, console: false, env: childEnv });
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }
   }, 50_000);
 
-  it.each(['request', 'timeout', 'output'])('stops the program, child and grandchild on %s', async trigger => {
+  function startTree() {
     const dir = mkdtempSync(join(native, '..', 'tree-'));
     const vars = { ...source(), Path: join(native, '..'), TEMP: dir };
     const env = valueOf(programEnv({ root }, archive, vars, 'CLAUDE_CONFIG_DIR'));
-    const child = startProgram(native, ['tree', '0'], dir, env);
+    return { dir, vars, child: startProgram(native, ['tree', '0'], dir, env) };
+  }
+
+  it('leaves the grandchild alive when only the program stops', async () => {
+    const { dir, child } = startTree();
+    let exited = false;
+    child.on('error', () => undefined);
+    child.on('exit', () => { exited = true; });
+    try {
+      await waitFor(() => existsSync(join(dir, 'ready')) && ownIds(dir).length === 3, 'The process tree did not start');
+      const grandchild = ownIds(dir, ['pid-2'])[0];
+      if (grandchild === undefined) throw new Error('Expected a grandchild process ID');
+      expect(child.kill()).toBe(true);
+      await waitFor(() => exited, 'The program did not exit');
+      expect(alive(grandchild)).toBe(true);
+    } finally {
+      await cleanUp(dir, child);
+    }
+  }, 105_000);
+
+  it.each(['request', 'timeout', 'output'])('stops the program, child and grandchild on %s', async trigger => {
+    const { dir, vars, child } = startTree();
     const timeout: (() => void)[] = [];
     const run = watch(child, '', { runner: CLAUDE_CODE, stopTree: stopWindowsTree(vars),
       limits: { runMs: 60_000, killMs: 5_000 }, timers: { set: (fn, ms) => {

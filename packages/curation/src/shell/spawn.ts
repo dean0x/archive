@@ -22,7 +22,7 @@ import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
 import { SYSTEMS } from '../core/system.js';
 import type { SystemName } from '../core/system.js';
-import { SYSTEM, checkOutside, programSearchPath, safeConfigDirectory, safeSearchPath } from './executable.js';
+import { SYSTEM, checkOutside, envValue, programSearchPath, safeConfigDirectory, safeSearchPath } from './executable.js';
 import type { FolderArchive } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
@@ -53,7 +53,7 @@ const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
 function tempRoot(source: EnvMap, system: SystemName): string {
   const row = SYSTEMS[system];
   for (const key of row.tempVariables) {
-    const value = source[key];
+    const value = envValue(source, key, system);
     if (value !== undefined && value !== '') return system === 'windows' ? windowsDirectory(value) : value;
   }
   return row.defaultTempRoot;
@@ -81,10 +81,10 @@ export function programEnv(
   if (!searchPath.ok) return searchPath;
   const env: Record<string, string> = { PATH: searchPath.value };
   for (const key of SYSTEMS[system].childVariables) {
-    const value = source[key];
+    const value = envValue(source, key, system);
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  const config = safeConfigDirectory(p, archive, source[configDirVariable], system);
+  const config = safeConfigDirectory(p, archive, envValue(source, configDirVariable, system), system);
   if (config !== undefined) env[configDirVariable] = config;
   env[NAMES.internalEnv] = '1';
   if (system !== 'windows') return ok(env);

@@ -29,7 +29,7 @@ import { doctor } from '../src/shell/doctor.js';
 import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
-import { safeSearchDirectories, windowsProgramFolders } from '../src/shell/executable.js';
+import { programSearchPath, safeSearchDirectories, windowsProgramFolders } from '../src/shell/executable.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
@@ -225,6 +225,19 @@ describe('core', () => {
       'C:\\a:b', 'C:/a/b', '\\\\server\\share\\a', '\\\\?\\C:\\a', 'C:\\a\\b\u0007', 'C:\\a<', 'C:\\a>']) {
       expect(isPhysicalPath(value, 'windows'), value).toBe(false);
     }
+  });
+
+  it('finds the Windows search path without regard to letter case', () => {
+    const source = { pAtH: 'C:\\Tools' };
+    expect(programSearchPath(source, 'windows')).toBe('C:\\Tools');
+    expect(programSearchPath({ ...source, PATH: 'D:\\Tools' }, 'windows')).toBe('D:\\Tools');
+    expect(programSearchPath(source, 'posix')).toBeUndefined();
+  });
+
+  it('finds Windows program folders without regard to letter case', () => {
+    const source = { PROGRAMFILES: 'C:\\Other', ProgramFiles: 'C:\\Programs',
+      'programfiles(X86)': 'C:\\Programs86', PROGRAMW6432: 'D:\\Programs' };
+    expect(windowsProgramFolders(source, 'D:\\Home')).toEqual(['D:\\Home', 'C:\\Programs', 'C:\\Programs86', 'D:\\Programs']);
   });
 
   it('uses only complete drive paths for the places that can hold a Windows program', () => {

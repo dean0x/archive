@@ -86,9 +86,16 @@ export function checkOutside(p: Root, archive: FolderArchive, path: string, syst
 /** An absent program and an unsupported install both let the lessons wait. */
 export const programMissing = (code: string): boolean => code === 'NOT_FOUND' || code === 'CURATION_LAUNCHER';
 
-/** The search path of the parent. A Windows environment can spell the name `Path`. */
-export const programSearchPath = (source: EnvMap, system = SYSTEM): string | undefined =>
-  source.PATH ?? (system === 'windows' ? source.Path : undefined);
+/** On Windows, use another spelling only if the exact name is absent. */
+export function envValue(source: EnvMap, name: string, system: SystemName): string | undefined {
+  if (system !== 'windows' || Object.hasOwn(source, name)) return source[name];
+  const upper = name.toUpperCase();
+  const key = Object.keys(source).find(key => key.toUpperCase() === upper);
+  return key === undefined ? undefined : source[key];
+}
+
+/** The search path of the parent. */
+export const programSearchPath = (source: EnvMap, system = SYSTEM): string | undefined => envValue(source, 'PATH', system);
 
 /**
  * The repo controls its folders, so skip them and links into them. Keep the order of the first `MAX_PATH_DIRECTORIES`
@@ -131,8 +138,8 @@ export function safeConfigDirectory(p: Root, archive: FolderArchive, value: stri
 
 /** The configured places that can hold a Windows program. */
 export function windowsProgramFolders(source: EnvMap, home = homedir()): readonly string[] {
-  return [home, source.ProgramFiles, source['ProgramFiles(x86)'], source.ProgramW6432]
-    .filter(path => isPhysicalPath(path, 'windows'));
+  const folders = ['ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432'].map(name => envValue(source, name, 'windows'));
+  return [home, ...folders].filter(path => isPhysicalPath(path, 'windows'));
 }
 
 /** An executable and its launcher must each lie below an accepted folder. */
