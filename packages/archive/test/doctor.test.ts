@@ -607,7 +607,7 @@ describe('the agents that are off in the project', () => {
 
 describe('a session that waits because its write does not end in the hold time', () => {
   const short = (id: SessionId): string => id.slice(0, 8);
-  const one = (id: SessionId): string => '1 session waits, because the store was busy or its write needs more than 2 seconds: ' +
+  const one = (id: SessionId): string => '1 session waits, because the store or a file of its agent was busy, or its write needs more than 2 seconds: ' +
     `${short(id)}. The next capture tries it again.`;
   const note = (): string | undefined => report().waitingNote;
   const busy = (id: SessionId, lines: number): void => {
@@ -677,7 +677,7 @@ describe('a session that waits because its write does not end in the hold time',
       busy(id, 3);
     }
 
-    expect(note()).toBe('12 sessions wait, because the store was busy or their writes need more than 2 seconds: ' +
+    expect(note()).toBe('12 sessions wait, because the store or a file of their agent was busy, or their writes need more than 2 seconds: ' +
       `${ids.slice(0, 10).map(short).join(', ')}, and 2 more. The next capture tries them again.`);
   });
 

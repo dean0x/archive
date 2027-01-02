@@ -7,6 +7,7 @@ import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } fro
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { DEEP, DEEP_TEXT, withDeep } from '../../../tests/helpers/deep-value.js';
 import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
@@ -680,5 +681,31 @@ describe('a call and its result in two slices', () => {
     const file = write(splitSteps(between).map(row));
 
     expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
+  });
+});
+
+describe('a value that nests very deep', () => {
+  const ran = (parts: readonly Raw[]): string => text([
+    user('r1', null, 'Invented prompt before.'), assistant('r2', 'r1', parts),
+    result('r3', 'r2', 'c1', 'Invented result.'), user('r4', 'r3', 'Invented prompt after.'),
+  ]);
+
+  it('drops a deep call and its result, and stores each other text', async () => {
+    await ingest(write(withDeep(ran([call('c1', 'read_file', { file_path: 'notes.md', extra: DEEP })]))));
+
+    expect(texts()).toEqual(['Invented prompt before.', LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect([stored(DEEP_TEXT), stored('Invented result.')]).toEqual([false, false]);
+  });
+
+  it('stores the marker for a deep result', async () => {
+    const rows = [
+      user('r1', null, 'Invented prompt before.'), assistant('r2', 'r1', [call('c1', 'run_shell_command', { command: 'ls' })]),
+      result('r3', 'r2', 'c1', DEEP), user('r4', 'r3', 'Invented prompt after.'),
+    ];
+
+    await ingest(write(withDeep(text(rows))));
+
+    expect(texts()).toEqual(['Invented prompt before.', '{"command":"ls"}', LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect(stored(DEEP_TEXT)).toBe(false);
   });
 });

@@ -125,10 +125,10 @@ function typedSource(rig: Rig): void {
   rig.writer.capture(source, [{ kind: 'user', text: 'Use a small box.', at: new Date(rig.time.now).toISOString() }]);
 }
 
-function prompt(rig: Rig, n: number, agent = 'codex') {
+function prompt(rig: Rig, n: number, agent = 'codex', when: 'first' | 'later' = 'later') {
   const id = agentId(n);
   rig.writer.capture(id, [{ kind: 'system', text: `Use box ${n}.`, at: new Date(rig.time.now).toISOString() }]);
-  rig.writer.side(id, { agent, prompts: [[1, 1, 'later']] });
+  rig.writer.side(id, { agent, prompts: [[1, 1, when]] });
   return cite(id, 1);
 }
 
@@ -152,6 +152,62 @@ it('sets the class of a check from the oldest note and defers a note of another 
   await rig.go();
   expect([...rig.requests[1]?.batch.sentItemIds ?? []]).toEqual([itemId('mixed')]);
   expect([...rig.requests[1]?.batch.batch.keys() ?? []]).toEqual([`${source}#1`]);
+});
+
+it.each(['opencode', 'goose', 'cline'])('activates a wish of two sessions of %s only after the second look', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent), prompt(rig, 2, agent)];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+  rig.script(checkReply());
+
+  expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'check' });
+  expect([...rig.requests[0]?.batch.batch.keys() ?? []].toSorted()).toEqual(evidence.map(({ sessionId }) => `${sessionId}#1`));
+  expect(notes(rig)).toMatchObject([{ state: 'active', look: 'kept' }]);
+});
+
+it.each(['opencode', 'goose'])('leaves a wish to wait if two sessions of %s have only a first message', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent, 'first'), prompt(rig, 2, agent, 'first')];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+
+  await rig.go();
+
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+  expect(rig.requests).toHaveLength(0);
+  expect(attempts(rig)).toEqual([]);
+});
+
+// A run of `opencode run` of 2.x leaves no mark, so an order of a script looks like one of the person.
+it('keeps an order that a script sent in two sessions of OpenCode out of the notes until the second look, which can drop it', async () => {
+  const rig = createRig();
+  const order = 'Write the report of today.';
+  const at = new Date(rig.time.now - 12 * HOUR).toISOString();
+  const evidence = [1, 2].map(n => {
+    rig.writer.capture(agentId(n), ['Start.', order].map(text => ({ kind: 'system' as const, text, at })));
+    rig.writer.side(agentId(n), { agent: 'opencode', prompts: [[1, 1, 'first'], [2, 1, 'later']] });
+    return cite(agentId(n), 2);
+  });
+  rig.script(answer(() => [{ kind: 'add', fields: ruleItem('order', 'wish', order).fields, citations: evidence }]),
+    checkReply(ids => ids.map(id => ({ id, answer: 'drop', question: 2 }))));
+
+  expect(await rig.go()).toMatchObject({ mode: 'extract' });
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
+  rig.advance(pace);
+  expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'check' });
+  expect(notes(rig).filter(({ state }) => state === 'active' || state === 'candidate')).toEqual([]);
+});
+
+it.each(['crush', 'aider'])('does not activate a wish whose sources are sessions of %s', async agent => {
+  const rig = createRig();
+  const evidence = [prompt(rig, 1, agent), prompt(rig, 2, agent)];
+  write(rig, [{ ...note('box', { sources: liveSources(...evidence.map(({ sessionId }) => sessionId)) }), evidence }]);
+  rig.script(checkReply());
+
+  await rig.go();
+
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'wait' }]);
+  expect(rig.requests).toHaveLength(0);
+  expect(attempts(rig)).toEqual([]);
 });
 
 it('leaves a wish to wait if an agent is off and the remaining source is not enough', async () => {

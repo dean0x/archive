@@ -4,14 +4,15 @@ import { CAPTURE_HOLD_MS, LOCK_WAIT_MS } from '../deadline.js';
 import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
-import { AGENTS_CACHE_PATH } from '../store/paths.js';
+import { AGENTS_CACHE_PATH, AGENTS_MARKS_PATH } from '../store/paths.js';
 import {
-  MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, isCacheFolder, readCache,
+  MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, MAX_MARKS_BYTES, MAX_SHARED_DATABASES,
+  isCacheFolder, readCache, readMarks,
 } from './cache-read.js';
-import type { AgentsCache, CacheEntry } from './cache-read.js';
+import type { AgentsCache, CacheEntry, SharedDatabase } from './cache-read.js';
 
 export { MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache };
-export type { AddCount, AgentsCache, CacheEntry, KeptCounts, SessionState } from './cache-read.js';
+export type { AddCount, AgentsCache, CacheEntry, KeptCounts, SessionState, SharedDatabase } from './cache-read.js';
 
 /**
  * `agents-cache.json`: what the scan already knows, so that it does not read a file two times. It can be deleted. It
@@ -22,6 +23,8 @@ export type { AddCount, AgentsCache, CacheEntry, KeptCounts, SessionState } from
 export interface CacheChange extends AgentsCache {
   /** The digests of the sessions that have files now. They stay when the cache is full. */
   readonly listed: ReadonlySet<string>;
+  readonly shared?: readonly SharedDatabase[];
+  readonly startedElsewhere?: Readonly<Record<string, number>>;
 }
 
 export interface CacheWriteOptions {
@@ -36,6 +39,28 @@ function encode({ sessions, folders, stamp, unread, add, tried, counts }: Agents
   const held = [...sessions.values()].flatMap(entry => entry.kind === 'ours' && entry.state === 'held' ? [entry.id] : []);
   const file = { v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, unread, add, tried, counts };
   return `${JSON.stringify(file)}\n`;
+}
+
+/** The present shared databases with those of a change, which win. With too many, the oldest go first. */
+const sharedOf = (present: readonly SharedDatabase[], change: readonly SharedDatabase[]): readonly SharedDatabase[] =>
+  [...new Map([...present, ...change].map(one => [`${one.path} ${one.file}`, one])).values()].slice(-MAX_SHARED_DATABASES);
+
+function writeMarks(p: ProjectRef, { shared, startedElsewhere }: CacheChange): Result<void> {
+  if (shared === undefined && startedElsewhere === undefined) return ok(undefined);
+  const before = readMarks(p);
+  // Do not replace unreadable marks, or stop a scan that makes no change to the database marks.
+  if (!before.ok) return shared === undefined ? ok(undefined) : before;
+  const marks = {
+    v: 1,
+    shared: shared === undefined ? before.value.shared : sharedOf(before.value.shared, shared),
+    startedElsewhere: startedElsewhere ?? before.value.startedElsewhere,
+  };
+  if (shared === undefined && Object.keys(marks.startedElsewhere).length === 0 &&
+    Object.keys(before.value.startedElsewhere).length === 0) return ok(undefined);
+  const bytes = `${JSON.stringify(marks)}\n`;
+  if (Buffer.byteLength(bytes) > MAX_MARKS_BYTES) return err('INPUT_TOO_LARGE');
+  const safe = guardPath(p, AGENTS_MARKS_PATH, 'write');
+  return safe.ok ? atomicWrite(storePath(p, AGENTS_MARKS_PATH), bytes) : safe;
 }
 
 /** The present cache and the change. `limited` is true if a folder or a session was left out. */
@@ -76,7 +101,7 @@ function merge(present: AgentsCache, change: CacheChange): { readonly cache: Age
  */
 export function updateCache<T>(
   p: ProjectRef, change: (present: AgentsCache) => { readonly cache?: AgentsCache; readonly value: T },
-  options: CacheWriteOptions = {},
+  options: CacheWriteOptions = {}, marks?: CacheChange,
 ): Result<T> {
   const { waitMs = LOCK_WAIT_MS, clock } = options;
   return withLock(p, waitMs, CAPTURE_HOLD_MS, () => {
@@ -88,6 +113,10 @@ export function updateCache<T>(
     if (Buffer.byteLength(bytes) > MAX_CACHE_BYTES) return err('INPUT_TOO_LARGE');
     const safe = guardPath(p, AGENTS_CACHE_PATH, 'write');
     if (!safe.ok) return safe;
+    if (marks !== undefined) {
+      const marked = writeMarks(p, marks);
+      if (!marked.ok) return marked;
+    }
     const saved = atomicWrite(storePath(p, AGENTS_CACHE_PATH), bytes);
     return saved.ok ? ok(value) : saved;
   }, clock === undefined ? undefined : { clock });
@@ -100,5 +129,5 @@ export function writeCache(
   return updateCache(p, present => {
     const { cache, limited } = merge(present, change);
     return { cache, value: { limited } };
-  }, options);
+  }, options, change);
 }

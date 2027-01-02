@@ -65,9 +65,10 @@ it('blocks each program that the code can start', () => {
 it('removes each variable that the table or an entry names, also of an agent that is not active', () => {
   const named = [
     ...AGENT_TABLE.flatMap(row => row.variables.map(variable => variable.name)),
-    ...Object.values(WAYS).flatMap(way => [way.variable, way.unproven, way.homeVariable, ...way.carried ?? []]),
+    ...Object.values(WAYS).flatMap(way =>
+      [way.variable, way.unproven, ...(way.moves ?? []).map(move => move.variable), ...way.carried ?? []]),
   ].filter(name => name !== undefined);
-  expect(named).toContain('GEMINI_CLI_HOME');
+  expect(named).toEqual(expect.arrayContaining(['GEMINI_CLI_HOME', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME']));
   expect(named.filter(name => !isInheritedOverride(name))).toEqual([]);
   expect(named.filter(name => envAtImport[name] !== undefined)).toEqual([]);
 });

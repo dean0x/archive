@@ -10,8 +10,8 @@ import {
 } from '../../../tests/helpers/transcript.js';
 import { checkActiveProject } from '../src/project.js';
 import {
-  LISTED_FILE_DROP, MAX_INPUT_DEPTH, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, isSecretFilePath, judgeToolUse,
-  namesSecretFile, restoreOpenPairs, snapshotOpenPairs,
+  LISTED_FILE_DROP, MAX_INPUT_DEPTH, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, isSecretFilePath, judgeStoredToolUse,
+  judgeToolUse, namesSecretFile, restoreOpenPairs, snapshotOpenPairs,
 } from '../src/redact/secret-files.js';
 import { MAX_GLOB_GROUPS, MAX_GLOB_WORD_LENGTH } from '../src/redact/secret-glob.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -301,6 +301,78 @@ describe('the judgement of a tool that the rule does not name', () => {
     const input = { path: '/work/a.ts', content: 'x' };
     expect(judgeToolUse(MCP, input)).toEqual({ hit: false, input });
   });
+});
+
+describe('a call that names a session file of Cline, Crush or Aider', () => {
+  const bash = (command: string, cwd = '') => judgeToolUse('Bash', { command }, cwd);
+
+  it.each([
+    '.aider.chat.history.md', './.aider.input.history', '/work/app/.aider.llm.history', '.aider*', '.aider.chat*',
+    '$AIDER_CHAT_HISTORY_FILE', '"${AIDER_INPUT_HISTORY_FILE}"', '$AIDER_LLM_HISTORY_FILE', 'HEAD:.aider.chat.history.md',
+    '.crush', '.crush/logs/crush.log', 'app/.crush/crush.db', 'data/crush.db', 'data/crush.db-wal', 'data/crush.db-shm',
+    '~/.local/share/crush/a.json', '$CRUSH_DATA_DIR', '$CRUSH_GLOBAL_DATA', 'src/../.crush/a',
+    '~/.cline', '~/.cline/*', '~/.cline/data', '~/.cline/data/*', '.cline/data/sessions/a/b', '.cline/data/db/a',
+    '.cline/data/tasks/1', '$CLINE_DIR', '$CLINE_DATA_DIR', '$CLINE_SESSION_DATA_DIR', '$CLINE_DB_DATA_DIR', '%2Ecrush/a',
+    'C:\\work\\app\\.crush\\a', 'C:\\work\\app\\.aider.chat.history.md', 'C:\\Users\\me\\.cline\\data\\tasks\\1',
+  ])('drops only the result of a command with %j, and keeps the call whole', word => {
+    const input = { command: `cat ${word}` };
+
+    expect(judgeToolUse('Bash', input)).toEqual({ hit: false, input, resultOnly: true });
+  });
+
+  it.each([
+    'cat en.messages.json', 'sqlite3 data/sessions.db .dump', 'cat crush.log', 'cat output-12.log', 'cat .crush.json',
+    'cat .clinerules', 'cat .cline/skills/a/SKILL.md', 'type C:\\work\\.cline\\skills\\a.md', 'cat .aider.conf.yml',
+    'echo aider crush cline', 'crush --version && aider --version && cline --version', 'cat docs/cline-crush-aider.md',
+  ])('keeps the result of the command %j', command => {
+    expect(bash(command)).toEqual({ hit: false, input: { command } });
+  });
+
+  it.each([
+    ['Read', { file_path: '/work/app/.aider.chat.history.md' }],
+    ['Grep', { pattern: 'x', path: '/work/app/.crush' }],
+    ['Grep', { pattern: 'x', glob: '.aider*' }],
+    ['Edit', { file_path: '.crush/a', old_string: 'a', new_string: 'b' }],
+    ['mcp__files__get', { uri: 'file:///home/me/.cline/data/sessions/a' }],
+    ['mcp__files__get', { items: [{ note: 'see .aider.input.history' }] }],
+  ])('drops only the result of %s %j', (name, input) => {
+    expect(judgeToolUse(name, input)).toEqual({ hit: false, input, resultOnly: true });
+  });
+
+  it.each([
+    ['Write', { file_path: '.gitignore', content: '.aider*\n.crush/\n.cline/data\n' }],
+    ['Agent', { prompt: 'Do not read .aider.chat.history.md or .crush/crush.db' }],
+    ['WebSearch', { query: '.aider.chat.history.md format' }],
+    ['Grep', { pattern: '\\.aider\\.chat\\.history\\.md', path: 'src' }],
+    ['Bash', { command: 'npm test', description: 'skip .crush/' }],
+  ])('keeps the result of %s %j, which names no place', (name, input) => {
+    expect(judgeToolUse(name, input)).toEqual({ hit: false, input });
+  });
+
+  it('judges the current folder of a call', () => {
+    const inside = '/work/app/.crush/logs';
+
+    expect([bash('ls', inside).resultOnly, judgeToolUse('Read', { file_path: 'a' }, inside).resultOnly]).toEqual([true, true]);
+    expect(bash('ls', '/work/app').resultOnly).toBeUndefined();
+  });
+
+  it('judges a cut stored command by its text, and another cut text of a known tool not at all', () => {
+    const cut = '{"command":"cat .aider.chat.history.md; echo a a a';
+
+    expect(judgeStoredToolUse('Bash', cut)).toEqual({ hit: false, input: cut, resultOnly: true });
+    expect(judgeStoredToolUse('Write', cut)).toEqual({ hit: false, input: cut });
+  });
+
+  it.each(['crush ', '.aider/', '.cline/', '.crush.'])(
+    'judges a command of 1,000,000 characters of %j in a short time', unit => {
+      const command = unit.repeat(Math.ceil(1_000_000 / unit.length));
+      const start = performance.now();
+
+      bash(command);
+
+      expect(performance.now() - start).toBeLessThan(500);
+    },
+  );
 });
 
 describe('the open pairs of a source', () => {

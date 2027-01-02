@@ -350,8 +350,8 @@ it('waits for a live capture worker and leaves setup unchanged at the limit', as
   expect(files.map(path => readFileSync(path, 'utf8'))).toEqual(contents);
 });
 
-async function managedFormat1() {
-  const env = managedEnv(p);
+async function format1Context(managed: boolean) {
+  const env = managed ? managedEnv(p) : { PATH: '/usr/bin:/bin' };
   const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry, terminal: true };
   expect(await runInit(context)).toMatchObject({ exitCode: 0 });
   const dir = join(p.storeDir, NAMES.curationDir);
@@ -359,6 +359,8 @@ async function managedFormat1() {
   makeFormat1(dir, p.projectId);
   return { ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } };
 }
+
+const managedFormat1 = () => format1Context(true);
 
 it.each([{ args: [] }, { args: ['--purge'] }])('refuses uninstall $args before a change on a managed format 1 store', async ({ args }) => {
   const context = await managedFormat1();
@@ -374,6 +376,17 @@ function curationFormat(p: ProjectRef): unknown {
   const db = new DatabaseSync(join(p.storeDir, NAMES.curationDir, 'curation.db'), { readOnly: true });
   try { return db.prepare('PRAGMA user_version').get()?.user_version; } finally { db.close(); }
 }
+
+it('reports a notes format upgrade only on the run that upgrades it', async () => {
+  const context = await format1Context(false);
+  const note = 'The notes store now uses format 2. Version 0.3 cannot read it.';
+
+  const upgraded = await runInit(context);
+  expect(upgraded.stdout[0]).toBe('already initialized');
+  expect(upgraded.stdout).toContain(note);
+  expect(curationFormat(p)).toBe(2);
+  expect((await runInit(context)).stdout).not.toContain(note);
+});
 
 it('keeps format 1 if hook setup fails before init --stand-alone changes the mode', async () => {
   const context = await managedFormat1();

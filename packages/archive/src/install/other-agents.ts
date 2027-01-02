@@ -3,27 +3,32 @@ import { readCache } from '../agents/cache-read.js';
 import type { AgentsCache } from '../agents/cache-read.js';
 import { agentSessionCounts } from '../agents/counts.js';
 import { readDecision } from '../agents/decision-read.js';
+import { agentFound } from '../agents/found.js';
+import type { AgentFound } from '../agents/found.js';
 import { homeOf } from '../agents/served.js';
 import { AGENT_TABLE } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { isManagedOnDisk } from '../project.js';
 import { readHeld } from '../store/held.js';
 import type { EntryReport } from './agent-entries.js';
+import { placeLines, usedInProject } from './agent-places.js';
 import { isInstalled } from './install.js';
-import { agentFound, agentHere, otherAgentHere } from './join-agents.js';
-import type { AgentFound } from './join-agents.js';
+import { agentHere, otherAgentHere } from './join-agents.js';
 import { isListed, readMachineFile } from './machine-file.js';
 
 /**
  * What `doctor` says about the sessions of other agents in a stand-alone project: a field of the report and the lines
- * about them. It writes nothing, starts no program and opens no settings file. No text of a session, no path of a
- * project and no name of a file gets into either. A hook process never loads this module.
+ * about them. It writes nothing and opens no settings file. The only program that it starts is Git, for an active agent
+ * that keeps files in each project. No text of a session and no full path gets into either: a line about such a file
+ * names its folder only below the project folder or a work folder. A hook process never loads this module.
  */
 
 const MAX_HELD_IDS = 10;
 
 /** The counts of the last scan that the report gives for an active agent. */
-const COUNTS = ['waiting', 'folderGone', 'noAnswer', 'overLimit', 'tooLarge', 'unknownRows', 'stored'] as const;
+const COUNTS = [
+  'waiting', 'folderGone', 'noAnswer', 'overLimit', 'tooLarge', 'unknownRows', 'stored', 'startedElsewhere',
+] as const;
 
 type Counts = Readonly<Record<(typeof COUNTS)[number], number | null>>;
 
@@ -37,6 +42,8 @@ export interface OtherAgent extends Partial<Counts> {
   readonly proof: string | null;
   /** For an active agent: one word for each of its entries. */
   readonly entry?: EntryReport['words'][string];
+  /** For an active agent that keeps files in each project: how many of them are not read. */
+  readonly refused?: number;
 }
 
 export interface OtherAgentsField {
@@ -75,6 +82,18 @@ function olderLine({ state, waiting }: OtherAgent, product: string): readonly st
   return [`${waiting} older ${product} ${sessions} ${are} not in the archive. To add ${them}, run: archive init`];
 }
 
+function elsewhereLine({ state, startedElsewhere }: OtherAgent, product: string): readonly string[] {
+  if (state !== 'active' || startedElsewhere === undefined || startedElsewhere === null || startedElsewhere === 0) return [];
+  const [sessions, are] = startedElsewhere === 1 ? ['session', 'is'] : ['sessions', 'are'];
+  return [`${startedElsewhere} ${product} ${sessions} began in another folder and ${are} not stored.`];
+}
+
+function searchLine({ state }: OtherAgent, { product, noSearch }: AgentTable[number]): readonly string[] {
+  if (state !== 'active' || noSearch === undefined) return [];
+  return [`${product} has no search of the archive, because ${noSearch}. ` +
+    'In the project folder, run: archive recall search <words>'];
+}
+
 /** Is the project on the list of this machine? A machine file that can not be read or trusted has its own line. */
 function isOffTheList(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
   const home = homeOf(env);
@@ -99,28 +118,36 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
 
   const home = homeOf(env);
   const isHere = (row: AgentTable[number]): boolean => home !== undefined && agentHere(row, env, home);
-  // With no other agent on the machine, and no session or entry of one, an active agent gets the same lines as one that
-  // is not read. A scan that found no session of an agent keeps counts of zero for it.
+  // With no other agent on the machine, no session or entry of one and no file of one in a work folder, an active agent
+  // gets the same lines as one that is not read. A scan that found no session of an agent keeps counts of zero for it.
   const others = table.filter(row => row.key !== 'claude-code');
   const hasSession = (row: AgentTable[number]): boolean =>
     counted.ok && Object.values(counted.value[row.key] ?? {}).some(count => count > 0);
   const shown = (home !== undefined && otherAgentHere(table, env, home)) || others.some(row => row.active
-    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none')));
+    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none') ||
+      (!off.includes(row.key) && usedInProject(row, p))));
+  const placesOf = home === undefined ? undefined : placeLines(p, env, home);
   const rows = others.map(row => {
     const state: OtherAgent['state'] = off.includes(row.key) ? 'off' : row.active ? 'active' : 'not-read';
     const counts = counted.ok ? counted.value[row.key] : undefined;
+    const places = state === 'active' && shown ? placesOf?.(row) : undefined;
     const of: OtherAgent = {
       agent: row.key, found: agentFound(row, env), state, class: row.class, proof: row.proof ?? null,
       ...(state === 'active' && shown ? {
         entry: words[row.key] ?? {},
-        ...Object.fromEntries(COUNTS.map(name => [name, counts?.[name] ?? null])) as Counts,
+        // Counts with no value for a name have none of its sessions. No counts give null.
+        ...Object.fromEntries(COUNTS.map(name => [name, counts === undefined ? null : counts[name] ?? 0])) as Counts,
       } : {}),
+      ...(places?.refused === undefined ? {} : { refused: places.refused }),
     };
-    return { row, of };
+    return { row, of, placeNotes: places?.notes ?? [] };
   });
 
   const notes = [
     ...rows.flatMap(({ row, of }) => olderLine(of, row.product)),
+    ...rows.flatMap(({ row, of }) => elsewhereLine(of, row.product)),
+    ...rows.flatMap(({ placeNotes }) => placeNotes),
+    ...rows.flatMap(({ row, of }) => (isHere(row) ? searchLine(of, row) : [])),
     ...heldLines(ids),
     ...(held.ok ? []
       : ['held.jsonl has a line that can not be read, so no new session of another agent is stored.']),

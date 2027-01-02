@@ -164,6 +164,8 @@ if (help !== undefined) {
     process.exitCode = 1;
   }
 } else if (command === NAMES.captureWorkerCommand && event === undefined) {
+  // An agent can stop all children of our server when it ends.
+  process.once('SIGTERM', () => undefined);
   // The worker is a detached process with no terminal. It never prints and it always exits zero.
   try {
     const { runCaptureWorkerCommand } = await import('./capture-worker.js');

@@ -1,9 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { StatementSync } from 'node:sqlite';
 import type { BigIntStats } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { descriptorStat, inspectPrivate, openFileDescriptors, readPrivateHead, sameFile } from './fsx.js';
+import {
+  descriptorStat, inspectPrivate, inspectSource, openFileDescriptors, readPrivateHead, readSourceHead, sameFile,
+} from './fsx.js';
 
 function sqliteError(cause: unknown): Result<never> {
   if (typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number') {
@@ -197,6 +200,10 @@ export interface OpenOptions {
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0');
 const HEADER_BYTES = 20;
 
+/** True for the start of a database file, long enough to hold the write and read versions at bytes 18 and 19. */
+const hasHeader = (head: Buffer): boolean =>
+  head.length >= HEADER_BYTES && head.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC);
+
 function attempt<T>(run: () => Result<T>): Result<T> {
   try {
     return run();
@@ -245,6 +252,178 @@ function wrapDatabase(db: DatabaseSync): Database {
   };
 }
 
+const FOREIGN_WAIT_MS = 200;
+/**
+ * The file times of some systems go in steps of several milliseconds, so two writes in one step show the same time. A
+ * main file that is older than this shows a new time at its next write.
+ */
+const FOREIGN_SETTLE_MS = 50;
+// SQL that this code or the schema can not run, a malformed file, a value above the limits of SQLite, or a file that is
+// no database. A later try gives the same result.
+const FOREIGN_BAD_CODES: ReadonlySet<number> = new Set([1, 11, 18, 26]);
+
+/** The faults of a database of another program. Each fault that can pass gives `LOCK_BUSY`, so a later read tries again. */
+function foreignError(cause: unknown): Result<never> {
+  if (typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number') {
+    return err(FOREIGN_BAD_CODES.has(cause.errcode & 0xff) ? 'BAD_INPUT' : 'LOCK_BUSY');
+  }
+  return err('IO_ERROR');
+}
+
+/** The files of a database of another program that a read depends on. */
+interface ForeignState {
+  readonly main: BigIntStats;
+  readonly wal: BigIntStats | undefined;
+  readonly journal: BigIntStats | undefined;
+}
+
+function foreignFile(path: string): Result<BigIntStats | undefined> {
+  const file = inspectSource(path);
+  // A write removed it. The next read sees the state after that write.
+  return !file.ok && file.error.code === 'CONCURRENT_CHANGE' ? err('LOCK_BUSY') : file;
+}
+
+// By `lstat` only: a close of another handle on one of these files drops the locks that SQLite holds on it.
+function foreignState(path: string): Result<ForeignState> {
+  const main = foreignFile(path);
+  if (!main.ok) return main;
+  if (main.value === undefined) return err('NOT_FOUND');
+  const wal = foreignFile(`${path}-wal`);
+  if (!wal.ok) return wal;
+  // SQLite maps this file. It only has to pass the check.
+  const shm = foreignFile(`${path}-shm`);
+  if (!shm.ok) return shm;
+  const journal = foreignFile(`${path}-journal`);
+  if (!journal.ok) return journal;
+  return ok({ main: main.value, wal: wal.value, journal: journal.value });
+}
+
+const hasContent = (file: BigIntStats | undefined): boolean => file !== undefined && file.size > 0n;
+
+/**
+ * The address for the open, and whether it is immutable. A plain read-only open is never used: it makes `-wal` and
+ * `-shm` files next to a closed database, and it writes the `-shm` of an open one.
+ */
+function foreignAddress(path: string, state: ForeignState): Result<{ readonly url: URL; readonly immutable: boolean }> {
+  // A journal with content holds a write that did not end. An immutable read would then give wrong rows.
+  if (hasContent(state.journal)) return err('LOCK_BUSY');
+  const immutable = !hasContent(state.wal);
+  // SQLite deletes the log of a database whose main file is empty.
+  if (!immutable && state.main.size === 0n) return err('LOCK_BUSY');
+  if (immutable && Math.abs(Date.now() - Number(state.main.mtimeMs)) < FOREIGN_SETTLE_MS) return err('LOCK_BUSY');
+  const url = pathToFileURL(path);
+  url.search = immutable ? 'immutable=1' : 'mode=ro&readonly_shm=1';
+  return ok({ url, immutable });
+}
+
+/**
+ * True if the rows of a read can be kept. An immutable read takes no lock, so the main file must be as before the open,
+ * with no log next to it. A database with a log can grow, but it must stay the same file.
+ */
+function stillReadable(path: string, before: ForeignState, immutable: boolean): boolean {
+  const now = foreignState(path);
+  if (!now.ok || hasContent(now.value.journal) || !sameFile(before.main, now.value.main).value) return false;
+  const { main, wal } = now.value;
+  return !immutable || (!hasContent(wal) && main.size === before.main.size && main.mtimeNs === before.main.mtimeNs &&
+    main.ctimeNs === before.main.ctimeNs);
+}
+
+/** Give the rows of one query to `take`, one at a time, at most `most` rows. `take` returns false to stop. */
+export type ForeignRows = (
+  sql: string, params: readonly SqlValue[], most: number, take: (row: SqlRow) => boolean,
+) => Result<void>;
+
+function foreignRows(db: DatabaseSync): ForeignRows {
+  return (sql, params, most, take) => {
+    try {
+      const statement = db.prepare(sql);
+      // A large whole number of another program must not be a fault.
+      statement.setReadBigInts(true);
+      let count = 0;
+      for (const row of statement.iterate(...params)) {
+        count += 1;
+        if (!take(row) || count >= most) break;
+      }
+      return ok(undefined);
+    } catch (cause) {
+      return foreignError(cause);
+    }
+  };
+}
+
+export interface ForeignDatabase {
+  /**
+   * One short read transaction. The files are tested again after it: if they changed, the result of `fn` is dropped and
+   * the read gives `LOCK_BUSY`.
+   */
+  read<T>(fn: (rows: ForeignRows) => Result<T>): Result<T>;
+  close(): Result<void>;
+}
+
+/**
+ * Only a database with a write-ahead log is read: its header has 2 as write and as read version. In another journal mode
+ * a program can write pages of an open transaction into the main file, also with no lock that a reader can see. An empty
+ * file has no header and no rows. The descriptor of this read is closed before SQLite opens the file, because a later
+ * close would drop the locks of the process on it.
+ */
+function writeAheadLogOnly(path: string): Result<void> {
+  const head = readSourceHead(path, HEADER_BYTES);
+  if (!head.ok) {
+    // The file passed its checks a moment ago, so a refusal here is a change under the read.
+    const { code } = head.error;
+    return code === 'UNTRUSTED_FILE' || code === 'NOT_FOUND' ? err('LOCK_BUSY') : head;
+  }
+  if (head.value.length === 0) return ok(undefined);
+  if (!hasHeader(head.value)) return err('BAD_INPUT');
+  return head.value[18] === 2 && head.value[19] === 2 ? ok(undefined) : err('UNTRUSTED_FILE');
+}
+
+/**
+ * Open the database of another program for reading only. No file of its folder is made, changed or deleted, with one
+ * exception. If the program closes between the test of the files and the first read, SQLite leaves an empty `-wal`, and
+ * the read gives `LOCK_BUSY`. If it closes while this connection is open, its `-wal` stays with its content, and its
+ * `-shm` stays too: only the last connection removes them, and a read-only one can not. The database must be a file of
+ * this user with one link, and so must each of its `-wal`, `-shm` and `-journal` files that is there. A missing
+ * database gives `NOT_FOUND`, and a database that can not be read now gives `LOCK_BUSY`. A database in a journal mode
+ * without a write-ahead log gives `UNTRUSTED_FILE`, and no lock on it is asked for.
+ */
+export function openForeign(path: string): Result<ForeignDatabase> {
+  const before = foreignState(path);
+  if (!before.ok) return before;
+  const mode = writeAheadLogOnly(path);
+  if (!mode.ok) return mode;
+  const address = foreignAddress(path, before.value);
+  if (!address.ok) return address;
+  const { url, immutable } = address.value;
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(url, { readOnly: true, timeout: FOREIGN_WAIT_MS, allowExtension: false });
+  } catch (cause) {
+    return foreignError(cause);
+  }
+  const close = (): Result<void> => attempt(() => { db.close(); return ok(undefined); });
+  try {
+    db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY');
+    // The program can change its journal mode after the read of the header. `stillReadable` sees that for an immutable
+    // read, and the read with a log asks the connection.
+    if (!immutable && db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
+      close();
+      return err('LOCK_BUSY');
+    }
+  } catch (cause) {
+    close();
+    return foreignError(cause);
+  }
+  return ok({
+    read: fn => {
+      const result = runTransaction(db, 'read', () => fn(foreignRows(db)));
+      // A file that changes under an immutable read can also look malformed, so this goes before the fault of the read.
+      return stillReadable(path, before.value, immutable) ? result : err('LOCK_BUSY');
+    },
+    close,
+  });
+}
+
 /**
  * A database file keeps its journal mode in its header. A file in write-ahead log mode would make SQLite create
  * `-wal` and `-shm` files at the first read, so the header is checked before the open.
@@ -253,7 +432,7 @@ function rollbackJournalOnly(path: string): Result<void> {
   const head = readPrivateHead(path, HEADER_BYTES);
   if (!head.ok) return head;
   if (head.value.length === 0) return ok(undefined);
-  if (head.value.length < HEADER_BYTES || !head.value.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC)) return err('IO_ERROR');
+  if (!hasHeader(head.value)) return err('IO_ERROR');
   return head.value[18] === 1 && head.value[19] === 1 ? ok(undefined) : err('UNTRUSTED_FILE');
 }
 

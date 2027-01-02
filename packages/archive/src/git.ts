@@ -208,9 +208,12 @@ export function workFoldersOf(root: string): Result<readonly string[]> {
   return listed.ok ? ok([...new Set([root, ...listed.value])]) : listed;
 }
 
-/** `ls-files` can start the file monitor of the repository that it reads, so the monitor is off for this call. */
-export function gitTracked(root: string, relativePath: string): Result<boolean> {
-  const git = runGit(root, ['-c', 'core.fsmonitor=false', '--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);
+/**
+ * True if Git tracks any of the paths. `ls-files` can start the file monitor of the repository that it reads, so the
+ * monitor is off for this call.
+ */
+export function gitTracked(root: string, path: string, ...more: readonly string[]): Result<boolean> {
+  const git = runGit(root, ['-c', 'core.fsmonitor=false', '--literal-pathspecs', 'ls-files', '-z', '--', path, ...more]);
   if (!git.ok) return git;
   if (git.value.status !== 0) return err('IO_ERROR');
   const { stdout } = git.value;

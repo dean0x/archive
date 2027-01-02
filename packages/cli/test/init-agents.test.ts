@@ -22,7 +22,9 @@ import { coverText, readDecision } from '../../archive/src/agents/decision-read.
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
+import { runDoctor } from '../src/commands/doctor.js';
 import { runInit } from '../src/commands/init.js';
+import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
@@ -79,7 +81,7 @@ const writeDecision = (root: string, text: string): void => writeFileSync(agents
 const fromUpdate = JSON.stringify({ v: 1, agents: { codex: { since: '2026-12-29T00:00:00.000Z', scope: 'from-update' } }, off: [] });
 
 /** The counts that the last scan left for Codex, under its present entry. */
-function scanned(root: string, waiting: number): void {
+function scanned(root: string, waiting: number, startedElsewhere?: number): void {
   writeDecision(root, fromUpdate);
   const p = active(root);
   const decision = readDecision(p);
@@ -88,7 +90,10 @@ function scanned(root: string, waiting: number): void {
     cover: coverText(decision.decision.agents['codex']), stored: 0, waiting, folderGone: 0, noAnswer: 0, held: 0,
     overLimit: 0, tooLarge: 0, unknownRows: 0,
   };
-  unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, listed: new Set(), counts: { codex } }));
+  unwrap(writeCache(p, {
+    sessions: new Map(), folders: [], stamp: null, listed: new Set(), counts: { codex },
+    ...(startedElsewhere === undefined ? {} : { startedElsewhere: { codex: startedElsewhere } }),
+  }));
 }
 
 describe('init with other active agents', () => {
@@ -132,6 +137,25 @@ describe('init with other active agents', () => {
     expect((await runInit(context(root))).stdout).toEqual(['already initialized']);
   });
 
+  it.each([
+    ['opencode', 'OpenCode', 'opencode.db'],
+    ['crush', 'Crush', 'projects.json'],
+  ])('names the missing settings folder of %s only when it finds sessions', async (key, product, file) => {
+    const ctx = { ...context(project()), agents: fixedTable(key) };
+    const settings = join(home, '.config', key);
+    const note = `${product} has no settings folder, so it gets no entry. ` +
+      `Start ${product} once or make the folder ~/.config/${key}. Then run archive init again.`;
+
+    expect((await runInit(ctx)).stdout).toEqual(['initialized']);
+    present(`.local/share/${key}`);
+    writeFileSync(join(home, '.local/share', key, file), '{}');
+
+    const { stdout } = await runInit(ctx);
+    expect(stdout).toContain(`Agent found: ${product}.`);
+    expect(stdout.filter(line => line.startsWith(`${product} has no settings folder`))).toEqual([note]);
+    expect(existsSync(settings)).toBe(false);
+  });
+
   it('names two agents of the machine, and the company that gets the excerpts', async () => {
     present('.codex/sessions', '.pi/agent/sessions');
     const root = project();
@@ -148,6 +172,18 @@ describe('init with other active agents', () => {
     expect((await runInit(context(root))).stdout).toEqual(['initialized', 'Agent found: Codex.', COMPANY]);
 
     expect(readFileSync(codexConfig(), 'utf8')).toContain('[mcp_servers.archive]');
+  });
+
+  it('shows in doctor the sessions that began in another folder, from the counts of the last scan', async () => {
+    present('.codex/sessions');
+    const root = project();
+    await runInit(context(root));
+    scanned(root, 0, 2);
+
+    const { stdout } = await runDoctor(context(root));
+
+    expect(stdout).toContain('2 Codex sessions began in another folder and are not stored.');
+    expect(stdout.join('\n')).toContain('"startedElsewhere": 2');
   });
 
   it('asks for doctor when an entry needs the person', async () => {
@@ -251,6 +287,93 @@ describe('init that gives the other agents nothing', () => {
     expect(run).toMatchObject({ exitCode: 0, stderr: [] });
     expect(run.stdout).toContain('Agent found: Codex.');
     expect(listed()).toEqual([root]);
+  });
+});
+
+/** A table with Goose as the one other agent that is active. */
+const GOOSE = fixedTable('goose');
+const gooseEntry = (): string => join(home, '.agents/plugins/archive/.mcp.json');
+const gooseSettings = (): string => join(home, '.config/goose/config.yaml');
+const gooseHere = (): void => {
+  present('.local/share/goose/sessions', '.config/goose');
+  writeFileSync(join(home, '.local/share/goose/sessions/sessions.db'), '');
+};
+const gooseInit = (root: string, args: readonly string[] = [], vars: NodeJS.ProcessEnv = {}) =>
+  runLifecycleCommand('init', args, { ...context(root), env: { ...env(), ...vars }, agents: GOOSE });
+const atRisk = (why: string): string => `Goose has no search entry: Goose would write its config.yaml new, ${why}. ` +
+  'To add the entry anyway, make a copy of that file first, then run: archive init --add-entry goose';
+const COMMENTS_LOST = 'and the comments in it would be lost, and if Goose can not read the file, all settings in it too';
+
+describe('init with Goose, whose settings file is at risk', () => {
+  it('gives one line in each run, makes nothing and does not ask for doctor', async () => {
+    gooseHere();
+    writeFileSync(gooseSettings(), '# mine\n');
+    const root = project();
+    const line = atRisk(COMMENTS_LOST);
+
+    for (const first of ['initialized', 'already initialized']) {
+      const run = await gooseInit(root);
+      expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+      expect([run.stdout[0], run.stdout.filter(one => one === line).length, run.stdout.includes(ASK_DOCTOR)])
+        .toEqual([first, 1, false]);
+    }
+    expect([existsSync(join(home, '.agents')), readFileSync(gooseSettings(), 'utf8')]).toEqual([false, '# mine\n']);
+  });
+
+  it.each([
+    ['# mine\n', COMMENTS_LOST],
+    ['a: [x]\n', 'and this tool can not be sure that all settings stay'],
+  ])('adds the entry with --add-entry goose, also over %j', async (text, why) => {
+    gooseHere();
+    writeFileSync(gooseSettings(), text);
+    const root = project();
+
+    const run = await gooseInit(root, ['--add-entry', 'goose', '--curator', 'claude-code']);
+
+    expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(run.stdout).not.toContain(atRisk(why));
+    expect([existsSync(gooseEntry()), readFileSync(gooseSettings(), 'utf8')]).toEqual([true, text]);
+  });
+
+  it('says in one line that Goose is not on this machine', async () => {
+    const root = project();
+
+    const run = await gooseInit(root, ['--add-entry', 'goose']);
+
+    expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(run.stdout.filter(one => one.includes('Goose'))).toEqual(
+      ['Goose is not on this machine, so it gets no entry.']);
+    expect(existsSync(join(home, '.agents'))).toBe(false);
+  });
+
+  it.each<[string, readonly string[]]>([
+    ['another agent', ['--add-entry', 'codex']],
+    ['an unknown name', ['--add-entry', 'nothing']],
+    ['no name', ['--add-entry']],
+    ['the flag two times', ['--add-entry', 'goose', '--add-entry', 'goose']],
+    ['--stand-alone with it', ['--stand-alone', '--add-entry', 'goose']],
+    ['--stand-alone after it', ['--add-entry', 'goose', '--stand-alone']],
+  ])('refuses %s before the first write', async (_name, args) => {
+    gooseHere();
+    const root = project();
+    const before = [snapshot(home), snapshot(root)];
+
+    expect(await gooseInit(root, args)).toMatchObject({ exitCode: 1, stdout: [] });
+
+    expect([snapshot(home), snapshot(root)]).toEqual(before);
+  });
+
+  it('refuses --add-entry in a managed run, and for an agent that is not active', async () => {
+    gooseHere();
+    const root = project();
+    const before = [snapshot(home), snapshot(root)];
+    const managed = { [NAMES.consentFileEnv]: join(root, 'consent.json') };
+
+    expect(await gooseInit(root, ['--add-entry', 'goose'], managed)).toMatchObject({ exitCode: 1, stdout: [] });
+    const withoutGoose = { ...context(root), agents: fixedTable('codex') };
+    expect(await runLifecycleCommand('init', ['--add-entry', 'goose'], withoutGoose)).toMatchObject({ exitCode: 1, stdout: [] });
+
+    expect([snapshot(home), snapshot(root)]).toEqual(before);
   });
 });
 

@@ -588,6 +588,17 @@ describe('the later output of a running Codex command', () => {
     expect(allFiles().some(bytes => bytes.includes(LATE))).toBe(false);
   });
 
+  it('drops the later output of a command that prints a session file, and keeps the command', async () => {
+    const first = start('cat .crush/crush.db');
+    await ingest(spec(first));
+
+    await ingest(spec([...first, ...poll('c2', 7)]));
+
+    expect([texts()[0], texts()[1], texts()[3]])
+      .toEqual(['{"cmd":"cat .crush/crush.db"}', LISTED_FILE_DROP, LISTED_FILE_DROP]);
+    expect(allFiles().some(bytes => bytes.includes(LATE))).toBe(false);
+  });
+
   it('keeps the later output of a clean command whose session is known', async () => {
     const first = start('ls src');
     await ingest(spec(first));
@@ -673,6 +684,23 @@ describe('tool calls and results', () => {
 
     expect(texts().slice(1)).toEqual(['[DROPPED:secret-file]']);
     expect(allFiles().some(bytes => bytes.includes(password))).toBe(false);
+  });
+
+  it.each(['.aider.chat.history.md', '.crush/crush.db', '~/.cline/data/sessions/a/a.messages.json'])(
+    'keeps a Codex call that prints %s whole, and drops its result', async file => {
+      await ingest(spec([call('s1', { cmd: `cat ${file}` }), resultOf('s1', listed)]));
+
+      expect(texts()).toEqual([`{"cmd":"cat ${file}"}`, '[DROPPED:secret-file]']);
+      expect(allFiles().some(bytes => bytes.includes(password))).toBe(false);
+    },
+  );
+
+  it('drops the result of a call whose title names a session file, and keeps the input', async () => {
+    const titled = { ...call('s1', { note: 'x' }, 'cat .aider.chat.history.md'), titled: true } as FormRow;
+
+    await ingest(spec([titled, resultOf('s1', listed)]));
+
+    expect(texts()).toEqual(['{"note":"x"}', '[DROPPED:secret-file]']);
   });
 
   it('drops and counts a result with no call', async () => {

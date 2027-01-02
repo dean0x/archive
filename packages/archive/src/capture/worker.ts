@@ -8,6 +8,7 @@ import { coverNewAgents, readDecision } from '../agents/decision.js';
 import type { AgentReader } from '../agents/readers.js';
 import type { ScanLimits } from '../agents/scan.js';
 import { homeOf } from '../agents/served.js';
+import { settingEnvKey, settingsOnlyVariables } from '../agents/settings-places.js';
 import { AGENT_TABLE, activeVariables, hasOtherAgent } from '../agents/table.js';
 import type { AgentTable } from '../agents/table.js';
 import { CAPTURE_HOLD_MS, sleepFor } from '../deadline.js';
@@ -51,7 +52,7 @@ import type { Consent } from './consent.js';
 import { CWD_WAIT_MAX_MS, findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
-import { parseStartReason, spawnWorker, startRights } from './spawn.js';
+import { EXTRA_WAKE_ENV, parseExtraWake, parseStartReason, spawnWorker, startRights } from './spawn.js';
 import type { SpawnFunction, StartReason } from './spawn.js';
 import { hookFileSync } from './sync-hook.js';
 import type { HookPathSync } from './sync-hook.js';
@@ -126,6 +127,7 @@ interface Context {
   readonly options: WorkerOptions;
   /** The settings that the worker reads, and the environment that it got, from which the next worker gets its own. */
   readonly env: NodeJS.ProcessEnv;
+  readonly settings: NodeJS.ProcessEnv;
   readonly input: NodeJS.ProcessEnv;
   readonly reason: StartReason;
   readonly agents: AgentRounds;
@@ -788,7 +790,8 @@ function mayTryEntries(context: Context): boolean {
 
 /** Put a stand-alone project of a person on the list, and add or repair our entries in other agents. */
 function reachOtherAgents(context: Context, home: string, table: AgentTable): void {
-  const { p, options, env, reason } = context;
+  const { p, options, env: programEnv, settings, reason } = context;
+  const env = { ...programEnv, ...settings };
   const rights = startRights(reason);
   // Each such worker makes sure of the row, so a stop between the two writes is repaired. A command can start a worker
   // after `uninstall`, and that one must not bring the project back. With no other agent on the machine there is no row.
@@ -798,7 +801,7 @@ function reachOtherAgents(context: Context, home: string, table: AgentTable): vo
     // An `uninstall` can run between the question and the write, and take the project off the list before this row.
     if (!isInstalled(p)) {
       const left = leaveMachine(p, {
-        env, source: { node: process.execPath, entry: options.entry }, onProgram: () => touchWorkerPid(p, options.pid),
+        env, programEnv, source: { node: process.execPath, entry: options.entry }, onProgram: () => touchWorkerPid(p, options.pid),
       });
       if (!left.ok) logCode(p, left.error.code);
       return;
@@ -806,7 +809,7 @@ function reachOtherAgents(context: Context, home: string, table: AgentTable): vo
   }
   if (!rights.changesSettings || options.entry === undefined) return;
   const done = setUpEntries(p, {
-    env, source: { node: process.execPath, entry: options.entry }, table, mayAdd: () => mayTryEntries(context),
+    env, programEnv, source: { node: process.execPath, entry: options.entry }, table, mayAdd: () => mayTryEntries(context),
     // A program can take its whole time limit, so the pid file is touched before each one.
     onProgram: () => touchWorkerPid(p, options.pid),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -831,12 +834,13 @@ function machineWork(context: Context): void {
   }
 }
 
-/** A worker that ends at its round limit with more to scan starts the next one, with its own reason. */
+/** A successor can finish the extra wake, but it shares the same limit of one. */
 function startNext(context: Context, host: AgentHost): void {
-  const { p, options } = context;
+  const { p, options, reason } = context;
   if (options.entry === undefined || !needsNextWorker(host, context.agents)) return;
   const started = spawnWorker(p, {
-    entry: options.entry, env: context.input, reason: context.reason,
+    entry: options.entry, env: context.input, reason: reason === 'watch' ? 'server' : reason,
+    extraWake: context.agents.extraWake,
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.table === undefined ? {} : { table: options.table }),
   });
@@ -932,14 +936,16 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
 const ENV_KEYS = [
   // PATH, TMPDIR and LANG are for the programs of other agents.
   'HOME', 'PATH', 'TMPDIR', 'LANG', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv,
-  NAMES.consentFileEnv, NAMES.startReasonEnv,
+  NAMES.consentFileEnv, NAMES.startReasonEnv, EXTRA_WAKE_ENV,
 ] as const;
 
 /**
- * Copy the settings that the worker reads, and the variables that move the sessions of the active agents. A bad value
- * of one of those arrives as an empty text and stays so.
+ * Copy the settings that the worker reads and the variables that move the sessions of the active agents.
+ * Keep empty values and invalid paths distinct.
  */
-function copyEnv(input: unknown, table: AgentTable): Result<NodeJS.ProcessEnv> {
+function copyEnv(input: unknown, table: AgentTable): Result<{
+  readonly env: NodeJS.ProcessEnv; readonly settings: NodeJS.ProcessEnv;
+}> {
   try {
     if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
     const copy: NodeJS.ProcessEnv = {};
@@ -948,7 +954,12 @@ function copyEnv(input: unknown, table: AgentTable): Result<NodeJS.ProcessEnv> {
       if (typeof value === 'string') copy[key] = value;
       else if (key === NAMES.consentFileEnv && value !== undefined) copy[key] = '';
     }
-    return ok(Object.freeze(copy));
+    const settings: NodeJS.ProcessEnv = {};
+    for (const name of settingsOnlyVariables(table)) {
+      const value: unknown = Reflect.get(input, name) ?? Reflect.get(input, settingEnvKey(name));
+      if (typeof value === 'string') settings[name] = value;
+    }
+    return ok({ env: Object.freeze(copy), settings: Object.freeze(settings) });
   } catch {
     return err('BAD_INPUT');
   }
@@ -966,7 +977,7 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const options: WorkerOptions = { ...given, indexer: given.indexer ?? createIndexer() };
   const copied = copyEnv(input, options.table ?? AGENT_TABLE);
   if (!copied.ok) return copied;
-  const env = copied.value;
+  const { env, settings } = copied.value;
   if (env[NAMES.internalEnv] !== '1') return err('NOT_ACTIVE');
   const claimed = env[NAMES.projectRootEnv];
   if (claimed === undefined || !isAbsolute(claimed)) return err('BAD_INPUT');
@@ -987,10 +998,12 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const tally = { done: 0, refused: 0, tombstoned: 0, invalid: 0, skippedSummaries: 0 };
   if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, ...tally });
 
+  const reason = parseStartReason(env[NAMES.startReasonEnv]);
+  const extraWake = parseExtraWake(env[EXTRA_WAKE_ENV]);
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
-    env, input, reason: parseStartReason(env[NAMES.startReasonEnv]), agents: newAgentRounds(),
+    env, settings, input, reason, agents: newAgentRounds(reason === 'watch' && extraWake === 'free' ? 'owed' : extraWake),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),

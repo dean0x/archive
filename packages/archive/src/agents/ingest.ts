@@ -16,7 +16,8 @@ import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import { createRunningSessions, isTaskKey } from '../redact/late-output.js';
 import type { RunningSessions } from '../redact/late-output.js';
 import {
-  LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+  LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, dropsResult, judgeAgentUse, openAgentCall, restoreOpenPairs,
+  snapshotOpenPairs,
 } from '../redact/secret-files.js';
 import type { OpenPairs } from '../redact/secret-files.js';
 import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
@@ -139,6 +140,12 @@ export interface IngestResult {
 
 type Stop = Exclude<IngestResult['outcome'], 'next-wake'>;
 
+/**
+ * What a session does with its imported rows: it stores them all, it leaves out those that its original holds, or it
+ * leaves out each one, because its original was forgotten.
+ */
+type ImportRule = 'all' | 'not-held' | 'none';
+
 interface Context {
   readonly p: ProjectRef;
   readonly source: FormSource;
@@ -146,11 +153,12 @@ interface Context {
   readonly sessionId: SessionId;
   readonly key: Buffer;
   readonly startedAt: string;
-  readonly copyOf: SessionId | null;
+  copyOf: SessionId | null;
+  /** True if the reader names no stored original and `copyOf` is the one of the side file. */
+  recalled: boolean;
   /** The session that started this one as a subagent. */
   readonly parent: SessionId | null;
-  /** True if the original holds the imported rows, or was forgotten: the copy does not store them. */
-  skipImported: boolean;
+  imports: ImportRule;
   readonly maxKeys: number;
   added: number;
   fromStart: boolean;
@@ -215,6 +223,10 @@ interface Run {
   readonly storedKeys: number;
   /** For each hash, the occurrence of the next row with no native id. */
   readonly occurrences: KeyTable;
+  /** The same for the keys that the rows have in the original. */
+  readonly originalOccurrences: KeyTable;
+  /** The stored keys of the original, once a row asked for them. */
+  originalKeys?: KeyTable;
   readonly open: OpenPairs;
   /** The sessions of commands that still run, with their verdicts. */
   readonly running: RunningSessions;
@@ -236,6 +248,8 @@ interface Run {
   readonly again: Counts;
   /** The seqs of the stored events that the rows of this read gave. */
   readonly matched: SeqSet;
+  /** True from the last chunk of a read that gave every row of the source. */
+  whole: boolean;
   pending: Pending;
   meta: SessionMeta | undefined;
   title: string | undefined;
@@ -436,9 +450,15 @@ function draftOf(
     case 'tool_call': {
       const callId = storedCallId(context, row.callId);
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
-      const verdict = judgeAgentUse(use, row.input, row.folder ?? context.source.session.folder);
+      const folder = row.folder ?? context.source.session.folder;
+      // A title that names a listed file is a hit of the call, as a text of its input is.
+      const title = row.titled === true ? judgeAgentUse(UNKNOWN_USE, row.tool, folder) : undefined;
+      const verdict = title?.hit === true
+        ? { hit: true, input: LISTED_FILE_DROP } : judgeAgentUse(use, row.input, folder);
       // The later output of a running command has the verdict of that command.
-      const closes = run.running.drops(row.tool, row.input, verdict.hit);
+      const judged = row.titled === true ? [row.tool, row.input] : row.input;
+      const named = dropsResult(verdict) || (title !== undefined && dropsResult(title));
+      const closes = run.running.drops(row.tool, judged, named) || row.withheld === true;
       openAgentCall(run.open, callId, closes);
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.
@@ -677,6 +697,65 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
   return ok(seqs);
 }
 
+/** The keys of the stored events of another session, none if the store does not have it. */
+function keysOfSession({ p, maxKeys }: Context, sessionId: SessionId): Result<KeyTable> {
+  const header = findHeader(p, sessionId);
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(createKeyTable()) : header;
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  const known = storedSourceKeys(p, paths.value, maxKeys, header.value.event_count);
+  if (!known.ok) return known;
+  return known.value === 'over' ? err('INPUT_TOO_LARGE') : ok(known.value.keys);
+}
+
+/** True if the stored original holds the row, by the key that the row has there. */
+function originalHolds(context: Context, run: Run, row: ContentRow, draft: Draft): Result<boolean> {
+  const { copyOf: sessionId, key } = context;
+  if (sessionId === null) return ok(false);
+  if (run.originalKeys === undefined) {
+    const keys = keysOfSession(context, sessionId);
+    if (!keys.ok) return keys;
+    run.originalKeys = keys.value;
+  }
+  const uid = keyOf({ key, sessionId }, { occurrences: run.originalOccurrences }, row, draft)?.uid;
+  return ok(uid !== undefined && run.originalKeys.get(uid) !== undefined);
+}
+
+/** A row of a copy, and whether the row stands only in the copy. */
+interface Compared {
+  readonly draft: Draft;
+  readonly onlyHere: boolean;
+}
+
+/**
+ * A row that the stored original holds is not only in the copy. A reader that lost its original can not say which rows
+ * are old: then a row that the original holds, and a row from before the copy began, is imported.
+ */
+function againstOriginal(context: Context, run: Run, row: ContentRow, draft: Draft): Result<Compared> {
+  const onlyHere = row.onlyHere === true;
+  // Only these two cases ask the original, so its events are read for no other session.
+  if (row.away === true || !(context.recalled || (onlyHere && context.imports === 'not-held'))) {
+    return ok({ draft, onlyHere });
+  }
+  const held = originalHolds(context, run, row, draft);
+  if (!held.ok) return held;
+  if (!context.recalled) return ok({ draft, onlyHere: !held.value });
+  const given = row.time === null ? undefined : normalizeTime(row.time.at);
+  const old = held.value || given === undefined || given < context.startedAt;
+  return ok({ draft: old ? { ...draft, imported: true } : draft, onlyHere: !held.value });
+}
+
+/**
+ * True for an imported row that a session takes as its own: its original does not hold it now, or it is stored here, so
+ * that the read gives it no mark as undone. Such a row is not listed as imported: else the next read stores each row.
+ */
+function isOwn(context: Context, run: Run, row: ContentRow, { draft, onlyHere }: Compared): boolean {
+  if (context.imports !== 'not-held' || !draft.imported) return false;
+  if (onlyHere) return true;
+  // The key of a row with a native id does not depend on the rows before it.
+  return (row.nativeId ?? '') !== '' && run.keys.get(keyOf(context, run, row, draft)?.uid ?? '') !== undefined;
+}
+
 /** Take one row into the batch. */
 async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result<void>> {
   if (run.rows.length >= MAX_ROWS) return err('INPUT_TOO_LARGE');
@@ -686,11 +765,14 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
   if (row.type === 'undone') run.rows.undo(row.from);
   else if (row.type === 'unknown') {
     const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
-    countUnknown(run, name, row.position, row.bytes);
+    if (row.away !== true) countUnknown(run, name, row.position, row.bytes);
   } else {
-    const draft = draftOf(context, run, row);
+    const compared = againstOriginal(context, run, row, draftOf(context, run, row));
+    if (!compared.ok) return compared;
+    const made = compared.value.draft;
+    const draft = isOwn(context, run, row, compared.value) ? { ...made, imported: false } : made;
     // A skipped row gets no key, so it does not count for the equal rows of the session itself.
-    if (!(draft.imported && context.skipImported)) {
+    if (row.away !== true && (!draft.imported || context.imports === 'all')) {
       const keys = keyOf(context, run, row, draft);
       if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
       else {
@@ -754,7 +836,14 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
     unknown: [...run.counts.unknown.values()], dropped: run.counts.dropped,
   };
-  return read === 'last' ? { ...facts, read, ...run.rows.marks(ref) } : { ...facts, read };
+  if (read !== 'last') return { ...facts, read };
+  const marks = run.rows.marks(ref);
+  return { ...facts, read, ...marks, undone: run.whole ? [...marks.undone, ...notGiven(run).map(ref)] : marks.undone };
+}
+
+/** The stored events that no row of this read gave. */
+function notGiven({ matched, stored }: Run): readonly number[] {
+  return Array.from({ length: stored.known.lastSeq }, (_, at) => at + 1).filter(seq => !matched.has(seq));
 }
 
 /** The offsets after the rows that are taken. One of the files holds the open calls of the session. */
@@ -924,6 +1013,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
   if (chunk.batchGoesOn === true && !chunk.done) return ok(undefined);
+  run.whole = chunk.done && chunk.whole === true;
   return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part', chunk.done);
 }
 
@@ -993,6 +1083,7 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
   const { keys, lastSeq } = stored.known;
   return {
     full, stored, keys, storedKeys: keys.size, occurrences: keys.countByHash(covered),
+    originalOccurrences: createKeyTable(),
     open: restoreOpenPairs(Object.fromEntries(calls)),
     running: createRunningSessions(context.source.session.agent, Object.fromEntries(pairs)),
     tools: createCallTools(context.key), rows: createSeenRows(context.key),
@@ -1000,7 +1091,7 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     lastTime: (full && !adds ? undefined : stored.header?.last_event_at) ?? context.startedAt,
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
-    counts, again: adds ? emptyCounts() : counts, matched: createSeqSet(lastSeq),
+    counts, again: adds ? emptyCounts() : counts, matched: createSeqSet(lastSeq), whole: false,
     pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
     nativeId: stored.side.state === 'known' ? stored.side.native_id : undefined, tested: undefined, heads: [],
     redacted: new Map(),
@@ -1029,7 +1120,7 @@ async function testedDigests(context: Context, run: Run, read: FormRead): Promis
     const chunk = read.next();
     if (!chunk.ok) return chunk;
     for (const row of chunk.value.rows) {
-      if (row.type !== 'prompt' || !isMessage(markOf(context, row), row.imported)) continue;
+      if (row.type !== 'prompt' || row.away === true || !isMessage(markOf(context, row), row.imported)) continue;
       const draft = draftOf(context, run, row);
       const made = await prepare(run.pending.redact, draft, run.redacted);
       if (!made.ok) return made;
@@ -1143,9 +1234,9 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions, sh
   const starter = parent === null ? undefined : sessionIdFor(session.way, session.agent, parent);
   return ok({
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
-    copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
+    copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null, recalled: false,
     parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
-    skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
+    imports: 'all', maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
     names: new Map(),
     share, wrote: false, conflicts: options.conflicts ?? 0, held: undefined,
   });
@@ -1176,28 +1267,61 @@ function refuse(context: Target): Result<Stop> {
   return written.ok ? ok('tombstoned') : written;
 }
 
-/** True if the store holds no imported row of this session, also if it has no session or no readable side file. */
-function holdsNoImported({ p, sessionId }: Context): Result<boolean> {
+/** The side file of a stored session, or undefined if the store has no session or no readable side file. */
+function storedSide({ p, sessionId }: Context): Result<SideFile | undefined> {
   const header = findHeader(p, sessionId);
-  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(true) : header;
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(undefined) : header;
   const paths = pathsForHeader(header.value);
   if (!paths.ok) return paths;
   const record = readSideFile(p, paths.value);
-  return record.ok ? ok(record.value.state !== 'known' || record.value.side.imported.length === 0) : record;
+  return record.ok ? ok(record.value.state === 'known' ? record.value.side : undefined) : record;
+}
+
+/** True if the store holds no imported row of this session, also if it has no session or no readable side file. */
+function holdsNoImported(context: Context): Result<boolean> {
+  const side = storedSide(context);
+  return side.ok ? ok((side.value?.imported.length ?? 0) === 0) : side;
 }
 
 /**
- * True if the imported rows of this session are not stored in it: its original holds them, or the original was
- * forgotten and the session is not let in. A copy that stored them before its original came keeps them, so that a read
- * from the start counts them as equal rows again. A session from `archive add` stores all its rows.
+ * A reader can lose the original of a copy: its agent deleted it, or it can not be read. Then it names none, or another
+ * copy, which can be one that the store does not know. Then the one that the side file of the session holds stays, and
+ * the rules for copies work with it. A session from `add` names none.
  */
-function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Result<boolean> {
+async function recallOriginal(context: Context, tombstones: readonly Tombstone[]): Promise<Result<void>> {
   const { p, copyOf, source } = context;
-  if (copyOf === null || source.session.way === 'add') return ok(false);
-  if (wasForgotten(tombstones, copyOf)) return isNotLetIn(context);
+  if (source.session.way === 'add') return ok(undefined);
+  if (copyOf !== null) {
+    if (wasForgotten(tombstones, copyOf)) return ok(undefined);
+    const header = findHeader(p, copyOf);
+    if (header.ok) return ok(undefined);
+    if (header.error.code !== 'NOT_FOUND') return header;
+  }
+  const side = storedSide(context);
+  if (!side.ok) return side;
+  const original = side.value?.copy_of ?? null;
+  if (original === null || original === copyOf || original === context.sessionId) return ok(undefined);
+  context.copyOf = original;
+  context.recalled = true;
+  return await context.options.beforeTests?.([original]) ?? ok(undefined);
+}
+
+/**
+ * Which imported rows this session does not store: those that its stored original holds, or each one if the original
+ * was forgotten and the session is not let in. A copy that stored them before its original came keeps storing them, so
+ * that a read from the start counts them as equal rows again. A session from `archive add` stores all its rows.
+ */
+function importRule(context: Context, tombstones: readonly Tombstone[]): Result<ImportRule> {
+  const { p, copyOf, source } = context;
+  if (copyOf === null || source.session.way === 'add') return ok('all');
+  if (wasForgotten(tombstones, copyOf)) {
+    const out = isNotLetIn(context);
+    return out.ok ? ok(out.value ? 'none' : 'all') : out;
+  }
   const header = findHeader(p, copyOf);
-  if (header.ok) return holdsNoImported(context);
-  return header.error.code === 'NOT_FOUND' ? ok(false) : header;
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok('all') : header;
+  const none = holdsNoImported(context);
+  return none.ok ? ok(none.value ? 'not-held' : 'all') : none;
 }
 
 async function ingest(
@@ -1222,9 +1346,11 @@ async function ingest(
     const stop = refuse(context);
     return stop.ok ? result(stop.value) : stop;
   }
-  const skip = originalHasThem(context, tombstones.value);
-  if (!skip.ok) return skip;
-  context.skipImported = skip.value;
+  const recalled = await recallOriginal(context, tombstones.value);
+  if (!recalled.ok) return recalled;
+  const rule = importRule(context, tombstones.value);
+  if (!rule.ok) return rule;
+  context.imports = rule.value;
 
   let forced = false;
   // The first read, the retries and one change to a read from the start.
@@ -1324,7 +1450,8 @@ export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise
     for (const row of chunk.value.rows) {
       if (row.type === 'undone' || row.type === 'unknown') continue;
       const draft = draftOf(context, run, row);
-      if (draft.imported && request.skipImported) continue;
+      // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
+      if (draft.imported && request.skipImported && (row.nativeId ?? '') === '') continue;
       // A row that the rule drops now can be stored with its whole text, under the key of its source value.
       const sourceValue = row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined;
       const forms = draft.hit ? [draft, { ...draft, input: sourceValue }] : [draft];

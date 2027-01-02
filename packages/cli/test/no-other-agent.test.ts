@@ -13,11 +13,12 @@ import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import type { AgentRow } from '../../archive/src/agents/table.js';
 
 // A person with no other agent on the machine, with a version that has more agents active.
 
-const OTHERS: readonly AgentRow['key'][] = ['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+const OTHERS: readonly AgentRow['key'][] = AGENT_TABLE.flatMap(row => row.active && row.key !== 'claude-code' ? [row.key] : []);
 /**
  * A payload of Claude Code, whose session file is in the config folder of the home of the hook process: a hook with
  * another path does nothing. No file is made.
@@ -112,7 +113,8 @@ it('adds no time to a hook', async () => {
 
 it('starts no program of an agent, in init and in each hook event', async () => {
   // The programs of the agents that are active here. Each records its call, also one from a worker.
-  const fakes = installFakeAgents(['codex', 'pi', 'kimi', 'qwen', 'gemini']);
+  const fakes = installFakeAgents(
+    ['codex', 'pi', 'kimi', 'qwen', 'gemini', 'opencode', 'goose', 'crush', 'cline', 'aider']);
   made.push(fakes.dir);
   const side = machine(OTHERS, true, fakes.dir);
   await side.run(['init']);

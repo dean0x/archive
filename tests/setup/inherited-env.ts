@@ -21,9 +21,10 @@ export const AGENT_PROGRAMS: Readonly<Record<string, string>> = {
 // The variables that the table or an entry names for an agent, also an agent that is not active. Those of Claude Code
 // start with a prefix above.
 export const AGENT_VARIABLES: readonly string[] = [
-  'CODEX_HOME', 'OPENCODE_DB', 'XDG_DATA_HOME', 'GOOSE_PATH_ROOT', 'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR',
-  'KIMI_CODE_HOME', 'QWEN_RUNTIME_DIR', 'QWEN_HOME', 'GEMINI_CLI_HOME', 'CRUSH_GLOBAL_DATA', 'CLINE_SESSION_DATA_DIR',
-  'CLINE_DATA_DIR', 'CLINE_DIR', 'COPILOT_HOME',
+  'CODEX_HOME', 'OPENCODE_DB', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME', 'GOOSE_PATH_ROOT', 'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR', 'KIMI_CODE_HOME',
+  'QWEN_RUNTIME_DIR', 'QWEN_HOME', 'GEMINI_CLI_HOME', 'CRUSH_GLOBAL_CONFIG', 'CRUSH_GLOBAL_DATA',
+  'CLINE_SESSION_DATA_DIR', 'CLINE_DATA_DIR', 'CLINE_DIR', 'COPILOT_HOME',
 ];
 
 export function isInheritedOverride(key: string): boolean {

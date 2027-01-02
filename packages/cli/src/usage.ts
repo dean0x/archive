@@ -11,7 +11,7 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   '',
   'Commands:',
   '  init                      Set up the archive in this project.',
-  '        [--curator <name>] [--curator-model <id>]',
+  '        [--curator <name>] [--curator-model <id>] [--add-entry goose]',
   '        [--stand-alone]',
   '  doctor                    Report the state of the install and the capture.',
   '  uninstall [--purge]       Remove the archive hooks.',
@@ -53,7 +53,7 @@ function commandHelp(forms: readonly string[], text: readonly string[]): readonl
 
 /** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
 const COMMAND_HELP = Object.freeze({
-  init: commandHelp(['init [--curator <name>] [--curator-model <id>]', 'init --stand-alone'], [
+  init: commandHelp(['init [--curator <name>] [--curator-model <id>] [--add-entry goose]', 'init --stand-alone'], [
     `Use the Git common folder for a new ${NAMES.gitStoreDir}/ store.`,
     `Keep an existing archive store in ${NAMES.dataDir}/. Without Git, use ${NAMES.dataDir}/.`,
     'Write hook entries in .claude/settings.local.json.',
@@ -64,7 +64,11 @@ const COMMAND_HELP = Object.freeze({
     'In a terminal, use --stand-alone to end managed mode. From then on the archive stores all sessions of',
     'this project, also earlier ones that your agents still keep, and also those from a time when storage was off.',
     'Register the MCP server and install curation.',
-    'In a project that is not managed, also add the server to each other agent on this machine.',
+    'In a project that is not managed, add the server to other agents that can use it.',
+    'Cline and Aider do not get the server or start the archive. Use archive recall search for their sessions.',
+    'The archive reads their sessions when Claude Code or another agent starts it in the project.',
+    'Goose writes its config.yaml new when it finds our entry. If that can lose a part of the file, there is no entry.',
+    'To add it anyway, make a copy of that file first, then use --add-entry goose.',
     'Run it again at any time. A second run changes nothing.',
   ]),
   doctor: commandHelp(['doctor'], ['Report the state of the install and the capture.']),

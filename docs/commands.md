@@ -22,7 +22,7 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 | Command | What it does |
 |---|---|
-| `archive init [--curator <name>] [--curator-model <id>]` | Sets up the archive in this project. A second run changes nothing. See [Init](#init) |
+| `archive init [--curator <name>] [--curator-model <id>] [--add-entry goose]` | Sets up the archive in this project. A second run changes nothing. See [Init](#init) |
 | `archive init --stand-alone` | Returns a managed project to stand-alone capture. See [Managed mode](privacy.md#managed-mode) |
 | `archive doctor` | Reports the state of the install and the capture |
 | `archive uninstall [--purge]` | Removes the archive hooks. `--purge` also removes the store. See [Uninstall](privacy.md#uninstall) |
@@ -45,11 +45,13 @@ If a reader closes the pipe early, as in `archive recall search --help | head`, 
 
 ## Init
 
-`--curator` and `--curator-model` can come in either order, each at most one time. `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
+`--curator`, `--curator-model` and `--add-entry` can come in any order, each at most one time. `--add-entry goose` adds our entry to Goose also if Goose can then lose a part of its settings: see [Our entry in Goose](opencode-goose.md#our-entry-in-goose). `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
 
-`init` also lets other agents join a stand-alone project: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. If one of them is on this machine, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it. If none of them is on this machine, `init` writes nothing outside the project for them. See [Leave out an agent](privacy.md#leave-out-an-agent).
+`init` also lets other agents join a stand-alone project: Codex, OpenCode, Goose, Pi, Kimi Code, Qwen Code, Gemini CLI, Crush, Cline and Aider. If one of them is on this machine, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. Cline and Aider get no entry. Aider alone does not put the project on the list. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it. If none of them is on this machine, `init` writes nothing outside the project for them. See [Leave out an agent](privacy.md#leave-out-an-agent).
 
-`init` does not read the sessions itself. A background worker reads them at the next hook of Claude Code in the project, also in a session that is open now, or when one of these agents starts.
+`init` does not read the sessions itself. A background worker reads them when a Claude Code hook or our hook or server in another agent starts it. Cline and Aider do not start the worker. To search their sessions, run `archive recall search` in the project folder.
+
+If the old version is still in another folder, `init` leaves its Claude Code MCP entry and says: `An MCP entry with the name of this tool exists and is not ours.` Run `archive uninstall` with the old version first. Then run `archive init` with the new version.
 
 ## Add a session
 
@@ -78,11 +80,11 @@ The archive can hold a session back, for example one that starts like a forgotte
 
 `archive doctor` reports `setup` as `ok` or the first setup error. While no program is set to write the lessons, a stand-alone project can have `setup` as `ok`, and `doctor` says which program the lessons will use.
 
-In a stand-alone project, the field `otherAgents` says for each other agent if it is on this machine and if this version reads it. For an agent that is read, it also gives the state of each entry and the counts of the last scan. With none of these agents on the machine, and no stored session or entry of one, it gives no entry states and no counts. For each of these agents that [`off`](privacy.md#leave-out-an-agent) names, a line says that it is off in this project. Lines after the report also name what waits for you: older sessions, held sessions, a file that cannot be read, and a project that is not on the list of this machine.
+In a stand-alone project, the field `otherAgents` says for each other agent if it is on this machine and if this version reads it. For an agent that is read, it also gives the state of each entry and the counts of the last scan. If a scan cannot list all sessions of an agent, for example because a folder cannot be read, that agent has no counts until the next good scan. The stored sessions stay, and the error log holds the code. For an agent that keeps its sessions in the project, `refused` is the number of places that the archive does not read. Lines after the report say where they are and why, at most 10 for each agent. With none of these agents on the machine, and no stored session or entry of one, it gives no entry states and no counts. For each of these agents that [`off`](privacy.md#leave-out-an-agent) names, a line says that it is off in this project. Lines after the report also name what waits for you: older sessions, held sessions, a file that cannot be read, and a project that is not on the list of this machine.
 
 After an interrupted write of version 0.3.0 or older, two sessions can share a number in the store. `doctor` names these sessions. No text is lost, and the next stored prompt repairs it.
 
-A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store was busy, or the write needs more than 2 seconds. The next capture tries it again.
+A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store or a file of its agent was busy, or the write needs more than 2 seconds. The next capture tries it again.
 
 `doctor` reports the last curator call result in `curator`. `lastAnswer` explains why the curator refused the last answer or left out notes. It is `null` if there is nothing to report. `answerForm` is `text` for Claude Code, or `null` if its version is unknown.
 
@@ -110,12 +112,32 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 
 ## Upgrade notes
 
+### From 0.4.x to 0.5.0
+
+- This version also reads OpenCode, Goose, Cline, Crush and Aider. To leave one of them out, change `agents.json` before you update. See [Leave out an agent](privacy.md#leave-out-an-agent).
+- The install of the package changes nothing. The five agents join at the next Claude Code hook in the project or when you run `archive init`. A command that starts the capture worker, such as `archive add --held`, can also add them. Our server or start hook in another agent does not add them.
+- On the first update without `archive init`, the archive takes only sessions that start after these five agents join. Run `archive init` to add older sessions in the background too.
+- With OpenCode or Crush on your machine, the change also writes to the settings of that agent. In a project that used the archive with other agents before, a start of our server in one of them can write these entries too. Goose gets its entry only from `archive init`.
+- The notes and their store do not change.
+
+### Go back to 0.4.0
+
+1. Run `archive uninstall` of 0.5.0 in each project that uses the archive.
+2. Run `npm i -g @dean0x/archive@0.4.0`.
+3. Run `archive init` in each project.
+
+Your stored sessions and notes stay. Version 0.4.0 finds the stored sessions of OpenCode, Goose, Cline, Crush and Aider, but it stores no new session of them. Its curator can still send their stored text to Anthropic. To prevent this for an agent, keep its name in the field `off` of `agents.json`: version 0.4.0 reads that field.
+
+If you skip step 1, our entries stay in OpenCode, Crush and Goose. Their server then starts and offers no search, and `archive uninstall` of 0.4.0 does not remove the entries.
+
+Your 0.5.0 choices stay in `agents.json`. If you ran `archive init` with 0.5.0 before, a second update to 0.5.0 can also add sessions from the time on 0.4.0.
+
 ### From 0.3.x to 0.4.0
 
 - Update DevFlow and the `archive` command together on each machine that uses both.
 - `archive curation status`, `list`, `show`, and `archive doctor` read both store formats. They do not upgrade the store.
 - Session start and `archive notes` read notes from the index and do not upgrade the store.
-- The first run that can write the curation store changes it to format 2. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
+- The first run that can write the notes store changes it to format 2. On this store, version 0.3.1 says: `UNTRUSTED_FILE: A project file or folder did not pass its checks.` The store has the new format. This message does not mean a file is damaged. Use version 0.4.0 or later. There is no way back to 0.3 with that store.
 - If a write needs an upgrade in a DevFlow-managed project, a stand-alone command gives `UPGRADE_MANAGED`. Use `devflow archive …` for that write.
 - To end managed mode, use `archive init --stand-alone`. This command can upgrade the store only after it saves the stand-alone mode.
 - If a lock or a running curator blocks the update, the worker or a later curation command can try again. Read commands can still show the old notes while the update waits.

@@ -103,7 +103,7 @@ it.each([
   ['the main help', ['--help'], '[--curator <name>]'],
   ['the help of mcp', ['mcp', '--help'], 'Your agent runs this command.'],
   ['the help of mcp', ['mcp', '--help'], `${CLI_COMMAND_NAME} mcp --agent <name>`],
-  ['the help of init', ['init', '--help'], 'each other agent on this machine'],
+  ['the help of init', ['init', '--help'], 'add the server to other agents that can use it'],
   ['the help of init', ['init', '--help'], 'your agents still keep'],
   ['the help of uninstall', ['uninstall', '--help'], 'our entries from other agents'],
   ['the help of forget', ['forget', '--help'], 'the id that another agent gave'],

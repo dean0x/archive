@@ -1,7 +1,9 @@
 import { basename, dirname } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
+import { jsonText } from '../json-text.js';
 import type { SourceLine } from '../parser/source-reader.js';
+import { LISTED_FILE_DROP } from '../redact/secret-files.js';
 import type { FormRow, FormSession, FormSource } from './form.js';
 import {
   baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutBlock, withoutListedFiles,
@@ -201,12 +203,13 @@ function toolRows(line: Line, record: Fields, parts: readonly (Fields | undefine
     const callId = textOf(response['id']) ?? callOf;
     const own = `${line.uuid}:${at}`;
     const value = fieldsOf(response['response']);
-    const said = [value?.['output'], value?.['error']].find(one => typeof one === 'string') ?? JSON.stringify(value ?? {});
+    const said = [value?.['output'], value?.['error']].find(one => typeof one === 'string') ?? jsonText(value ?? {});
     const text = beside.flatMap(part => textOf(part['text']) ?? []).join('');
     const data = beside.flatMap(part => part['inlineData'] ?? []);
     const pictures = data.filter(isImage).length;
     return [
-      ...resultRows(line, callId, `${said as string}${text}`, own),
+      // A response that can not be written gives the marker for the whole result, never a part of it.
+      ...resultRows(line, callId, said === undefined ? LISTED_FILE_DROP : `${said as string}${text}`, own),
       ...mediaRows(line, own, pictures, data.length - pictures),
     ];
   });

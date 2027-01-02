@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseAgentKey } from '@internal/contract';
@@ -5,6 +6,7 @@ import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } fro
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { DEEP, withDeep } from '../../../tests/helpers/deep-value.js';
 import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
 import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
@@ -25,7 +27,7 @@ import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readSource } from '../src/store/sources.js';
-import { readState } from '../src/store/state.js';
+import { readState, writeState } from '../src/store/state.js';
 
 const PI = unwrap(parseAgentKey('pi'));
 const SESSION = '01a2c724-fff5-76a5-818f-435de9b375b6';
@@ -675,5 +677,42 @@ describe('a call and its result in two slices', () => {
     const file = write([header(), ...splitSteps(between).map(row)]);
 
     expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
+  });
+});
+
+describe('a tool call that nests very deep', () => {
+  const deepCall = (id: string, parent: string, name: string, args: Raw): Raw[] => [
+    assistant(`${id}a`, parent, [toolCall(id, name, { ...args, extra: DEEP })]),
+    result(`${id}r`, `${id}a`, id, [say(`Invented result of ${name}.`)]),
+  ];
+  const session = (...calls: Raw[]): string =>
+    text([header(), user('a1', null, 'Invented prompt before.'), ...calls, user('a9', 'a1', 'Invented prompt after.')]);
+
+  it.each([
+    ['bash', { command: 'ls src' }, ['{"paths":[],"commands":["ls src"]}', LISTED_FILE_DROP]],
+    ['read', { path: 'notes.md' }, [LISTED_FILE_DROP]],
+    ['mystery', {}, [LISTED_FILE_DROP, LISTED_FILE_DROP]],
+  ])('drops a deep %s call and its result, and stores each other text', async (name, args, kept) => {
+    await ingest(write(withDeep(session(...deepCall('c1', 'a1', name, args)))));
+
+    expect(texts()).toEqual(['Invented prompt before.', ...kept, 'Invented prompt after.']);
+  });
+
+  // The digest of the stored events, byte for byte, as a reader gave them before a value could be too deep to write.
+  it.each([
+    [20, '63c9c121732f2b1390ff0b44f9c08e2439d5ec45671171154a8753e0243bd8a8'],
+    [40, '0b7c2a817cb2d96854eafc5edf6bfe9e0d14c6bc6314bac7f139c0ca67a64285'],
+    [300, 'e6c5942710733162631e7a4d98b5cd066f5ea2aea806e40ae2d71afafdc41056'],
+    [3_000, 'e6c5942710733162631e7a4d98b5cd066f5ea2aea806e40ae2d71afafdc41056'],
+  ])('stores calls of %i levels as before', async (levels, digest) => {
+    unwrap(writeState(p, { ...unwrap(readState(p)), hmac_key: 'a'.repeat(64) }));
+    const calls = [
+      ...deepCall('c1', 'a1', 'bash', { command: 'ls src' }), ...deepCall('c2', 'c1r', 'read', { path: 'notes.md' }),
+      ...deepCall('c3', 'c2r', 'mystery', {}),
+    ];
+
+    await ingest(write(withDeep(session(...calls), levels)));
+
+    expect(createHash('sha256').update(eventsFileText(p, idOf())).digest('hex')).toBe(digest);
   });
 });

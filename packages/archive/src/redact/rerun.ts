@@ -38,7 +38,7 @@ import type { LateOutput, RunningSessions } from './late-output.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner, runnerPool } from './runner.js';
 import type { RedactedText, Runners, ThreadRunner } from './runner.js';
-import { LISTED_FILE_DROP, judgeStoredAgentUse, judgeStoredToolUse } from './secret-files.js';
+import { LISTED_FILE_DROP, REPEATS_CALL_IDS, dropsResult, judgeStoredAgentUse, judgeStoredToolUse } from './secret-files.js';
 
 /** Events or feedback lines that are read, redacted and written in one step. */
 export const RERUN_PAGE = 500;
@@ -337,7 +337,7 @@ function judgeStored({ calls, tasks, dropped: hits }: StoredRule, event: Archive
   const key = `${event.agent}:${event.tool_use_id}`;
   if (event.kind === 'tool_use' && event.tool !== null) {
     const verdict = judgeStoredToolUse(event.tool, event.text);
-    const hit = verdict.hit || late.isDropped(event.tool, event.text) || calls.get(key) === true;
+    const hit = dropsResult(verdict) || late.isDropped(event.tool, event.text) || calls.get(key) === true;
     calls.set(key, hit);
     if (hit) hits.add(event.tool_use_id);
     return verdict.hit ? { ...event, text: JSON.stringify(verdict.input) } : event;
@@ -457,17 +457,17 @@ interface Judged {
 interface AgentRule {
   readonly useOf: (tool: string, input: unknown) => ToolUse;
   readonly running: RunningSessions;
+  readonly repeatsCallIds: boolean;
   /** The calls and the running sessions whose output goes, by their key in `open_tool_pairs`. */
   readonly hits: Set<string>;
 }
 
 /**
- * Apply the rule for secret files to a stored event of another agent. The verdict on a call that the source gives
- * counts, because the source has the whole input. A hit on a call id drops each copy of its output, and each later
- * output of a command that it left running.
+ * Apply the rule for secret files to a stored event. Use the verdict from the source when it has the whole input.
+ * For agents that reuse call ids, a clean call ends the hit. A cut call with no verdict does not end it.
  */
 function judgeAgentStored(
-  { useOf, running, hits }: AgentRule, event: ArchiveEvent, row: ReplayedRow | undefined,
+  { useOf, running, repeatsCallIds, hits }: AgentRule, event: ArchiveEvent, row: ReplayedRow | undefined,
 ): Judged {
   const id = event.tool_use_id;
   const fresh = row === undefined || row.split ? undefined : row.fresh;
@@ -484,11 +484,15 @@ function judgeAgentStored(
   if (event.kind !== 'tool_use' || tool === null) return kept;
   if (row !== undefined) {
     running.drops(tool, event.text, row.hit);
+    if (repeatsCallIds && !row.hit && id !== null) hits.delete(id);
     return kept;
   }
   const verdict = judgeStoredAgentUse(input => useOf(tool, input), event.text);
-  const closes = running.drops(tool, event.text, verdict.hit);
-  if (closes && id !== null) hits.add(id);
+  const closes = running.drops(tool, event.text, dropsResult(verdict));
+  if (id !== null) {
+    if (closes) hits.add(id);
+    else if (repeatsCallIds && !event.truncated) hits.delete(id);
+  }
   if (!verdict.hit) return { event, fresh: undefined, cut: !closes && event.truncated };
   const text = typeof verdict.input === 'string' ? verdict.input : JSON.stringify(verdict.input);
   return { event: { ...event, text }, fresh: undefined, cut: false };
@@ -544,7 +548,8 @@ async function agentPass(context: Context, sessionId: SessionId, paths: SessionP
   const redact = redactorOfPool(context.runners);
   const hits = new Set(replayed?.dropped);
   // With no known agent, the rule for the later output of a command holds too.
-  const rule: AgentRule = { useOf, hits, running: createRunningSessions(side?.agent ?? 'codex', {}) };
+  const agent = side?.agent ?? 'codex';
+  const rule: AgentRule = { useOf, hits, running: createRunningSessions(agent, {}), repeatsCallIds: REPEATS_CALL_IDS.has(agent) };
   let cut = 0;
   let held: Held | undefined;
   const release = async (): Promise<Result<string>> => {

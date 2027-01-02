@@ -82,8 +82,10 @@ export interface Scratch {
   /** Starts a child with a hard time limit. */
   readonly start: (file: string, args: readonly string[], options: RunOptions) => Running;
   readonly run: (file: string, args: readonly string[], options: RunOptions) => Promise<Exit>;
-  /** `pid elapsed command` of each process whose program lies below the root. */
-  readonly leftPrograms: () => string[];
+  /** `pid elapsed command` of each process whose program lies below the root, or below the given folder. macOS only: `ps` of Linux gives no path. */
+  readonly leftPrograms: (below?: string) => string[];
+  /** Kills each process that `leftPrograms` gives. */
+  readonly stopPrograms: (below?: string) => void;
   /** Kills each child that still runs. */
   readonly close: () => void;
 }
@@ -197,24 +199,28 @@ export function createScratch(label: string): Scratch {
     return installed;
   };
 
-  const leftPrograms = (): string[] => {
+  const leftPrograms = (below: string = root): string[] => {
     const listed = spawnSync('/bin/ps', ['-axo', 'pid=,etime=,comm='], { encoding: 'utf8', timeout: 10_000 });
     if (listed.status !== 0) throw new Error('ps gave no list');
-    return listed.stdout.split('\n').filter(line => line.includes(root + sep));
+    return listed.stdout.split('\n').filter(line => line.includes(below + sep));
+  };
+
+  const stopPrograms = (below?: string): void => {
+    for (const line of leftPrograms(below)) {
+      try {
+        process.kill(Number.parseInt(line, 10), 'SIGKILL');
+      } catch {
+        // The process ended already.
+      }
+    }
   };
 
   return {
-    root, home, work, folder, env, install, start, run, leftPrograms,
+    root, home, work, folder, env, install, start, run, leftPrograms, stopPrograms,
     close: () => {
       for (const entry of running) entry.kill();
       // A program can start a service that leaves its group. Its program file lies below the root, so it is ours.
-      for (const line of leftPrograms()) {
-        try {
-          process.kill(Number.parseInt(line, 10), 'SIGKILL');
-        } catch {
-          // The process ended already.
-        }
-      }
+      stopPrograms();
       if (keep === undefined || keep === '') rmSync(base, { recursive: true, force: true });
     },
   };

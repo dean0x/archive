@@ -1,12 +1,12 @@
 ---
 type: Feature Knowledge
 title: "Sessions of other agents (form, ingest, side file, readers)"
-description: "Use when changing a reader (Codex, Pi, Kimi Code, Qwen Code, Gemini CLI), the scan, ingest, side file, tool rule or held sessions. Keywords: agent, reader, ingest, scan, archive add, side file, event key."
+description: "Use when changing a reader, the scan, ingest, side file, tool rule or held sessions. Keywords: agent, reader, ingest, scan, archive add, side file, event key."
 tags: [architecture]
 feature: "agent-sessions"
 directories: ["packages/archive/src/agents", "packages/archive/src/store", "packages/archive/src/redact", "packages/archive/src/mcp", "packages/archive/src/install", "packages/archive/test", "tests/helpers"]
 created: 2026-12-29
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 
 # Sessions of other agents
@@ -43,7 +43,7 @@ updated: 2026-12-31
 ## Overview
 The archive stores sessions of agents other than Claude Code. A **reader** (or `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
 
-`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: Claude Code, Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. The other rows are `active: false`. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
+`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: each row except Copilot CLI. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
 
 ## System Context: from a row to the store
 Paths are under `packages/archive/src`.
@@ -95,17 +95,17 @@ A reader gives `FormSession.parent`, the native id of the direct parent (Codex: 
 
 ## Component Interactions: writing a reader
 
-A reader gives a `FormSource`. `agents/codex.ts` is the first model; `AGENT_READERS` (`agents/readers.ts`) lists, reads the head and makes the source for each agent. `agents/rows.ts` owns the row builders.
+A reader gives a `FormSource`. `AGENT_READERS` (`agents/readers.ts`) lists, reads the head and makes the source for each agent; Crush and Aider take files per project (`projectPlaces`). `agents/rows.ts` owns the row builders.
 
-- **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`. Content rows carry `imported`.
+- **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`.
 - **Ids**: `nativeId` or null (equal rows are then counted). `callId` only joins a call and its result, and two calls can have one id, so each reader chooses the row id. Two rows of one type from one source row need their own `part`.
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
-- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
-- **Memory**: the ingest keeps little for each event, so that a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
+- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time; with `whole`, stored events with no row get `undone`. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
+- **Memory**: a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
-- **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code` and `qwen-code` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
+- **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code`, `qwen-code`, `goose`, `opencode`, `crush` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
 - **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
 
 For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a session of many files, use `openFiles` and `fileChunks` (`agents/files.ts`: Codex, Kimi Code). For a file that holds a tree of entries, use `openTree` and `firstLine` (`agents/tree.ts`: Pi, Qwen Code). `openTree` and Gemini CLI call `fileChunks` with the one file `main`. For a database, take only finished records.
@@ -116,7 +116,7 @@ For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete line
 A table lists only tools seen in session files or documented; anything else, or unreadable arguments, is class `unknown`, and every text in the input is tested. Each new agent adds its rows and versions its table. Tools with a namespace are stored as `<namespace>.<name>`, so another tool's table never reads them.
 
 ### Later output of a running command (`redact/late-output.ts`)
-The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps such sessions for `codex` only. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, `read_background_output` of Gemini CLI and `TaskOutput` of Kimi Code. A Codex `exec` script with `load(` or `write_stdin` in its text is dropped too. `SAVED_OUTPUT` names, for Pi, Kimi Code, Qwen Code and Gemini CLI, the files and folders in which the agent saves output: a call that names one in any text of its input has its result dropped. It also names the session files that a program can tell its model to read (Kimi Code, Qwen Code, Gemini CLI). Readers also drop later output that stands in a text, with `withoutBlock` (`agents/rows.ts`, cut to the last end mark): Qwen Code `<result>` and `<output-tail>` in a task notification that no person wrote, Gemini CLI `<background_output>`, Kimi Code `<output-preview>` in a message of origin `task`, and all after `foreground_output:` (no end mark) in the notice of origin variant `shell_command_backgrounded`. **Each new reader must name its tools that bring later output and its files of saved output, or have their results dropped.**
+A command's verdict also covers its later output. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps sessions for `codex` only; for Goose and OpenCode, a dropped script drops later ones. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, `read_background_output` of Gemini CLI, `TaskOutput` of Kimi Code, and the subagent and other-session tools of Goose, OpenCode and Crush. `SCRIPTS` drops a Codex `exec` script with `load(` or `write_stdin`, and a Goose or OpenCode script that names a subagent, other sessions or an unclear tool. `PRINTS_SESSIONS` drops their session commands. `SAVED_OUTPUT` names, for each reader but Codex, the files of saved output and of sessions: naming one in any input text drops the result. Readers also drop later output in a text, with `withoutBlock` (`agents/rows.ts`, cut to the last end mark): Qwen Code `<result>` and `<output-tail>` in a task notification that no person wrote, Gemini CLI `<background_output>`, Kimi Code `<output-preview>` in a message of origin `task`, and all after `foreground_output:` (no end mark) in the notice of origin variant `shell_command_backgrounded`. **Each new reader names its later-output tools and saved files, or drops their results.**
 
 ### The reader version and the second write
 The side file is written before events and offsets. When offsets exist and the reader version differs, batches keep the **old** version and, after the `last` batch, `writeReader` stores the new one in a second write with no events (`readerIsLate`). A stop before it repeats the read from the start. A different version, a lost side file or a sub-agent file stored under a hashed name forces a read from the start (`needsAllRows`). Such a read re-states marks of stored rows, but a stored event never changes kind.
@@ -132,7 +132,7 @@ One thread is one session: the first file plus one per revert. `history_mode` pi
 Use it as: `readCodexThread(path, key)` (first row only), test `cwd`, then `codexSource({files, key})` with every file of the thread. Threads live in `sessions/` and `archived_sessions/`. Raise `CODEX_READER` when the rows change. Row id of a call and its result: `call_id`.
 
 ### The readers of Pi, Kimi Code, Qwen Code and Gemini CLI
-No prompt of these four is `typed`: a prompt of a person is `later`, others are `no`. **Run** is what a probe of the real program showed; **Source** comes only from its public source.
+No prompt of these four is `typed`: a prompt of a person is `later`, others are `no`. **Run**: a probe of the real program showed it. **Source**: only its public source.
 
 **Pi** (`agents/pi.ts`)
 - Place: `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl`. `PI_CODING_AGENT_SESSION_DIR` names the session folder; else `PI_CODING_AGENT_DIR` moves the agent folder. A moved `sessionDir` in settings or `--session-dir` is not followed.
@@ -177,7 +177,9 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 
 **OpenCode 1.19.6, OBSERVED**: `$XDG_DATA_HOME/opencode/opencode.db`, tables `session`, `message`, `part`; a sub-agent session has `parent_id`. Call and result are one `tool` part with `state.input` and `state.output`. Mid-stream a part is `pending` with empty content, or a text part has no `time.end`.
 
-**Cline 3.0.77, OBSERVED**: `~/.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`. Prompt text is wrapped in `<user_input mode="..">`; an attached file is a `file` block (give it as a `file` call and its result); `tool_result` sits in a message of role `user`. A message is written only when complete.
+**Cline 3.0.77, OBSERVED** (`agents/cline.ts`): `.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`, written in place (`agents/document.ts`, `inPlace`: no read between full scans, a stored one stays counted). `<user_input>` text is at most `claimed`. A `file` block gives only its path. An undo copies a session with no mark.
+
+**Aider** (`agents/aider*.ts`): one Markdown history per work folder; a session has a `signal`, as in a database. A file that Git tracks is not read.
 
 ## Constraints
 
@@ -191,18 +193,18 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 | Folder depth of a listing (`LIST_LIMITS.depth`; Kimi Code is the deepest) | deeper files are not listed (`limited`) |
 
 ### Probes
-They install one pinned program version from the package registry into a scratch folder and use a local fake model server. They are not in the normal suite.
+They use a local fake model server, outside the normal suite. `opencode-goose` and `cline-crush-aider` take their programs from `ARCHIVE_PROOF_DIR`; others install a pinned version.
 
 ```
 # run `npm run build` first for the server probes
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/test/probe/<name>.probe.ts
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test/probe/<name>-server.probe.ts
-# <name>: codex, pi-kimi, qwen-gemini
+# <name>: codex, pi-kimi, qwen-gemini, opencode-goose, cline-crush-aider
 ```
 
-**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
+**Which rows are active**: `packages/archive/test/probe/results.json` has one entry per agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it. Never edit it by hand. A row is active only with each check passed at its `proof` version (`agent-decision.test.ts`); `wake`, `wayOut` can be not applicable (no entry, no hook). A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all ten files on one day, one by one, with no `-t`: a test not run is a `fail`.
 
-`ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. A folder can be used again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
+`ARCHIVE_PROOF_DIR=<folder>` keeps the run, its session files and programs. A folder works again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 
 **Not observed for 0.180.0**: `.zst` files, a terminal session (`source: "cli"`), import marks, `forked_from_id` and turn ids of a fork, `wait` and agent result tools, an undo row (`thread_rolled_back` would give `unknown`).
 
@@ -214,18 +216,18 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - **Tracked files**: Git is asked in the folder of the file, so a repository inside the project answers for its own files.
 - **Worker** (`capture/agent-rounds.ts`): Claude Code goes first, also during the wait of up to 60 seconds. `agents/wake.ts` holds the flag for an early look.
 - **`archive add`** (`agents/public-form.ts`, `agents/add.ts`): refusals are data, not errors. Its consent reads the mode and the `off` list before each batch. It refuses a missing folder by the same rule as the scan.
-- **Inserts** (`install/text-insert.ts`): only add bytes. A change of identity, mode or bytes before the rename gives `changed`. `exists` says only if the value is equal, never its text.
+- **Inserts** (`install/text-insert.ts`): only add bytes; the syntax `jsonc` keeps each comment. A change of identity, mode or bytes before the rename gives `changed`.
 
 ## Entries in other agents and their server
-- **Entries** (`install/agent-entries.ts`): `setUpEntries` adds, `leaveMachine` removes what is still exactly ours, `entryNotes` and `offNotes` give the lines of `doctor`. A worker with the right reason calls it, never a tool call. A worker lists a project only if its install record is there.
-- **Who writes an entry**: Codex changes its own file (`codex mcp add`). For each other agent we insert the entry in its JSON file, under the lock of the machine file from the read of the rows to the write of the row. That lock is not reentrant: use `Run.setRow` inside it. Only Codex needs `carried` (`CODEX_HOME`), because it gives its servers few variables.
-- **Limit of the start hook**: `timeout` 5000 for both agents. Gemini CLI reads milliseconds; Qwen Code reads a number from 1000 as milliseconds. The hook writes its text before it starts the worker.
-- **`off` means off**: no entry from this project, no stored sessions, no lessons from sessions that are stored already, and the server gives nothing. `mayUse` in `agents/decision-read.ts` is the one owner of this rule: a damaged file and a managed project count as `off`.
-- **Server** (`mcp --agent <key>`, `mcp/agent.ts`): the project comes only from the process folder. In each case that it may not serve it is quiet: handshake, no tools, no text, exit 0. Each call checks again.
-- **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. No root of this project makes the server quiet for good, also in a late answer. No answer or an error serves.
-- **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds, so the last turn of a run can reach the store that much later.
-- **Lessons**: by exactly one way, `wayOut` of the row. `null` counts as `first-search`. Codex, Pi and Kimi Code use `first-search`; Qwen Code and Gemini CLI use `start-hook`.
-- **Entry files**: Pi and Kimi Code `mcp.json`, Qwen Code and Gemini CLI `settings.json` with the server and the start hook. `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME` and `QWEN_HOME` move the folder. `GEMINI_CLI_HOME` (`Way.homeVariable`) moves it to `<value>/.gemini`. A settings file with comments gets no entry (`no-way`) and is not changed.
+- **Entries** (`install/agent-entries.ts`): `setUpEntries` adds, `leaveMachine` removes what is still exactly ours, `entryNotes` and `offNotes` give `doctor` lines. A worker with the right reason calls it, never a tool call, and lists only a project with an install record.
+- **Who writes an entry**: Codex changes its own file (`codex mcp add`). Else we write the JSON (Goose: our own file) under the lock of the machine file, from the read of the rows to the write of the row. That lock is not reentrant: use `Run.setRow` inside it. Only Codex needs `carried` (`CODEX_HOME`, see Codex below).
+- **Limit of the start hook**: `timeout` 5000 for both agents. Gemini CLI reads milliseconds; Qwen Code reads 1000 or more as milliseconds. The hook writes its text before it starts the worker.
+- **`off` means off**: no entry from this project, no stored sessions, no lessons from stored ones, no server data. `mayUse` (`agents/decision-read.ts`) owns this rule: a damaged file and a managed project count as `off`.
+- **Server** (`mcp --agent <key>`, `mcp/agent.ts`): the project comes only from the process folder. Where it may not serve it is quiet: handshake, no tools, no text, exit 0. Each call checks again.
+- **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. A list with no root of this project makes the server quiet for good, also late. No answer, an error or an empty list serves.
+- **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds: the last turn of a run can be stored that much later.
+- **Lessons**: one way only, `wayOut` of the row. `null` counts as `first-search`. Codex, Pi and Kimi Code use `first-search`; Qwen Code and Gemini CLI use `start-hook`.
+- **Entry files**: Pi and Kimi Code `mcp.json`, Qwen Code and Gemini CLI `settings.json` (server, hook). `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME`, `GEMINI_CLI_HOME` (`<value>/.gemini`) move the folder. A comment gives `no-way`. OpenCode `mcp.archive` (`jsonc`); Goose its own file (`own-file.ts`, new only by `init`, `goose-settings.ts`); Crush `crush.json`, not with a `crushrc` that adds `archive` or is unreadable (`crush-script.ts`).
 - **Seen with Pi and Kimi Code**: neither sends the model the whole server instructions, so lessons come with a search. Pi reaches the tools through its `codemode` tool, and `pi -p` does not wait for the server: a short run is stored at a later run in the project. A worker keeps the variables of its start.
 - **Seen with Gemini CLI**: print and terminal runs run the start hook, the ACP mode does not. A print run offers the model no MCP tool (Qwen Code does). It asks to trust a new folder; a print run in an untrusted folder ends with exit code 55.
 - **Seen with Codex 0.180.0**: at the start the model sees about 250 characters of the first line of `instructions`; the whole text comes with the result of its tool search. So the first line asks for a search, and the lessons come with the first `search` reply. Codex starts one server for each thread in the folder of the thread, declares no roots, and gives the server only HOME, LANG, PATH and TMPDIR, so not `CODEX_HOME`.
@@ -261,11 +263,10 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/form.ts` - the reader interface
 - `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
 - `packages/archive/src/agents/identity.ts` - ids, keys, digests
-- `packages/archive/src/agents/read-state.ts`, `store/key-table.ts` - what a read keeps in memory
-- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - the readers and their shared parts
+- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `opencode*.ts`, `crush*.ts`, `cline.ts`, `aider*.ts`, `project-git.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - readers, shared parts
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
-- `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts` - the list of projects and the inserts
+- `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts`, `install/own-file.ts` - the list of projects and the inserts
 - `packages/archive/src/install/agent-entries.ts`, `mcp/agent.ts`, `mcp/roots.ts`, `mcp/work.ts`, `packages/cli/src/commands/mcp.ts` - the entries and the server for other agents
 - `packages/cli/src/hook.ts`, `packages/archive/src/hook-source.ts`, `hook-misses.ts`, `agents/start-hook.ts`, `agents/served.ts` - which agent a hook serves
 - `packages/archive/src/agents/origin.ts`, `agents/decision-read.ts`, `public-guards.ts` - origin, `mayUse`, `projectFolders`

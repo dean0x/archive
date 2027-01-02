@@ -86,6 +86,7 @@ const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded
 
 export const install: Lifecycle['install'] = (p, env) => step(lifecycle => lifecycle.install(p, env));
 export const checkUpgrade: Lifecycle['checkUpgrade'] = (p, env) => step(lifecycle => lifecycle.checkUpgrade(p, env));
+export const notesStoreVersion: Lifecycle['notesStoreVersion'] = p => loaded?.notesStoreVersion(p);
 /** The line of `init` while no runner is set. A call before the load gives none. */
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
 /** The line of `init` about the runner that is set. A call before the load gives none. */

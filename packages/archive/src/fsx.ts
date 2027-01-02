@@ -43,12 +43,15 @@ function errorCode(cause: unknown): unknown {
   return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
 }
 
+/** True for an absolute path with no control character. No other path is looked at. */
+export const isPlainPath = (path: string): boolean => isAbsolute(path) && !INVALID_PATH.test(path);
+
 /**
  * The status of a path, never through a link. While a rename puts a new file over an old one, the path can still give
  * the old file, with a link count of 0. Only then it looks again, a few times. The caller judges what the last look gave.
  */
 export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigint: true })): Result<BigIntStats | undefined> {
-  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  if (!isPlainPath(path)) return err('UNTRUSTED_FILE');
   try {
     let found = stat(path);
     for (let again = 0; again < LOOKS_AGAIN && found.nlink === 0n && found.isFile(); again += 1) found = stat(path);
@@ -195,15 +198,25 @@ export function readPrivateHead(path: string, maxBytes: number): Result<Buffer> 
 }
 
 /**
- * Open a user-owned source file for reading: a regular file with one link, owned by this user, never a link.
- * Claude Code owns the file, so its mode is not held to 0600. A missing file gives `NOT_FOUND`.
+ * The `lstat` of a source file of another program: a regular file with one link, owned by this user, never a link. Its
+ * owner is that program, so its mode is not held to 0600. A missing file gives `undefined`. A file that its program
+ * removes at that moment can show no link, and gives `CONCURRENT_CHANGE`.
  */
+export function inspectSource(path: string): Result<BigIntStats | undefined> {
+  const current = statPath(path);
+  if (!current.ok || current.value === undefined) return current;
+  const { uid, nlink } = current.value;
+  if (nlink === 0n) return err('CONCURRENT_CHANGE');
+  return current.value.isFile() && uid === BigInt(process.getuid?.() ?? -1) && nlink === 1n ? current : err('UNTRUSTED_FILE');
+}
+
+/** Open a source file for reading. A file that `inspectSource` refuses is not opened. A missing file gives `NOT_FOUND`. */
 export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntStats) => Result<T>): Result<T> {
-  const before = statPath(path);
-  if (!before.ok) return before;
+  const before = inspectSource(path);
+  // A scan of many files skips a file that is refused. A file that goes away must not stop it.
+  if (!before.ok) return before.error.code === 'CONCURRENT_CHANGE' ? err('UNTRUSTED_FILE') : before;
   if (before.value === undefined) return err('NOT_FOUND');
   const uid = BigInt(process.getuid?.() ?? -1);
-  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
   try {
     const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
     try {

@@ -2,7 +2,7 @@ import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@in
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import {
-  chooseCurator, curatorNames, findCurator, missingRunnerNote, openRunnerNote, setCuratorModel, writerNote,
+  chooseCurator, curatorNames, findCurator, missingRunnerNote, notesStoreVersion, openRunnerNote, setCuratorModel, writerNote,
 } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { foundLines, hasMcpEntry, olderLines, problemLines } from './join-lines.js';
@@ -30,6 +30,8 @@ export interface InitArgs {
   readonly curator?: string;
   readonly model?: CuratorModel;
   readonly standAlone?: boolean;
+  /** The agent that gets its entry also when its settings file is at risk. */
+  readonly addEntry?: string;
 }
 
 const refused = (line: string): CommandResult => ({ exitCode: 1, stdout: [], stderr: [line] });
@@ -70,7 +72,7 @@ function installModules(p: ProjectRef, registry: CommandContext['registry'], env
  * `joinAgents`). No fault there fails `init`; a line names it.
  */
 export async function runInit(context: CommandContext, args: InitArgs = {}): Promise<CommandResult> {
-  const { curator, model, standAlone = false } = args;
+  const { curator, model, standAlone = false, addEntry } = args;
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
   const path = parseConsentPath(env[NAMES.consentFileEnv]);
@@ -92,6 +94,8 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
+  const added = addEntry === undefined ? undefined : lifecycle.addableEntry(addEntry, env, context.agents);
+  if (addEntry !== undefined && (managed || added === undefined)) return failure('BAD_INPUT');
   const waitFailure = (code: Parameters<typeof failure>[0]): CommandResult => code === 'LOCK_BUSY'
     ? { exitCode: 1, stdout: [], stderr: ['LOCK_BUSY: The archive is busy. Run init again in a moment.'] }
     : failure(code);
@@ -157,6 +161,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
       p = standalone.value;
       modeChanged = true;
     }
+    const oldNotesVersion = notesStoreVersion(p);
     let curatorChanged = false;
     if (curator !== undefined) {
       // The install of curation finds a fixed curator.
@@ -167,6 +172,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     const registrations = switching ? context.registry.filter(entry => entry.name === NAMES.curationDir) : context.registry;
     const installed = installModules(p, registrations, env);
     if (!installed.ok) return installed;
+    const notesUpgraded = oldNotesVersion === 1 && notesStoreVersion(p) === 2;
     runnerNote = openRunnerNote(p);
     missingNote = missingRunnerNote(p);
     let modelChanged = false;
@@ -186,20 +192,22 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     joined = lifecycle.joinAgents(p, {
       env, source: { node: context.node, entry: context.entry },
       ...(context.agents === undefined ? {} : { table: context.agents }),
+      ...(addEntry === undefined ? {} : { addEntry }),
     });
     // The line names the company that gets excerpts: once other agents add their sessions, and for a named curator.
     if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(p);
     const after = lifecycle.installFingerprint(plan.value.root);
     if (!after.ok) return after;
     const unchanged = !curatorChanged && !modelChanged && joined?.changed !== true && after.value === before.value;
-    return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(p) });
+    return ok({ unchanged, notesUpgraded, storeNote: lifecycle.unusedLegacyStoreNote(p) });
   });
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
-  const { unchanged, storeNote } = done.value;
+  const { unchanged, notesUpgraded, storeNote } = done.value;
   const note = mcpState === 'foreign' ? mcpForeign : mcpUnavailable;
   const mcpNote = mcpState === undefined ? undefined : note(joined === undefined || !hasMcpEntry(joined));
   return success(unchanged ? 'already initialized' : 'initialized',
+    ...(notesUpgraded ? ['The notes store now uses format 2. Version 0.3 cannot read it.'] : []),
     ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(joined === undefined ? [] : foundLines(joined)),
@@ -207,5 +215,6 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     ...(missingNote === undefined ? [] : [missingNote]),
     ...(joined === undefined ? [] : olderLines(joined)),
     ...(mcpNote === undefined ? [] : [mcpNote]),
+    ...(added?.here === false ? [`${added.product} is not on this machine, so it gets no entry.`] : []),
     ...(joined === undefined ? [] : problemLines(joined)));
 }

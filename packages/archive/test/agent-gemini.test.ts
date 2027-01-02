@@ -8,6 +8,7 @@ import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } fro
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { DEEP, DEEP_TEXT, TOO_DEEP, deepJson, withDeep } from '../../../tests/helpers/deep-value.js';
 import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
 import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
@@ -744,5 +745,38 @@ describe('a call and its result in two slices', () => {
     const file = write([header(), ...splitSteps(between).map(row)]);
 
     expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
+  });
+});
+
+describe('a value that nests very deep', () => {
+  const ran = (name: string, args: Raw, output: string): Raw[] => [
+    header(), user('m1', 'Invented prompt before.'), gemini('m2', '', { toolCalls: [toolCall('c1', name, args, output)] }),
+    user('m3', 'Invented prompt after.'),
+  ];
+
+  it('drops a deep call and its result, and stores each other text', async () => {
+    const rows = ran('read_file', { file_path: 'notes.md', extra: DEEP }, 'Invented result.');
+
+    await ingest(write(withDeep(text(rows))));
+
+    expect(texts()).toEqual(['Invented prompt before.', LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect([stored(DEEP_TEXT), stored('Invented result.')]).toEqual([false, false]);
+  });
+
+  it('stores the marker for a deep result', async () => {
+    await ingest(write(withDeep(text(ran('run_shell_command', { command: 'ls' }, DEEP)))));
+
+    expect(texts()).toEqual(['Invented prompt before.', '{"command":"ls"}', LISTED_FILE_DROP, 'Invented prompt after.']);
+    expect(stored(DEEP_TEXT)).toBe(false);
+  });
+
+  it('drops a deep editor context whole', async () => {
+    const head = "Here is the user's editor context as a JSON object. This is for your information only.\n```json\n";
+    const said = `${head}${deepJson(TOO_DEEP)}\n\`\`\``;
+
+    await ingest(write([header(), user('m1', said), user('m2', 'Invented prompt after.')]));
+
+    expect(texts()).toEqual([`${head}${LISTED_FILE_DROP}\n\`\`\``, 'Invented prompt after.']);
+    expect(stored(DEEP_TEXT)).toBe(false);
   });
 });

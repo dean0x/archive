@@ -123,7 +123,7 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   const windowMs = pendingPurge ? MARKER_WINDOW_MS : HINT_WINDOW_MS;
   if (hint !== undefined && within(nowMs, hint.startedMs, windowMs)) return ok(undefined);
   const cursor = archive.currentCursor(p);
-  if (!cursor.ok && NEEDS_CURSOR.has(event)) return cursor;
+  if (!cursor.ok && NEEDS_CURSOR.has(event)) return cursor.error.code === 'NOT_FOUND' ? ok(undefined) : cursor;
   const published = cursor.ok ? cursor.value : (hint?.cursor ?? 0);
   // The spawn window of the worker is not the rule of a hook: the hint window above is, so the stamp is zero here.
   const decided = decideTrigger({ event, published, triggerCursor: hint?.cursor ?? 0, spawnStampMs: 0, nowMs, pendingPurge });

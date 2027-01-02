@@ -1163,8 +1163,8 @@ describe('the package exports', () => {
     expect(Object.keys(index).sort()).toEqual([
       // `init` takes a curator by name, and names the program that writes the lessons.
       'checkUpgrade', 'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install',
-      'loadCuration', 'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker',
-      'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
+      'loadCuration', 'missingRunnerNote', 'notesStoreVersion', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand',
+      'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 

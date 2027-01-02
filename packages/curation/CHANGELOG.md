@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
+This is the curation library of Archive 0.5.0. That version of the `archive` command also stores the sessions of OpenCode, Goose, Cline, Crush and Aider. The store of the notes does not change.
+
+- If `archive` stored sessions of these agents in the project, the curator also sends excerpts of them to the model through Claude Code. To leave an agent out, add its name to the field `off` in the file `archive/agents.json` in the store.
+- No message to these agents counts as typed by you. A message to OpenCode, Goose or Cline can support a note together with a second source. A message to Crush or Aider never does.
+- Curation does not log a missing capture record before the first capture.
+
 ## [0.4.0] - 2027-01-01
 
 **Before you update:** Update DevFlow and the `archive` command together. The first run that can write the curation store changes its format. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
