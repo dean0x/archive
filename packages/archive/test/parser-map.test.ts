@@ -1,4 +1,5 @@
 import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { err } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -240,7 +241,7 @@ it('stores the events of a subagent file with the sub tag and refuses a bad agen
 it('sets the header of a new session from the first entries', async () => {
   const prompt = `Fix the\n\n  bug   ${'x'.repeat(200)}`;
   const path = writeSourceFile(folder, 'a.jsonl', jsonl([
-    userEntry(1, prompt, { gitBranch: 'feature/x', forkedFrom: { sessionId: OTHER_SESSION, messageUuid: uuid(0) } }, `${p.root}/pkg/app`),
+    userEntry(1, prompt, { gitBranch: 'feature/x', forkedFrom: { sessionId: OTHER_SESSION, messageUuid: uuid(0) } }, join(p.root, 'pkg', 'app')),
     userEntry(2, 'second', { cwd: '/elsewhere', gitBranch: 'other' }, p.root),
   ]));
   await captureSession(p, SESSION, { sources: sources(path), head: HEAD });
@@ -253,7 +254,7 @@ it('sets the header of a new session from the first entries', async () => {
 });
 
 it('uses the root for a start folder outside the root, for the root itself and for an unusable name', async () => {
-  const cwds = ['/elsewhere/project', 'relative/path', p.root, `${p.root}/a\nb`];
+  const cwds = ['/elsewhere/project', join(p.root, '..', 'outside'), 'relative/path', p.root, `${p.root}/a\nb`];
   for (const [index, cwd] of cwds.entries()) {
     const path = writeSourceFile(folder, `case-${index}.jsonl`, jsonl([userEntry(1, 'x', {}, cwd)]));
     const parsed = unwrap(await parseSession({

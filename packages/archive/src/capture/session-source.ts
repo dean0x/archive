@@ -3,9 +3,12 @@ import { NAMES, err, ok, parseSessionId, parseSubagentFileName } from '@internal
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
 import { listSourceDir, statPath } from '../fsx.js';
 import type { SessionSource } from '../parser/session.js';
+import { system } from '../system.js';
+import type { SystemRules } from '../system.js';
 import { sourceOwner } from './source-root.js';
 import type { RootCache } from './source-root.js';
 
+const MAX_SOURCE_FOLDERS = 10_000;
 const MAX_SUBAGENT_NAMES = 10_000;
 const MAX_SUBAGENT_SOURCES = 1_000;
 /** A SessionStart item waits this long for the first `cwd` of its session. After that, the item is invalid. */
@@ -56,7 +59,7 @@ function subagentSources(folderPath: string, sessionId: SessionId, requireAll: b
  * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`. If the only file of the
  * session has no `cwd` yet, the result is `no-cwd-yet`: Claude Code can still write it.
  */
-export function findSession(
+function findInFolders(
   p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options: LocateOptions = {},
 ): Result<LocatedSession | 'no-cwd-yet'> {
   const id = parseSessionId(sessionId);
@@ -94,6 +97,24 @@ export function findSession(
   }
   if (gitFailed) return err('GIT_FAILED');
   return noCwdYet && refusal === 'NOT_FOUND' ? ok('no-cwd-yet') : err(refusal);
+}
+
+/** A session can use another name for the same folder. The source still needs a `cwd` in this project. */
+export function findSession(
+  p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options?: LocateOptions,
+  rules: Pick<SystemRules, 'foldersHaveMoreNames'> = system,
+): Result<LocatedSession | 'no-cwd-yet'> {
+  const found = findInFolders(p, root, folders, sessionId, cache, options);
+  if (!rules.foldersHaveMoreNames || found.ok || found.error.code !== 'NOT_FOUND') return found;
+  const names = listSourceDir(root, MAX_SOURCE_FOLDERS);
+  if (!names.ok) return found;
+  const known = new Set(folders);
+  const others = names.value.filter(name => {
+    if (known.has(name)) return false;
+    const stat = statPath(join(root, name));
+    return stat.ok && stat.value?.isDirectory() === true;
+  });
+  return findInFolders(p, root, others, sessionId, cache, options);
 }
 
 /** `findSession` for a caller that needs the sources now: a session with no `cwd` yet is `NOT_A_PROJECT`. */
