@@ -23,7 +23,7 @@ export interface SystemRules {
   readonly movesOpenFolders: boolean;
   /** One text for each folder: links resolved, and on Windows also the letter case, short names and `subst` drives. */
   readonly realPath: (path: string) => string;
-  /** A path from Git. */
+  /** A path from Git, in the form of `realPath`. Git can give a stored text, and on Windows it uses `/`. Throws for an absent path. */
   readonly fromGit: (path: string) => string;
   /** The variables that a worker needs in addition. */
   readonly workerVariables: readonly string[];
@@ -59,7 +59,7 @@ const windows: SystemRules = {
   busyLimitMs: 500,
   movesOpenFolders: false,
   realPath: path => realpathSync.native(path),
-  fromGit: path => normalize(path),
+  fromGit: path => realpathSync.native(normalize(path)),
   workerVariables: ['USERPROFILE', 'TEMP', 'TMP'],
   hasAccessList: true,
 };

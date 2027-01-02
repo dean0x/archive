@@ -14,10 +14,11 @@ if ($text -match '^SeBatchLogonRight') { $text = $text -replace '^(SeBatchLogonR
 Set-Content $work\sec.inf $text -Encoding Unicode
 secedit /configure /db $work\sec.sdb /cfg $work\sec.inf /areas USER_RIGHTS > $null
 icacls $work /grant "*${sid}:(OI)(CI)M" /q > $null
-Copy-Item $Scripts\other-account.mjs $work\other-account.mjs
+Copy-Item $Scripts\other-account.mjs,$Scripts\other-rights.mjs $work\
 $node = (Get-Command node).Source
 $action = New-ScheduledTaskAction -Execute $node -Argument "$work\other-account.mjs $Base $work\out.txt $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)" -WorkingDirectory $work
-Register-ScheduledTask -TaskName probe -Action $action -User "$env:COMPUTERNAME\probeuser" -Password $word | Out-Null
+$rights = New-ScheduledTaskAction -Execute $node -Argument "$work\other-rights.mjs C:\cases $work\out.txt" -WorkingDirectory $work
+Register-ScheduledTask -TaskName probe -Action $action,$rights -User "$env:COMPUTERNAME\probeuser" -Password $word | Out-Null
 Start-ScheduledTask -TaskName probe
-foreach ($i in 1..30) { Start-Sleep 2; if ((Test-Path $work\out.txt) -and (Select-String -Quiet -Path $work\out.txt -Pattern '^end')) { break } }
+foreach ($i in 1..30) { Start-Sleep 2; if ((Test-Path $work\out.txt) -and (Select-String -Quiet -Path $work\out.txt -Pattern '^all')) { break } }
 if (Test-Path $work\out.txt) { Get-Content $work\out.txt } else { "CASE other account: the task wrote nothing, result $((Get-ScheduledTaskInfo probe).LastTaskResult)" }

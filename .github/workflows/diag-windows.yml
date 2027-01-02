@@ -3,7 +3,7 @@ name: Windows test run
 on:
   push:
     branches: [diag/windows-archive]
-    paths: ['packages/**', 'tests/**', 'diag/run-suite.mjs']
+    paths: ['diag/run-suite.mjs']
 
 permissions:
   contents: read

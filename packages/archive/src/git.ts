@@ -76,6 +76,15 @@ function absoluteGitPath(path: string | undefined): path is string {
   return path !== undefined && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
 }
 
+/** A path that Git printed, or undefined if it is not there. */
+function gitPath(path: string | undefined): string | undefined {
+  try {
+    return path === undefined ? undefined : system.fromGit(path);
+  } catch {
+    return undefined;
+  }
+}
+
 const MAX_MARKER_ANCESTORS = 256;
 
 type MarkerScan = { readonly physical: string; readonly marker: string | null };
@@ -129,11 +138,11 @@ function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Re
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
-  const answers = stdout.toString('utf8').split('\n', 4);
-  const [common, admin, top] = answers.map(system.fromGit);
+  const answers = stdout.toString('utf8').split('\n', 3);
+  const [common, admin, top] = answers.map(gitPath);
   // A bare repository has no top level. A submodule adds a line for its superproject.
   if (!absoluteGitPath(common) || !absoluteGitPath(admin) || !absoluteGitPath(top) ||
-    !Buffer.from(`${answers.slice(0, 3).join('\n')}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
+    !Buffer.from(`${answers.join('\n')}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
   return ok({ common, admin, top });
 }
 
@@ -190,8 +199,9 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
     else if (line === 'bare') bare = true;
     else if (line.startsWith('worktree ')) {
       flush();
-      const path = system.fromGit(line.slice('worktree '.length));
-      if (isAbsolute(path) && normalize(path) === path && !CONTROL.test(path)) current = path;
+      // The folder of a listed worktree can be gone.
+      const path = gitPath(line.slice('worktree '.length));
+      if (absoluteGitPath(path)) current = path;
     }
     if (folders.length > MAX_WORKTREES) return err('INPUT_TOO_LARGE');
   }
