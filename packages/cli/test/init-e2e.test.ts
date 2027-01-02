@@ -130,6 +130,16 @@ it('saves, updates and clears the consent path on managed init', async () => {
   expect(record()).toMatchObject({ managed: true, consent_file: path });
 });
 
+it.skipIf(process.platform === 'win32')('does not save a drive path on this host', async () => {
+  const root = fresh(true);
+  const env = { ...process.env, [NAMES.consentFileEnv]: 'C:\\consent.json' };
+
+  expect(await runInit({ ...context(root), env })).toMatchObject({ exitCode: 0 });
+  const record: unknown = JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'));
+  expect(record).toHaveProperty('managed', true);
+  expect(record).not.toHaveProperty('consent_file');
+});
+
 it('changes no byte on a second run and says so', () => {
   const root = fresh(true);
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
