@@ -17,6 +17,8 @@ Archive keeps temporary search data in memory.
 
 Archive can resume session capture after a stop during a consent save.
 
+A linked worktree opens the archive only if its project lists it. If you moved a worktree by hand, run `git worktree repair` in it.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02
