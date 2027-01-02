@@ -1,0 +1,59 @@
+name: Windows measurements
+
+on:
+  push:
+    branches: [diag/windows-archive]
+    paths: ['diag/probes/**', '.github/workflows/diag-probes.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  files:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --disable-warning=ExperimentalWarning diag/probes/lock.mjs
+        timeout-minutes: 5
+      - run: node diag/probes/children.mjs
+        if: always()
+        timeout-minutes: 2
+      - run: node diag/probes/access.mjs
+        if: always()
+        timeout-minutes: 6
+      - name: Another account
+        if: always()
+        timeout-minutes: 4
+        run: |
+          node diag/probes/other-account-setup.mjs C:\shared\repo
+          diag/probes/other-account.ps1 -Scripts diag\probes -Base C:\shared\repo
+  flow:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node --disable-warning=ExperimentalWarning diag/probes/flow.mjs
+        timeout-minutes: 12
