@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs';
+import { sep } from 'node:path';
 import { CLI_COMMAND_NAME, CURATION_PACKAGE_NAME, PUBLISHED_PACKAGE_NAME } from '@internal/contract';
 import { createSourceFile, forEachChild, isCallExpression, isImportDeclaration, isLiteralTypeNode, isStringLiteralLike, ScriptTarget, SyntaxKind } from 'typescript';
 import { expect, it } from 'vitest';
@@ -21,7 +22,8 @@ it('maps the curation package to the contract name without a bin', () => {
 
 it('keeps the published names in the contract source', () => {
   const duplicates: string[] = [];
-  const files = readdirSync(packages, { recursive: true, encoding: 'utf8' });
+  const files = readdirSync(packages, { recursive: true, encoding: 'utf8' }).map(file => file.replaceAll(sep, '/'));
+  expect(files).toContain('cli/src/bin.ts');
   for (const file of files) {
     if (!/^[^/]+\/(?:src\/.*|build)\.[cm]?[jt]sx?$/u.test(file) || file === 'contract/src/names.ts') continue;
     const source = createSourceFile(file, readFileSync(new URL(file, packages), 'utf8'), ScriptTarget.Latest, true);

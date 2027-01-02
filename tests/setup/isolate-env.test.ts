@@ -22,6 +22,10 @@ it('sets HOME to a temporary folder before the test file loads', () => {
   expect(envAtImport.HOME).toBe(homeAtImport);
 });
 
+it('sets USERPROFILE to the test home before the test file loads', () => {
+  expect(envAtImport.USERPROFILE).toBe(homeAtImport);
+});
+
 it('removes inherited Claude, Git, and internal overrides before imports', () => {
   const overrides = Object.keys(envAtImport).filter(isInheritedOverride);
   expect(overrides.sort()).toEqual(['GIT_CONFIG_NOSYSTEM']);

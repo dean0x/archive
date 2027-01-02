@@ -112,8 +112,9 @@ it.each([
 });
 
 it('treats a help flag at another place as an argument of the command', () => {
-  // Recall refuses an option that it does not know. The refusal has no usage hint.
-  const refusal = `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}\n`;
+  // Recall refuses an option that it does not know. The refusal has no usage hint. On Windows no command runs.
+  const refusal = process.platform === 'win32'
+    ? 'The archive does not run on Windows yet.\n' : `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}\n`;
   expect(cli('recall', 'search', 'word', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
   expect(cli('recall', 'bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
   expect(cli('bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: unknown });
