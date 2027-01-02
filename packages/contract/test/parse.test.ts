@@ -88,8 +88,7 @@ it('accepts only true for the optional managed field and refuses extra keys', ()
   expect(contract.parseProject({ ...managed, extra: true })).toEqual(contract.err('BAD_INPUT'));
 });
 
-it('accepts a valid consent path only on a managed record', () => {
-  const consent_file = '/example/consent.json';
+it.each(['/example/consent.json', 'C:\\example\\consent.json', 'd:\\consent.json'])('accepts consent path %s only on a managed record', consent_file => {
   const managed = { ...project, managed: true, consent_file };
   expect(contract.parseProject(managed)).toEqual(contract.ok(managed));
   expect(contract.parseProject({ ...project, consent_file })).toEqual(contract.err('BAD_INPUT'));
@@ -97,7 +96,7 @@ it('accepts a valid consent path only on a managed record', () => {
 });
 
 it('refuses invalid consent paths on a managed record', () => {
-  for (const consent_file of ['', 'relative.json', '/control\n.json', `/${'x'.repeat(4096)}`, 1, null, undefined]) {
+  for (const consent_file of ['', 'relative.json', 'C:relative.json', 'C:\\control\n.json', '/control\n.json', `/${'x'.repeat(4096)}`, 1, null, undefined]) {
     expect(contract.parseProject({ ...project, managed: true, consent_file })).toEqual(contract.err('BAD_INPUT'));
   }
 });

@@ -16,6 +16,7 @@ import {
   replaceElement, replaceInFile, replaceMember, unnamedBackup,
 } from '../src/install/text-insert.js';
 import type { Insertion, Removal, Replacement } from '../src/install/text-insert.js';
+import { rulesFor, system } from '../src/system.js';
 
 const VALUE = '{"command":"/n/node","args":["/e/bin.js","mcp"]}';
 const PATH = ['mcpServers'];
@@ -368,6 +369,29 @@ describe('the file', () => {
     let seen = '';
     unwrap(insertIntoFile(file, add, { afterParse: () => { seen = readFileSync(backup, 'utf8'); } }));
     expect(seen).toBe(BEFORE);
+  });
+
+  it.each([false, true])('checks the backup after a held rename (backup changed: %s)', changed => {
+    plant();
+    const { busyLimitMs } = system;
+    Object.defineProperty(system, 'busyLimitMs', { value: rulesFor('win32').busyLimitMs });
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+    });
+    vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      if (changed) writeFileSync(backup, OTHER);
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(insertIntoFile(file, add)).toEqual(ok(changed ? { state: 'changed' } : { state: 'inserted', text: VALUE, backup }));
+      expect(readFileSync(file, 'utf8')).toBe(changed ? BEFORE : AFTER);
+      expect(readdirSync(folder).sort()).toEqual(['config.json', 'config.json.archive-backup']);
+      expect(readFileSync(backup, 'utf8')).toBe(changed ? OTHER : BEFORE);
+    } finally {
+      Object.defineProperty(system, 'busyLimitMs', { value: busyLimitMs });
+    }
   });
 
   it('keeps the backup of an earlier insert that the caller names, and makes no second one', () => {

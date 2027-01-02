@@ -5,6 +5,8 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'no
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { readUserFile, statPath } from './fsx.js';
+import { system } from './system.js';
+import type { SystemRules } from './system.js';
 
 /** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
 const GIT_TIMEOUT_MS = 10_000;
@@ -72,8 +74,19 @@ function runGit(
 
 type GitLayout = { readonly common: string; readonly admin: string; readonly top: string };
 
+type GitPathRules = Pick<SystemRules, 'fromGit'>;
+
 function absoluteGitPath(path: string | undefined): path is string {
-  return path !== undefined && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
+  return path !== undefined && isAbsolute(path) && normalize(path) === path.replaceAll('/', sep) && !CONTROL.test(path);
+}
+
+function gitPath(path: string, rules: GitPathRules): string | undefined {
+  try {
+    const name = rules.fromGit(path);
+    return absoluteGitPath(name) ? name : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const MAX_MARKER_ANCESTORS = 256;
@@ -108,18 +121,18 @@ function strictlyAbove(parent: string, path: string): boolean {
   return path !== parent && path.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 }
 
-function gitLayout(cwd: string, call: GitCall): Result<GitLayout | null> {
+function gitLayout(cwd: string, call: GitCall, rules: GitPathRules): Result<GitLayout | null> {
   const scan = scanMarkers(cwd);
-  if (scan === undefined) return probeLayout(cwd, true, call);
-  const short = probeLayout(cwd, false, call);
+  if (scan === undefined) return probeLayout(cwd, true, call, rules);
+  const short = probeLayout(cwd, false, call, rules);
   if (!short.ok || short.value === null) return short;
   const { top } = short.value;
   if ((top !== scan.physical && !strictlyAbove(top, scan.physical)) ||
-      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, call);
+      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, call, rules);
   return short;
 }
 
-function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Result<GitLayout | null> {
+function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall, rules: GitPathRules): Result<GitLayout | null> {
   const git = runGit(cwd, [
     'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
     '--is-inside-work-tree', '--is-bare-repository',
@@ -129,28 +142,33 @@ function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Re
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
-  const [common, admin, top] = stdout.toString('utf8').split('\n', 4);
+  const [rawCommon, rawAdmin, rawTop] = stdout.toString('utf8').split('\n', 4);
   // A bare repository has no top level. A submodule adds a line for its superproject.
-  if (!absoluteGitPath(common) || !absoluteGitPath(admin) || !absoluteGitPath(top) ||
-    !Buffer.from(`${common}\n${admin}\n${top}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
-  return ok({ common, admin, top });
+  if (!absoluteGitPath(rawCommon) || !absoluteGitPath(rawAdmin) || !absoluteGitPath(rawTop) ||
+    !Buffer.from(`${rawCommon}\n${rawAdmin}\n${rawTop}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
+  const common = gitPath(rawCommon, rules);
+  const admin = gitPath(rawAdmin, rules);
+  const top = gitPath(rawTop, rules);
+  return common === undefined || admin === undefined || top === undefined ? err('NOT_A_PROJECT') : ok({ common, admin, top });
 }
 
 /** The project record must name this linked worktree. */
-function pointsBack(admin: string, top: string): boolean {
+function pointsBack(admin: string, top: string, rules: GitPathRules): boolean {
   const file = readUserFile(join(admin, 'gitdir'), 64 * 1024);
   if (!file.ok || file.value === undefined || !isUtf8(file.value.bytes)) return false;
   const name = file.value.bytes.toString('utf8').replace(/\r?\n$/u, '');
   if (name.length === 0 || CONTROL.test(name)) return false;
   try {
-    return realpathSync.native(resolve(admin, name)) === join(realpathSync.native(top), NAMES.gitDir);
+    // Resolve the folder, not the marker. The marker itself must not be a link.
+    const folder = rules.fromGit(realpathSync.native(top));
+    return rules.fromGit(realpathSync.native(resolve(admin, name))) === join(folder, NAMES.gitDir);
   } catch {
     return false;
   }
 }
 
-export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | null> {
-  const layout = gitLayout(cwd, call);
+export function gitCommonDir(cwd: string, call: GitCall = {}, rules: GitPathRules = system): Result<string | null> {
+  const layout = gitLayout(cwd, call, rules);
   if (!layout.ok) return layout;
   if (layout.value === null) return ok(null);
   const { common, admin, top } = layout.value;
@@ -162,8 +180,8 @@ export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | n
     const stat = statPath(dir);
     if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
-  if (!pointsBack(admin, top)) return err('NOT_A_PROJECT');
-  const main = gitLayout(dirname(common), call);
+  if (!pointsBack(admin, top, rules)) return err('NOT_A_PROJECT');
+  const main = gitLayout(dirname(common), call, rules);
   if (!main.ok) return main;
   return main.value?.admin === common && main.value.common === common &&
     main.value.top === dirname(common) ? ok(common) : err('NOT_A_PROJECT');
@@ -186,7 +204,7 @@ export function gitHead(gitDir: string): Result<string | null> {
 }
 
 /** The work folders that `git worktree list --porcelain` reports, the main one first. A bare entry is left out. */
-export function gitWorktrees(root: string): Result<readonly string[]> {
+export function gitWorktrees(root: string, rules: GitPathRules = system): Result<readonly string[]> {
   const git = runGit(root, ['worktree', 'list', '--porcelain']);
   if (!git.ok) return git;
   if (git.value.status !== 0) return err('IO_ERROR');
@@ -204,12 +222,12 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
     else if (line.startsWith('worktree ')) {
       flush();
       const path = line.slice('worktree '.length);
-      if (isAbsolute(path) && normalize(path) === path && !CONTROL.test(path)) current = path;
+      if (absoluteGitPath(path)) current = path;
     }
     if (folders.length > MAX_WORKTREES) return err('INPUT_TOO_LARGE');
   }
   flush();
-  return ok(folders);
+  return ok(folders.map(path => gitPath(path, rules)).filter(path => path !== undefined));
 }
 
 /**

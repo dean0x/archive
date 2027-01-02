@@ -212,7 +212,7 @@ const hookSource = oneOf(...HOOK_SOURCES);
 
 // A text check only. `readConsent` checks the path again before it reads the file.
 const consentPath: Decoder<string> = input =>
-  typeof input === 'string' && input.length <= 4096 && input.startsWith('/') && !CONTROL.test(input) ? input : undefined;
+  typeof input === 'string' && input.length <= 4096 && /^(?:\/|[A-Za-z]:\\)/u.test(input) && !CONTROL.test(input) ? input : undefined;
 export const parseConsentPath = parseWith(consentPath);
 const projectFields = { schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText };
 const managedFields = { ...projectFields, managed: (input: unknown) => input === true ? true as const : undefined };

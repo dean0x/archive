@@ -17,6 +17,7 @@ import {
   releaseOverflow, removeQueueEntries, removeStaleTemps,
 } from '../src/capture/queue.js';
 import type { WorkInput } from '../src/capture/queue.js';
+import { rulesFor } from '../src/system.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
@@ -56,6 +57,59 @@ describe('enqueue', () => {
       expect(calls()).toBeGreaterThan(0);
     } finally {
       for (const spy of syncs) spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('shares one 30 ms wait between a held queue target and temp cleanup', () => {
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const held = () => { throw Object.assign(new Error('File is held'), { code: 'EBUSY' }); };
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation(() => { now += 5; held(); });
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(held);
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementation((_view, _index, _value, ms = 0) => {
+      now += ms;
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(enqueue(p, input(), { rules: rulesFor('win32') })).toMatchObject({ error: { code: 'IO_ERROR' } });
+      expect(rename.mock.calls.length).toBeGreaterThan(1);
+      expect(unlink).toHaveBeenCalled();
+      expect(now).toBeLessThanOrEqual(30);
+      expect(names()).toEqual([expect.stringContaining(NAMES.queueTempPrefix)]);
+    } finally {
+      clock.mockRestore();
+      rename.mockRestore();
+      unlink.mockRestore();
+      wait.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it.each(['target', 'temp', 'edited temp'])('keeps other bytes at the queue %s name after a wait', which => {
+    const next = join(p.root, 'next');
+    writeFileSync(next, 'other item', { mode: 0o600 });
+    let changed = '';
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      changed = String(which === 'target' ? to : from);
+      throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+    });
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      if (which === 'edited temp') writeFileSync(changed, 'other item');
+      else fs.renameSync(next, changed);
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(enqueue(p, input(), { rules: rulesFor('win32') })).toMatchObject({ error: { code: 'CONCURRENT_CHANGE' } });
+      expect(readFileSync(changed, 'utf8')).toBe('other item');
+      expect(names()).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+      rename.mockRestore();
+      wait.mockRestore();
       syncBuiltinESMExports();
     }
   });

@@ -8,6 +8,7 @@ import type { UserFile } from '../fsx.js';
 import { gitIgnored } from '../git.js';
 import { checkCommonDir } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
+import { system } from '../system.js';
 
 const MAX_BYTES = 1024 * 1024;
 const SETTINGS = `${NAMES.claudeDir}/${NAMES.settingsLocal}`;
@@ -21,7 +22,7 @@ function infoFolder(location: ProjectLocation, info: string): Result<BigIntStats
   if (!checkCommonDir(location).ok) return err('SETTINGS_UNTRUSTED');
   const dir = statPath(info);
   if (!dir.ok) return dir;
-  if (dir.value !== undefined && (!dir.value.isDirectory() || dir.value.uid !== BigInt(process.getuid?.() ?? -1))) {
+  if (dir.value !== undefined && (!dir.value.isDirectory() || !system.isOwn(dir.value))) {
     return err('SETTINGS_UNTRUSTED');
   }
   return dir;

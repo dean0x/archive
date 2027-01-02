@@ -7,11 +7,12 @@ import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseStagingName } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { HOOK_FILE_WAIT_MS, system, whileBusy } from './system.js';
+import type { BusyRules, SystemRules } from './system.js';
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
-const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
-const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
+const CREATE = constants.O_CREAT | constants.O_EXCL | system.noFollow;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
 const LOOKS_AGAIN = 3;
@@ -62,9 +63,9 @@ export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigi
 }
 
 function isPrivate(stat: BigIntStats, kind?: PathKind, links = 1n): boolean {
-  if (stat.uid !== BigInt(process.getuid?.() ?? -1)) return false;
-  if (stat.isDirectory()) return kind !== 'file' && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return kind !== 'directory' && stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  if (!system.isOwn(stat)) return false;
+  if (stat.isDirectory()) return kind !== 'file' && system.hasMode(stat, DIR_MODE);
+  return kind !== 'directory' && stat.isFile() && stat.nlink === links && system.hasMode(stat, FILE_MODE);
 }
 
 export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat, links = 1n): Result<BigIntStats | undefined> {
@@ -77,6 +78,10 @@ export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat, l
 export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {
   if (a === undefined || b === undefined) return ok(a === b);
   return ok(a.dev === b.dev && a.ino === b.ino);
+}
+
+export function sameFileVersion(a: BigIntStats | undefined, b: BigIntStats | undefined): boolean {
+  return sameFile(a, b).value && a?.size === b?.size && a?.mtimeNs === b?.mtimeNs;
 }
 
 export function makePrivateDir(path: string): Result<void> {
@@ -131,7 +136,7 @@ function openOnce(path: string, access: FileAccess, through: boolean, links = 1n
   if (through) flags |= constants.O_SYNC;
   let fd: number;
   try {
-    fd = openSync(path, flags | (missing ? CREATE : NO_FOLLOW), FILE_MODE);
+    fd = openSync(path, flags | (missing ? CREATE : system.noFollow), FILE_MODE);
   } catch (cause) {
     switch (errorCode(cause)) {
       case 'EEXIST': case 'ENOENT': return err('CONCURRENT_CHANGE');
@@ -186,6 +191,13 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
   });
 }
 
+function inspectPublishFolder(folder: string): Result<BigIntStats | undefined> {
+  const dir = statPath(folder);
+  if (!dir.ok || dir.value === undefined) return dir;
+  return dir.value.isDirectory() && system.isOwn(dir.value) && system.modeBits(dir.value, 0o022) === 0
+    ? dir : err('UNTRUSTED_FILE');
+}
+
 /** The caller checks ancestors. Only remove a proven staging name, never the published name. */
 export function repairPublishedFile(
   path: string, maxBytes: number, matches: (bytes: Buffer) => boolean,
@@ -200,14 +212,15 @@ export function repairPublishedFile(
   try {
     if (stat.size > BigInt(maxBytes)) return false;
     const bytes = Buffer.alloc(Number(stat.size) + 1);
-    const count = readSync(fd, bytes, 0, bytes.length, 0);
-    if (BigInt(count) !== stat.size || !matches(bytes.subarray(0, count))) return false;
-    const names = listNames(folder, 100_000, () => {
-      const dir = statPath(folder);
-      if (!dir.ok || dir.value === undefined) return dir;
-      return dir.value.isDirectory() && dir.value.uid === stat.uid && (dir.value.mode & 0o022n) === 0n
-        ? dir : err('UNTRUSTED_FILE');
-    });
+    const matchesFile = (): boolean => {
+      try {
+        const count = readSync(fd, bytes, 0, bytes.length, 0);
+        return BigInt(count) === stat.size && matches(bytes.subarray(0, count));
+      } catch { return false; }
+    };
+    if (!matchesFile()) return false;
+    const inspectFolder = () => inspectPublishFolder(folder);
+    const names = listNames(folder, 100_000, inspectFolder);
     if (!names.ok) return false;
     const original = (name: string): boolean => {
       const found = inspectPrivate(name, 'file', undefined, 2n);
@@ -215,7 +228,18 @@ export function repairPublishedFile(
         found.value.size === stat.size && found.value.mtimeNs === stat.mtimeNs;
     };
     const stage = names.value.find(name => isStage(name) && original(join(folder, name)));
-    return stage !== undefined && original(path) && unlinkIfPresent(join(folder, stage)).ok;
+    if (stage === undefined) return false;
+    const staged = join(folder, stage);
+    return removeWithWait(() => {
+      if (system.busyLimitMs > 0) {
+        const dir = inspectFolder();
+        if (!dir.ok) return dir;
+        if (dir.value === undefined || !isStage(stage) || !original(staged) || !matchesFile()) return err('CONCURRENT_CHANGE');
+      }
+      if (!original(path)) return err('CONCURRENT_CHANGE');
+      unlinkSync(staged);
+      return ok(undefined);
+    }, { limitMs: HOOK_FILE_WAIT_MS }).ok;
   } catch {
     return false;
   } finally {
@@ -224,8 +248,13 @@ export function repairPublishedFile(
 }
 
 export function unlinkIfPresent(path: string): Result<void> {
-  try { unlinkSync(path); } catch (cause) { if (errorCode(cause) !== 'ENOENT') return err('IO_ERROR'); }
-  return ok(undefined);
+  if (system.busyLimitMs === 0) return removeWithWait(() => { unlinkSync(path); return ok(undefined); });
+  const inspect = (): Result<BigIntStats | undefined> => {
+    const current = statPath(path);
+    if (!current.ok || current.value === undefined) return current;
+    return current.value.isFile() ? current : err('UNTRUSTED_FILE');
+  };
+  return removeChecked(inspect, () => unlinkSync(path), { limitMs: HOOK_FILE_WAIT_MS });
 }
 
 /** Read at most `maxBytes` from the start of a private file. A shorter file gives all its bytes. */
@@ -247,9 +276,9 @@ export function readPrivateHead(path: string, maxBytes: number): Result<Buffer> 
 export function inspectSource(path: string): Result<BigIntStats | undefined> {
   const current = statPath(path);
   if (!current.ok || current.value === undefined) return current;
-  const { uid, nlink } = current.value;
+  const { nlink } = current.value;
   if (nlink === 0n) return err('CONCURRENT_CHANGE');
-  return current.value.isFile() && uid === BigInt(process.getuid?.() ?? -1) && nlink === 1n ? current : err('UNTRUSTED_FILE');
+  return current.value.isFile() && system.isOwn(current.value) && nlink === 1n ? current : err('UNTRUSTED_FILE');
 }
 
 /** Open a source file for reading. A file that `inspectSource` refuses is not opened. A missing file gives `NOT_FOUND`. */
@@ -258,12 +287,11 @@ export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntS
   // A scan of many files skips a file that is refused. A file that goes away must not stop it.
   if (!before.ok) return before.error.code === 'CONCURRENT_CHANGE' ? err('UNTRUSTED_FILE') : before;
   if (before.value === undefined) return err('NOT_FOUND');
-  const uid = BigInt(process.getuid?.() ?? -1);
   try {
-    const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    const fd = openSync(path, constants.O_RDONLY | system.noFollow);
     try {
       const stat = fstatSync(fd, { bigint: true });
-      if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n ||
+      if (!stat.isFile() || !system.isOwn(stat) || stat.nlink !== 1n ||
           stat.dev !== before.value.dev || stat.ino !== before.value.ino) return err('UNTRUSTED_FILE');
       return fn(fd, stat);
     } finally {
@@ -306,14 +334,19 @@ export function createPrivate(path: string, bytes: string | Uint8Array): Result<
 
 /** Create a complete private file for the hook. The worker syncs published files. */
 export function createPrivateUnsynced(path: string, bytes: string | Uint8Array): Result<void> {
-  return withPrivateHandle(path, 'exclusive', fd => {
+  const written = writePrivateUnsynced(path, bytes);
+  return written.ok ? ok(undefined) : written;
+}
+
+export function writePrivateUnsynced(path: string, bytes: string | Uint8Array): Result<BigIntStats> {
+  return withPrivateHandle(path, 'exclusive', (fd, stat) => {
     writeFileSync(fd, bytes);
-    return ok(undefined);
+    return ok(stat);
   });
 }
 
 export function syncPrivate(path: string): Result<void> {
-  return withPrivateHandle(path, 'read', fd => {
+  return withPrivateHandle(path, system.flushAccess, fd => {
     fsyncSync(fd);
     return ok(undefined);
   });
@@ -331,16 +364,35 @@ export function touchPrivate(path: string, now: Date = new Date()): Result<void>
   });
 }
 
-export function removePrivate(path: string): Result<void> {
-  const current = inspectPrivate(path, 'file');
-  if (!current.ok) return current;
-  if (current.value === undefined) return ok(undefined);
-  try {
-    unlinkSync(path);
+interface RemoveOptions {
+  readonly expected?: BigIntStats;
+  readonly limitMs?: number | undefined;
+  readonly rules?: BusyRules;
+}
+
+function removeWithWait(run: () => Result<void>, options: RemoveOptions = {}): Result<void> {
+  try { return whileBusy(run, options.limitMs, options.rules); }
+  catch (cause) { return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR'); }
+}
+
+function removeChecked(
+  inspect: () => Result<BigIntStats | undefined>, remove: () => void, options: RemoveOptions = {},
+): Result<void> {
+  let previous: BigIntStats | undefined;
+  return removeWithWait(() => {
+    const current = inspect();
+    if (!current.ok) return current;
+    if (previous !== undefined && !sameFileVersion(current.value, previous)) return err('CONCURRENT_CHANGE');
+    if (current.value === undefined) return ok(undefined);
+    if (options.expected !== undefined && !sameFile(current.value, options.expected).value) return err('CONCURRENT_CHANGE');
+    previous = current.value;
+    remove();
     return ok(undefined);
-  } catch (cause) {
-    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');
-  }
+  }, options);
+}
+
+export function removePrivate(path: string, options?: RemoveOptions): Result<void> {
+  return removeChecked(() => inspectPrivate(path, 'file'), () => unlinkSync(path), options);
 }
 
 /** A temp file that holds the new bytes of a private file and is not yet in its place. */
@@ -351,6 +403,19 @@ export interface StagedFile {
   readonly discard: () => void;
 }
 
+function stagingPath(path: string, nameFor: (base: string) => Result<string>): Result<string> {
+  try {
+    const name = nameFor(basename(path));
+    if (!name.ok) return name;
+    const parsed = parseStagingName(name.value);
+    if (!parsed.ok) return parsed;
+    const temp = join(dirname(path), parsed.value);
+    return temp === path ? err('BAD_INPUT') : ok(temp);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
 /** The first half of `atomicWrite`: the temp file. The caller commits it or discards it. */
 export function stageWrite(
   path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
@@ -358,43 +423,45 @@ export function stageWrite(
 ): Result<StagedFile> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
-  let temp: string;
-  try {
-    const name = nameFor(basename(path));
-    if (!name.ok) return name;
-    const parsed = parseStagingName(name.value);
-    if (!parsed.ok) return parsed;
-    temp = join(dirname(path), parsed.value);
-    if (temp === path) return err('BAD_INPUT');
-  } catch {
-    return err('IO_ERROR');
-  }
+  const name = stagingPath(path, nameFor);
+  if (!name.ok) return name;
+  const temp = name.value;
   let created: BigIntStats | undefined;
   // Only the file that this call made is removed. A file of another writer at the temp name stays.
-  const discard = (): void => {
+  const hookLimit = sync === false && system.busyLimitMs > 0 ? HOOK_FILE_WAIT_MS : undefined;
+  const discard = (limitMs = hookLimit): void => {
     if (created === undefined) return;
-    const left = inspectPrivate(temp, 'file');
-    if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
+    removePrivate(temp, { expected: created, limitMs });
     created = undefined;
   };
   const commit = (): Result<void> => {
-    try {
+    let previous: { target: BigIntStats | undefined; temp: BigIntStats } | undefined;
+    const move = (): Result<void> => {
       const after = inspectPrivate(path, 'file');
       if (!after.ok) return after;
-      const old = before.value;
       const current = after.value;
-      if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
+      if (previous === undefined && !sameFile(current, before.value).value) return err('CONCURRENT_CHANGE');
       const staged = inspectPrivate(temp, 'file');
+      if (staged.ok && previous !== undefined && !sameFileVersion(staged.value, previous.temp)) {
+        created = undefined;
+        return err('CONCURRENT_CHANGE');
+      }
+      if (previous !== undefined && !sameFileVersion(current, previous.target)) return err('CONCURRENT_CHANGE');
       if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
         return err('UNTRUSTED_FILE');
       }
+      previous = { target: current, temp: staged.value };
       renameSync(temp, path);
       created = undefined;
       return ok(undefined);
+    };
+    const end = hookLimit === undefined ? undefined : performance.now() + hookLimit;
+    try {
+      return whileBusy(move, hookLimit);
     } catch {
       return err('IO_ERROR');
     } finally {
-      discard();
+      discard(end === undefined ? undefined : end - performance.now());
     }
   };
   const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
@@ -433,11 +500,10 @@ export function readUserFile(path: string, maxBytes: number): Result<UserFile | 
   const before = statPath(path);
   if (!before.ok) return before;
   if (before.value === undefined) return ok(undefined);
-  const uid = BigInt(process.getuid?.() ?? -1);
-  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
+  if (!before.value.isFile() || !system.isOwn(before.value) || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    fd = openSync(path, constants.O_RDONLY | system.noFollow);
   } catch (cause) {
     switch (errorCode(cause)) {
       case 'ENOENT': return err('CONCURRENT_CHANGE');
@@ -447,7 +513,7 @@ export function readUserFile(path: string, maxBytes: number): Result<UserFile | 
   }
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n || stat.dev !== before.value.dev || stat.ino !== before.value.ino) {
+    if (!stat.isFile() || !system.isOwn(stat) || stat.nlink !== 1n || stat.dev !== before.value.dev || stat.ino !== before.value.ino) {
       return err('CONCURRENT_CHANGE');
     }
     if (stat.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
@@ -466,7 +532,7 @@ export function readUserFile(path: string, maxBytes: number): Result<UserFile | 
  * on disk before `beforeRename` runs. A failed check leaves the old file in place and removes the temp file.
  */
 export function replaceUserFile(
-  path: string, bytes: Uint8Array, mode: number, beforeRename: () => Result<void>,
+  path: string, bytes: Uint8Array, mode: number, beforeRename: () => Result<void>, rules: BusyRules = system,
 ): Result<void> {
   const name = stagingName(basename(path));
   if (!name.ok) return name;
@@ -479,24 +545,22 @@ export function replaceUserFile(
       return persist(fd, bytes);
     });
     if (!written.ok) return written;
-    const check = beforeRename();
-    if (!check.ok) return check;
-    const staged = statPath(temp);
-    if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
-      return err('UNTRUSTED_FILE');
-    }
-    renameSync(temp, path);
-    created = undefined;
-    return ok(undefined);
+    return whileBusy((): Result<void> => {
+      let check: Result<void>;
+      try { check = beforeRename(); } catch { return err('IO_ERROR'); }
+      if (!check.ok) return check;
+      const staged = statPath(temp);
+      if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
+        return err('UNTRUSTED_FILE');
+      }
+      renameSync(temp, path);
+      created = undefined;
+      return ok(undefined);
+    }, undefined, rules);
   } catch {
     return err('IO_ERROR');
   } finally {
-    if (created !== undefined) {
-      const left = statPath(temp);
-      if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) {
-        try { unlinkSync(temp); } catch { /* A leftover temp file is harmless. */ }
-      }
-    }
+    if (created !== undefined) removeChecked(() => statPath(temp), () => unlinkSync(temp), { expected: created, rules });
   }
 }
 
@@ -540,12 +604,12 @@ export function publishNewFile(
 export function syncDirectory(path: string): Result<void> {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | system.folderOnly);
   } catch {
     return err('IO_ERROR');
   }
   try {
-    fsyncSync(fd);
+    if (system.flushesFolders) fsyncSync(fd);
     return ok(undefined);
   } catch {
     return err('IO_ERROR');
@@ -560,32 +624,34 @@ export function syncDirectory(path: string): Result<void> {
  */
 export function renamePrivate(from: string, to: string): Result<void> {
   if (dirname(from) !== dirname(to)) return err('BAD_INPUT');
-  const source = inspectPrivate(from, 'file');
-  if (!source.ok) return source;
-  if (source.value === undefined) return err('NOT_FOUND');
-  const target = inspectPrivate(to, 'file');
-  if (!target.ok) return target;
+  let before: { readonly source: BigIntStats; readonly target: BigIntStats | undefined } | undefined;
+  let moved: Result<void>;
   try {
-    renameSync(from, to);
+    moved = whileBusy(() => {
+      const source = inspectPrivate(from, 'file');
+      if (!source.ok) return source;
+      if (source.value === undefined) return err(before === undefined ? 'NOT_FOUND' : 'CONCURRENT_CHANGE');
+      const target = inspectPrivate(to, 'file');
+      if (!target.ok) return target;
+      if (before !== undefined && (!sameFileVersion(source.value, before.source) || !sameFileVersion(target.value, before.target))) {
+        return err('CONCURRENT_CHANGE');
+      }
+      before = { source: source.value, target: target.value };
+      renameSync(from, to);
+      return ok(undefined);
+    });
   } catch {
     return err('IO_ERROR');
   }
-  return syncDirectory(dirname(to));
+  return moved.ok ? syncDirectory(dirname(to)) : moved;
 }
 
 /** Remove an empty private folder. A missing folder is ok; a link or a foreign folder is refused. */
 export function removePrivateDir(path: string): Result<void> {
-  const current = inspectPrivate(path, 'directory');
-  if (!current.ok) return current;
-  if (current.value === undefined) return ok(undefined);
-  try {
-    rmdirSync(path);
-    return ok(undefined);
-  } catch (cause) {
-    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');
-  }
+  return removeChecked(() => inspectPrivate(path, 'directory'), () => rmdirSync(path));
 }
 
+/** Remove a partial last line from a private file. */
 export function truncateToLastNewline(path: string): Result<void> {
   const result = withPrivateHandle(path, 'update', (fd, stat) => {
     if (stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return err('INPUT_TOO_LARGE');
@@ -665,7 +731,7 @@ export function listSourceDir(path: string, maxEntries: number): Result<readonly
   return listNames(path, maxEntries, () => {
     const stat = statPath(path);
     if (!stat.ok || stat.value === undefined) return stat;
-    return stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) ? stat : err('UNTRUSTED_FILE');
+    return stat.value.isDirectory() && system.isOwn(stat.value) ? stat : err('UNTRUSTED_FILE');
   });
 }
 
@@ -704,9 +770,11 @@ function descriptorIds(path: string, list: DescriptorLister): Result<readonly nu
 }
 
 // Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
-export function openFileDescriptors(list: DescriptorLister = readdirSync): Result<ReadonlyMap<number, BigIntStats>> {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd', list);
+export function openFileDescriptors(
+  list: DescriptorLister = readdirSync, rules: Pick<SystemRules, 'openFilesFolder'> = system,
+): Result<ReadonlyMap<number, BigIntStats>> {
+  if (rules.openFilesFolder === undefined) return err('IO_ERROR');
+  const ids = descriptorIds(rules.openFilesFolder, list);
   if (!ids.ok) return ids;
   const files = new Map<number, BigIntStats>();
   for (const fd of ids.value) {

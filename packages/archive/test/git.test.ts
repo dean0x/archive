@@ -7,9 +7,10 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { emptyRoot, initializedRoot } from '../../../tests/helpers/archive-project.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { statPath } from '../src/fsx.js';
-import { gitCommonDir, gitIgnored, gitTracked } from '../src/git.js';
+import { gitCommonDir, gitIgnored, gitTracked, gitWorktrees } from '../src/git.js';
 import { resolveHookProject, resolveProject } from '../src/project.js';
 import { projectFolders } from '../src/public-guards.js';
+import { rulesFor } from '../src/system.js';
 
 vi.mock('node:child_process', { spy: true });
 vi.mock('../src/fsx.js', { spy: true });
@@ -88,6 +89,22 @@ it('repeats the Git command when the only marker is above the reported top', () 
   expect(gitCalls.mock.calls[1]?.[1]).toContain(SUPERPROJECT);
 });
 
+it('refuses a layout when its Git folder is absent', () => {
+  const root = emptyRoot();
+  const missing = join(root, NAMES.gitDir);
+  gitCalls.mockReturnValueOnce(Buffer.from(`${missing}\n${missing}\n${root}\ntrue\nfalse\n`));
+
+  expect(gitCommonDir(root, {}, rulesFor('win32'))).toEqual(err('NOT_A_PROJECT'));
+});
+
+it('leaves a missing worktree out of the list', () => {
+  const root = emptyRoot();
+  const missing = join(root, 'absent');
+  gitCalls.mockReturnValueOnce(Buffer.from(`worktree ${root}\n\nworktree ${missing}\n\n`));
+
+  expect(gitWorktrees(root, rulesFor('win32'))).toEqual(ok([realpathSync.native(root)]));
+});
+
 it('resolves a linked worktree within its main checkout', () => {
   const main = emptyRoot(true);
   const linked = join(main, 'linked');
@@ -132,6 +149,17 @@ it.each([false, true])('opens a moved worktree only after a repair in the main c
   expect.soft(gitCommonDir(moved).ok).toBe(false);
   runGit(main, ['worktree', 'repair', moved]);
   expect(gitCommonDir(moved)).toEqual(ok(common));
+});
+
+it('refuses a linked worktree whose marker points to another file', () => {
+  const { admin, common, linked } = linkedCheckout();
+  const marker = join(linked, NAMES.gitDir);
+  const saved = `${marker}.saved`;
+  renameSync(marker, saved);
+  symlinkSync(saved, marker);
+  gitCalls.mockReturnValueOnce(Buffer.from(`${common}\n${admin}\n${linked}\ntrue\nfalse\n`));
+
+  expect(gitCommonDir(linked, {}, rulesFor('win32'))).toEqual(err('NOT_A_PROJECT'));
 });
 
 it.each(['absent', 'link'] as const)('refuses a worktree with an %s project record', form => {

@@ -1,4 +1,4 @@
-import fs, { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -6,9 +6,10 @@ import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, inspectPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
-  publishNewFile, readPrivateHead, renamePrivate, stagingName, statPath,
+  publishNewFile, readPrivateHead, removePrivate, renamePrivate, replaceUserFile, stagingName, statPath,
   truncateToLastNewline,
 } from '../src/fsx.js';
+import { rulesFor, system } from '../src/system.js';
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
@@ -278,16 +279,140 @@ it.runIf(hostLists)('fails closed if a listed descriptor has a status error othe
   }
 });
 
-it('fails closed on an unsupported platform without listing anything', () => {
-  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+it('fails closed on SunOS before it lists descriptors', () => {
   const list = vi.fn(() => ['0']);
-  try {
-    Object.defineProperty(process, 'platform', { value: 'win32' });
-    expect(openFileDescriptors(list)).toEqual(err('IO_ERROR'));
-  } finally {
-    if (original !== undefined) Object.defineProperty(process, 'platform', original);
-  }
+  expect(openFileDescriptors(list, rulesFor('sunos'))).toEqual(err('IO_ERROR'));
   expect(list).not.toHaveBeenCalled();
+});
+
+it('keeps a change to a held file and returns the check error', () => {
+  const file = join(root, 'user-file');
+  writeFileSync(file, 'before');
+  const rename = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  const wait = vi.spyOn(Atomics, 'wait').mockImplementation(() => {
+    writeFileSync(file, 'changed');
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  const result = replaceUserFile(file, Buffer.from('after'), 0o600, () =>
+    readFileSync(file, 'utf8') === 'before' ? ok(undefined) : err('CONCURRENT_CHANGE'), rulesFor('win32'));
+
+  expect(result).toEqual(err('CONCURRENT_CHANGE'));
+  expect(wait).toHaveBeenCalledTimes(1);
+  expect(rename).toHaveBeenCalledTimes(1);
+  expect(readFileSync(file, 'utf8')).toBe('changed');
+});
+
+it.each(['darwin', 'linux'] as const)('tries to replace and remove a held file only once on %s', host => {
+  const file = join(root, 'user-file');
+  const held = () => { throw Object.assign(new Error('File is held'), { code: 'EBUSY' }); };
+  const rename = vi.spyOn(fs, 'renameSync').mockImplementation(held);
+  const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(held);
+  const wait = vi.spyOn(Atomics, 'wait');
+  syncBuiltinESMExports();
+
+  expect(replaceUserFile(file, Buffer.from('after'), 0o600, () => ok(undefined), rulesFor(host)))
+    .toEqual(err('IO_ERROR'));
+  expect(rename).toHaveBeenCalledTimes(1);
+  expect(unlink).toHaveBeenCalledTimes(1);
+  expect(wait).not.toHaveBeenCalled();
+});
+
+it('keeps a new file at the name of a held file', () => {
+  const file = join(root, 'held');
+  const next = join(root, 'next');
+  writeFileSync(file, 'first', { mode: 0o600 });
+  writeFileSync(next, 'second', { mode: 0o600 });
+  vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EPERM' });
+  });
+  vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+    fs.renameSync(next, file);
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  expect(removePrivate(file, { rules: rulesFor('win32') })).toEqual(err('CONCURRENT_CHANGE'));
+  expect(readFileSync(file, 'utf8')).toBe('second');
+});
+
+it.each(['delete', 'replace', 'move'] as const)('keeps an edit to a held private file after %s', operation => {
+  const file = join(root, 'held');
+  const source = join(root, 'source');
+  const edit = operation === 'delete' ? 'edit' : 'edited';
+  writeFileSync(file, 'before', { mode: 0o600 });
+  utimesSync(file, 1, 1);
+  writeFileSync(source, 'new', { mode: 0o600 });
+  const { busyLimitMs } = system;
+  Object.defineProperty(system, 'busyLimitMs', { value: rulesFor('win32').busyLimitMs });
+  vi.spyOn(performance, 'now').mockReturnValue(0);
+  vi.spyOn(fs, operation === 'delete' ? 'unlinkSync' : 'renameSync').mockImplementationOnce(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+    writeFileSync(file, edit);
+    utimesSync(file, 1, operation === 'delete' ? 1 : 2);
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  try {
+    const run = { delete: () => removePrivate(file), replace: () => atomicWrite(file, 'new'), move: () => renamePrivate(source, file) };
+    expect.soft(run[operation]()).toEqual(err('CONCURRENT_CHANGE'));
+    expect(existsSync(file) && readFileSync(file, 'utf8')).toBe(edit);
+  } finally {
+    Object.defineProperty(system, 'busyLimitMs', { value: busyLimitMs });
+  }
+});
+
+it('limits the number of attempts even if the clock stops', () => {
+  const file = join(root, 'held');
+  writeFileSync(file, 'first', { mode: 0o600 });
+  vi.spyOn(performance, 'now').mockReturnValue(0);
+  vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+  let attempts = 0;
+  vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {
+    attempts += 1;
+    if (attempts <= 20) throw Object.assign(new Error('File is held'), { code: 'EBUSY' });
+  });
+  syncBuiltinESMExports();
+
+  expect(removePrivate(file, { rules: rulesFor('win32') })).toEqual(err('IO_ERROR'));
+  expect(attempts).toBeGreaterThan(1);
+  expect(attempts).toBeLessThanOrEqual(20);
+});
+
+it('does not retry a delete after a disk error', () => {
+  const file = join(root, 'file');
+  writeFileSync(file, 'first', { mode: 0o600 });
+  vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+    throw Object.assign(new Error('Disk error'), { code: 'EIO' });
+  });
+  syncBuiltinESMExports();
+
+  expect(removePrivate(file, { rules: rulesFor('win32') })).toEqual(err('IO_ERROR'));
+  expect(existsSync(file)).toBe(true);
+});
+
+it('does not retry a file after a late wake', () => {
+  const file = join(root, 'held');
+  writeFileSync(file, 'first', { mode: 0o600 });
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+    throw Object.assign(new Error('File is held'), { code: 'EACCES' });
+  });
+  vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+    now = 31;
+    return 'timed-out';
+  });
+  syncBuiltinESMExports();
+
+  expect(removePrivate(file, { rules: rulesFor('win32'), limitMs: 30 })).toEqual(err('IO_ERROR'));
+  expect(existsSync(file)).toBe(true);
 });
 
 it('reads only the head of a private file and refuses a link', () => {

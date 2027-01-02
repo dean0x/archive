@@ -1,5 +1,4 @@
 import { isUtf8 } from 'node:buffer';
-import { realpathSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -7,9 +6,10 @@ import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import {
   createPrivate, inspectPrivate, publishNewFile, readPrivate, readUserFile, removePrivate, repairPublishedFile,
-  replaceUserFile, statPath, syncDirectory,
+  replaceUserFile, sameFileVersion, statPath, syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
+import { system } from '../system.js';
 
 /**
  * Add, remove or replace one member or one list element of a JSON file that a person and another tool own. An addition
@@ -687,15 +687,15 @@ export interface FileInsertOptions extends FileChangeOptions {
 export function ownFolder(folder: string): Result<BigIntStats | undefined> {
   const stat = statPath(folder);
   if (!stat.ok || stat.value === undefined) return stat;
-  const own = stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) &&
-    (stat.value.mode & 0o022n) === 0n;
+  const own = stat.value.isDirectory() && system.isOwn(stat.value) &&
+    system.modeBits(stat.value, 0o022) === 0;
   return own ? stat : err('UNTRUSTED_FILE');
 }
 
 /** The real path of a folder. A link above it is followed here, and the caller checks that the answer stays. */
 function realFolder(folder: string): string | undefined {
   try {
-    return realpathSync(folder);
+    return system.realPath(folder);
   } catch {
     return undefined;
   }
@@ -878,7 +878,13 @@ export function insertIntoFile(
   let made: BigIntStats | undefined;
   const written = writeOver(opened.value, file, bytes, {
     prepare: () => {
-      if (!kept) {
+      if (made !== undefined) {
+        const current = inspectPrivate(backup, 'file');
+        if (!current.ok || !sameFileVersion(current.value, made)) {
+          made = undefined;
+          return err('CONCURRENT_CHANGE');
+        }
+      } else if (!kept) {
         const copy = writeNew(backup, file.bytes);
         if (!copy.ok) return copy;
         made = copy.value;

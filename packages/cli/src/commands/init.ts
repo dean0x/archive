@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
@@ -76,7 +77,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
   const path = parseConsentPath(env[NAMES.consentFileEnv]);
-  const consentFile = path.ok ? path.value : undefined;
+  const consentFile = path.ok && isAbsolute(path.value) ? path.value : undefined;
   if (standAlone && managed) return failure('BAD_INPUT');
   if (standAlone && context.terminal !== true) {
     return { exitCode: 1, stdout: [], stderr: ['BAD_INPUT: Run archive init --stand-alone in a terminal.'] };
