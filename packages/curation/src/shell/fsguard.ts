@@ -565,8 +565,8 @@ export function diskIdentity(path: string): Result<string | undefined> {
 }
 
 /**
- * Select the first entry named `name`. Resolve its parent but keep the name of a symbolic link.
- * The caller bounds the list.
+ * Select the first program on the bounded list. Keep the launcher path for a link or a Windows program.
+ * On Windows, `null` means that the search found only an unknown launcher.
  */
 export function findOnPath(
   dirs: readonly string[], name: string, windows = false,
@@ -623,7 +623,10 @@ function findWindowsProgram(dirs: readonly string[], name: string): Result<{ pat
 
 const ownsExecutable = (stat: BigIntStats): boolean => stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
 
-/** Resolve a symbolic link that this user or root owns. Its parent must be a physical path. */
+/**
+ * Check the launcher and its physical parent before and after the lookup. On POSIX the user or root must own the link.
+ * On Windows use the executable itself or the npm program next to the launcher. Never read or start the command file.
+ */
 export function launcherTarget(path: string, windows = false): Result<string> {
   const parent = dirname(path);
   const npm = windows && /\\claude\.cmd$/iu.test(path);
@@ -647,9 +650,9 @@ export function launcherTarget(path: string, windows = false): Result<string> {
 }
 
 /**
- * The identity of an executable that curation may launch. The path must be its own physical path, so no link lies
- * on the way. The leaf must be a regular file that this user or root owns, with an execute bit and no write bit
- * for the group or for others. An absent file is `NOT_FOUND`. Any other doubt is `UNTRUSTED_FILE`.
+ * Require a regular file at its own physical path. On POSIX the user or root must own it, with an execute bit
+ * and no write bit for the group or for others. On Windows require an `.exe`. The caller checks its location.
+ * An absent file is `NOT_FOUND`. Any other doubt is `UNTRUSTED_FILE`.
  */
 export function inspectExecutable(path: string, windows = false): Result<BigIntStats> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');

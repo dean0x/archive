@@ -1087,6 +1087,27 @@ describe('the Windows stop handle', () => {
     expect(await stopped).toEqual(ok(undefined));
   });
 
+  it.each([
+    { pid: 123, signalCode: 'SIGTERM' as const },
+    { pid: undefined, signalCode: null },
+    { pid: 0, signalCode: null },
+    { pid: -1, signalCode: null },
+    { pid: 1.5, signalCode: null },
+  ])('does not stop a tree without a live process ID: %o', async state => {
+    const { child, events, kills } = stuckChild();
+    const processState = Object.assign(child, { ...state, exitCode: null });
+    const stopTree = vi.fn();
+    const run = watch(processState, '', {
+      system: 'windows', stopTree, runner: CLAUDE_CODE,
+      timers: { set: () => () => undefined }, limits: { runMs: 100, killMs: 10 },
+    });
+    const stopped = run.stop();
+    events.emit('close', null);
+    expect(await stopped).toEqual(ok(undefined));
+    expect(stopTree).not.toHaveBeenCalled();
+    expect(kills).toEqual([]);
+  });
+
   it('tries the tree again before forcing the root and bounds the wait for exit', async () => {
     const { child, kills } = stuckChild();
     const processState = Object.assign(child, { pid: 123, exitCode: null, signalCode: null });

@@ -455,6 +455,26 @@ describe('the note of a set program that is gone', () => {
     expect(programs.starts()).toEqual([]);
   });
 
+  it('reports an unsupported install only when the recorded Claude Code also cannot start', () => {
+    const env = createTestProject();
+    const programs = standIns('claude');
+    const lifecycle = lifecycleFor(programs);
+    good(install(env.project, depsFor(programs)));
+    const before = records(env);
+    const find = vi.spyOn(executable, 'locateProgram').mockReturnValue(curationErr('CURATION_LAUNCHER'));
+    try {
+      expect(lifecycle.missingRunnerNote(env.project, true)).toBeUndefined();
+      programs.remove('claude');
+      expect(lifecycle.install(env.project).ok).toBe(true);
+      expect(records(env)).toEqual(before);
+      expect(lifecycle.missingRunnerNote(env.project, true)).toContain('not supported on Windows');
+      expect(lifecycle.missingRunnerNote(env.project)).toContain('The lessons wait.');
+      expect(programs.starts()).toEqual([]);
+    } finally {
+      find.mockRestore();
+    }
+  });
+
   it('is absent while the program is on the search path, or while the recorded one can still start', () => {
     const env = createTestProject();
     const programs = standIns('codex');
