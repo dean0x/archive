@@ -10,7 +10,7 @@ The curator reads your past sessions in the background. It keeps a short list of
 | Way to work | `lesson` | A method that works in this project |
 
 `archive curation status`, `list`, `show`, and `archive doctor` read both store formats without a change.
-If `archive doctor` reports `recovery-needed` after a hard stop, run `archive init` to recover the lessons store.
+If `archive doctor` reports `recovery-needed` after a hard stop, run the command that it names to recover the lessons store. The next lesson job also does it.
 Session start and `archive notes` read notes from the index.
 The first write to an old store upgrades it to format 2.
 If DevFlow manages the project, run that write with `devflow archive …`, or end managed mode with `archive init --stand-alone`.

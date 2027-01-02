@@ -1,15 +1,16 @@
-import { chmodSync, existsSync, linkSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
-import { NAMES } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { OTHER_ID, emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { builtBin } from '../../../tests/helpers/built-bin.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js';
-import { deadlineIn, openStore } from '../../curation/src/shell/db.js';
+import { closeStore, deadlineIn, openStore, withTx } from '../../curation/src/shell/db.js';
+import { archive } from '../../curation/src/shell/ports.js';
 
 const child = fileURLToPath(new URL('../../../tests/helpers/lesson-write-child.ts', import.meta.url));
 const storeDir = join(NAMES.gitDir, NAMES.gitStoreDir);
@@ -83,16 +84,68 @@ it('reports how to recover the lessons without changing the store', () => {
   expect(run(env.root, [builtBin, 'doctor']).stdout).toContain('"store": {\n    "state": "open"');
 });
 
+/** The end of a journal that names a second file. SQLite removes that file after the recovery. */
+function secondFile(name: string): Buffer {
+  const text = Buffer.from(name);
+  const numbers = Buffer.alloc(8);
+  numbers.writeUInt32BE(text.length, 0);
+  numbers.writeUInt32BE(text.reduce((sum, byte) => sum + byte, 0), 4);
+  return Buffer.concat([Buffer.alloc(4), text, numbers, Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])]);
+}
+
+function setPageSize(journal: string): void {
+  const bytes = readFileSync(journal);
+  bytes.writeUInt32BE(1024, 24);
+  writeFileSync(journal, bytes);
+}
+
+it('names the command of DevFlow in a project that DevFlow manages', () => {
+  const env = withLesson();
+  const consent = join(env.root, 'fixture-consent.json');
+  writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(env.root, NAMES.gitDir)]: { state: 'on', id: 'a'.repeat(32), at: '2026-12-14T00:01:00.000Z' },
+  } }), { mode: 0o600 });
+  const managed = { ...fake().env, [NAMES.consentFileEnv]: consent };
+  expect(run(env.root, [builtBin, 'init'], managed)).toMatchObject({ status: 0, stderr: '' });
+  stopWrite(env);
+  const before = [readFileSync(env.path), readFileSync(env.journal)];
+
+  expect(run(env.root, [builtBin, 'doctor']).stdout).toContain('Run devflow archive --enable --project to recover the lessons store.');
+  expect(run(env.root, [builtBin, 'uninstall'])).toMatchObject({ status: 1, stderr: expect.stringContaining('UPGRADE_MANAGED:') });
+  expect([readFileSync(env.path), readFileSync(env.journal)]).toEqual(before);
+
+  expect(run(env.root, [builtBin, 'init'], managed)).toMatchObject({ status: 0, stderr: '' });
+  expect(existsSync(env.journal)).toBe(false);
+});
+
+it('keeps a second file that the journal names', () => {
+  const env = withLesson();
+  stopWrite(env);
+  const other = join(env.root, 'other.txt');
+  writeFileSync(other, 'text', { mode: 0o600 });
+  appendFileSync(env.journal, secondFile(other));
+  const before = [readFileSync(env.path), readFileSync(env.journal)];
+
+  expect(run(env.root, [builtBin, 'init'])).toMatchObject({ status: 1, stderr: expect.stringContaining('IO_ERROR:') });
+  expect(readFileSync(other, 'utf8')).toBe('text');
+  expect([readFileSync(env.path), readFileSync(env.journal)]).toEqual(before);
+});
+
 it.each([
   ['open permissions', (journal: string) => chmodSync(journal, 0o644), 'UNTRUSTED_FILE'],
   ['two links', (journal: string) => linkSync(journal, `${journal}.link`), 'UNTRUSTED_FILE'],
   ['a damaged header', (journal: string) => truncateSync(journal, 12), 'IO_ERROR'],
+  ['no pages', (journal: string) => truncateSync(journal, readFileSync(journal).readUInt32BE(20)), 'IO_ERROR'],
+  ['another page size', setPageSize, 'IO_ERROR'],
 ] as const)('keeps the lessons files when the journal has %s', (_name, change, code) => {
   const env = withLesson();
   stopWrite(env);
   change(env.journal);
   const before = [readFileSync(env.path), readFileSync(env.journal)];
 
+  const diagnosis = run(env.root, [builtBin, 'doctor']).stdout;
+  expect(diagnosis).toContain('"state": "refused"');
+  expect(diagnosis).not.toContain('to recover the lessons store');
   expect(run(env.root, [builtBin, 'init'])).toMatchObject({ status: 1, stderr: expect.stringContaining(`${code}:`) });
   expect([readFileSync(env.path), readFileSync(env.journal)]).toEqual(before);
 });
@@ -115,13 +168,40 @@ it('leaves a live writer and its journal in place when the wait ends', async () 
     expect(await writer.ready).toBe(true);
     const before = readFileSync(env.journal);
 
-    expect(openStore(unwrap(checkActiveProject(env.root)), { deadline: deadlineIn(100) }))
+    const opened = openStore(unwrap(checkActiveProject(env.root)), { deadline: deadlineIn(1_000) });
+    if (!opened.ok) throw new Error(opened.error.code);
+    expect(withTx(opened.value, { mode: 'write', deadline: deadlineIn(100) }, () => ok(undefined)))
       .toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    closeStore(opened.value);
     expect(readFileSync(env.journal).equals(before)).toBe(true);
   } finally {
     writeFileSync(join(env.root, done), '');
     expect(await writer.exit).toBe(0);
   }
+});
+
+it('opens the lessons store when another process recovers it first', () => {
+  const env = withLesson();
+  stopWrite(env);
+  let checks = 0;
+  const other = {
+    guardPath: (...args: Parameters<typeof archive.guardPath>) => {
+      // The second check of the journal is the start of the recovery.
+      if (args[1].endsWith(NAMES.journalSuffix) && (checks += 1) === 2) {
+        const db = new DatabaseSync(env.path);
+        db.prepare('SELECT project FROM identity').get();
+        db.close();
+        expect(existsSync(env.journal)).toBe(false);
+      }
+      return archive.guardPath(...args);
+    },
+  };
+
+  const opened = openStore(unwrap(checkActiveProject(env.root)), { deadline: deadlineIn(1_000), archive: other });
+
+  expect(checks).toBe(2);
+  expect(opened.ok).toBe(true);
+  if (opened.ok) closeStore(opened.value);
 });
 
 it('purges the lessons store after a hard stop', () => {

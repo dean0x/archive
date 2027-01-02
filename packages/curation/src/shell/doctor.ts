@@ -13,7 +13,7 @@ import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
-import { STORE_DIR, STORE_FILE, withTx } from './db.js';
+import { STORE_DIR, STORE_FILE, recoveryCommand, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
 import type { Refusal, SwitchEnv } from './devflow-switch.js';
@@ -25,6 +25,7 @@ import type { ArchivePort } from './ports.js';
 import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
 import { strayEntries } from './purge-files.js';
+import { callDeadline } from './purge-tx.js';
 import { damaged, int } from './rows.js';
 import { curatorStatus, readRunnerState } from './runner-choice.js';
 import { createVersionRunner } from './spawn.js';
@@ -101,12 +102,6 @@ const checkOf = (result: ShellResult<unknown>): Check => {
   const contract = toContractResult(result);
   return contract.ok ? 'ok' : contract.error.code;
 };
-
-function storeState(code: string): DoctorReport['store']['state'] {
-  if (code === 'NOT_FOUND') return 'absent';
-  if (code === 'CURATION_STORE_JOURNAL') return 'recovery-needed';
-  return 'refused';
-}
 
 interface StoreFacts {
   readonly upgradePending: boolean;
@@ -227,7 +222,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const anchor = deps.archive.readAnchorSibling(p, INSTALL_RECORD_NAME);
   const opened = withStore(p, deps, (store, deadline) => readFacts(store, p, deps, deadline), 'read');
   const facts = opened.ok ? opened.value : undefined;
-  const needsRecovery = !opened.ok && opened.error.code === 'CURATION_STORE_JOURNAL';
+  const command = !opened.ok && opened.error.code === 'CURATION_STORE_JOURNAL'
+    ? recoveryCommand(p, { archive: deps.archive, deadline: callDeadline(deps) }) : undefined;
+  const refusedState = command !== undefined ? 'recovery-needed' : 'refused';
+  const closedState = !opened.ok && opened.error.code === 'NOT_FOUND' ? 'absent' : refusedState;
   const stray = strayEntries(p, deps.archive);
   const program = executableOf(p, deps);
   const { executable, row } = program;
@@ -250,10 +248,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
     store: {
-      state: opened.ok ? 'open' : storeState(opened.error.code),
+      state: opened.ok ? 'open' : closedState,
       check: opened.ok || opened.error.code === 'NOT_FOUND' ? 'ok' : checkOf(opened),
       ...(facts?.upgradePending === true ? { upgradeNote: 'The store waits for the format 2 upgrade.' } : {}),
-      ...(needsRecovery ? { recoveryNote: 'Run archive init to recover the lessons store.' } : {}),
+      ...(command === undefined ? {} : { recoveryNote: `Run ${command} to recover the lessons store.` }),
     },
     identity: facts?.identity ?? null,
     pending: { forgetRows: facts?.forgetRows ?? 0, purgeDebt: facts?.purgeDebt ?? false },
