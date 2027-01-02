@@ -8,7 +8,7 @@ export const ERROR_CODES = Object.freeze([
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 export const ERROR_MESSAGES = Object.freeze({
-  NOT_A_PROJECT: 'This folder does not identify a supported project.',
+  NOT_A_PROJECT: 'This folder does not identify a supported project. If you moved a linked worktree by hand, run git worktree repair <new path> in the main checkout.',
   ROOT_REFUSED: 'This folder cannot be a project root.',
   NOT_ACTIVE: 'The project is not active.',
   UNTRUSTED_FILE: 'A project file or folder did not pass its checks.',

@@ -98,14 +98,15 @@ it('resolves a linked worktree within its main checkout', () => {
   expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
 });
 
-function linkedCheckout() {
+function linkedCheckout(relativePaths = false) {
   const main = emptyRoot(true);
   const linked = join(emptyRoot(), 'linked');
   runGit(main, ['commit', '--allow-empty', '-m', 'fixture']);
+  if (relativePaths) runGit(main, ['config', 'worktree.useRelativePaths', 'true']);
   runGit(main, ['worktree', 'add', '--detach', linked]);
   const common = join(main, NAMES.gitDir);
   const admin = join(common, NAMES.gitWorktreesDir, 'linked');
-  return { admin, common, linked };
+  return { admin, common, linked, main };
 }
 
 it.each([false, true])('opens a linked worktree through a linked folder (relative: %s)', relativePath => {
@@ -120,13 +121,16 @@ it.each([false, true])('opens a linked worktree through a linked folder (relativ
   expect(gitCalls).toHaveBeenCalledTimes(2);
 });
 
-it('opens a moved worktree only after Git repairs it', () => {
-  const { linked, common } = linkedCheckout();
-  const moved = `${linked}-moved`;
+it.each([false, true])('opens a moved worktree only after a repair in the main checkout (relative paths: %s)', relativePaths => {
+  const { linked, common, main } = linkedCheckout(relativePaths);
+  // Another folder depth makes a relative link of the worktree point to no folder.
+  const parent = join(emptyRoot(), 'one', 'two');
+  mkdirSync(parent, { recursive: true });
+  const moved = join(parent, 'moved');
   renameSync(linked, moved);
 
-  expect.soft(gitCommonDir(moved)).toEqual(err('NOT_A_PROJECT'));
-  runGit(moved, ['worktree', 'repair']);
+  expect.soft(gitCommonDir(moved).ok).toBe(false);
+  runGit(main, ['worktree', 'repair', moved]);
   expect(gitCommonDir(moved)).toEqual(ok(common));
 });
 

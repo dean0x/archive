@@ -42,7 +42,7 @@ Claude Code's own memory stays as you set it. To turn off Claude Code's auto mem
 
 ## Where the store is
 
-`init` puts a new store in `archive-store/` in the Git common folder. Linked worktrees that the project lists share this store. If you moved a worktree by hand, run `git worktree repair` in it. Delete the clone and you delete its store. A second clone has its own store. A folder without Git uses `.archive/` in the project folder.
+`init` puts a new store in `archive-store/` in the Git common folder. Linked worktrees that the project lists share this store. If you moved a worktree by hand, run `git worktree repair <new path>` in the main checkout. If you give the path of a copy of a worktree, only the copy opens the archive after that. Delete the clone and you delete its store. A second clone has its own store. A folder without Git uses `.archive/` in the project folder.
 
 Git does not list, add or clean data in the common store. `git clean -fdx` can remove a legacy `.archive/` store. [Upgrade notes](commands.md#upgrade-notes) tells you when a Git project uses such a store.
 
