@@ -62,7 +62,12 @@ export interface DoctorReport extends CallSummary {
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
-  readonly store: { readonly state: 'absent' | 'open' | 'refused'; readonly check: Check; readonly upgradeNote?: string };
+  readonly store: {
+    readonly state: 'absent' | 'open' | 'refused' | 'recovery-needed';
+    readonly check: Check;
+    readonly upgradeNote?: string;
+    readonly recoveryNote?: string;
+  };
   readonly identity: { readonly enabled: boolean; readonly generation: number; readonly revision: number } | null;
   readonly pending: { readonly forgetRows: number; readonly purgeDebt: boolean };
   readonly parkedBatches: number;
@@ -96,6 +101,12 @@ const checkOf = (result: ShellResult<unknown>): Check => {
   const contract = toContractResult(result);
   return contract.ok ? 'ok' : contract.error.code;
 };
+
+function storeState(code: string): DoctorReport['store']['state'] {
+  if (code === 'NOT_FOUND') return 'absent';
+  if (code === 'CURATION_STORE_JOURNAL') return 'recovery-needed';
+  return 'refused';
+}
 
 interface StoreFacts {
   readonly upgradePending: boolean;
@@ -216,6 +227,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const anchor = deps.archive.readAnchorSibling(p, INSTALL_RECORD_NAME);
   const opened = withStore(p, deps, (store, deadline) => readFacts(store, p, deps, deadline), 'read');
   const facts = opened.ok ? opened.value : undefined;
+  const needsRecovery = !opened.ok && opened.error.code === 'CURATION_STORE_JOURNAL';
   const stray = strayEntries(p, deps.archive);
   const program = executableOf(p, deps);
   const { executable, row } = program;
@@ -238,9 +250,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
     store: {
-      state: opened.ok ? 'open' : opened.error.code === 'NOT_FOUND' ? 'absent' : 'refused',
+      state: opened.ok ? 'open' : storeState(opened.error.code),
       check: opened.ok || opened.error.code === 'NOT_FOUND' ? 'ok' : checkOf(opened),
       ...(facts?.upgradePending === true ? { upgradeNote: 'The store waits for the format 2 upgrade.' } : {}),
+      ...(needsRecovery ? { recoveryNote: 'Run archive init to recover the lessons store.' } : {}),
     },
     identity: facts?.identity ?? null,
     pending: { forgetRows: facts?.forgetRows ?? 0, purgeDebt: facts?.purgeDebt ?? false },

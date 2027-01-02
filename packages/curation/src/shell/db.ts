@@ -139,7 +139,7 @@ type StoreFiles = {
   readonly db: BigIntStats | undefined;
   // A -wal or -shm file never belongs to a store in rollback mode.
   readonly walOrShm: boolean;
-  readonly journal: boolean;
+  readonly journal: BigIntStats | undefined;
 };
 
 // A committer in another process deletes the -journal file while this process looks at it. The file then shows
@@ -178,16 +178,16 @@ function guardStore(
   if (!dirGuard.ok) return dirGuard;
   const dir = inspectLeaf(storePath(p, STORE_DIR), 'directory');
   if (!dir.ok) return dir;
-  if (dir.value === undefined) return ok({ dirExists: false, db: undefined, walOrShm: false, journal: false });
+  if (dir.value === undefined) return ok({ dirExists: false, db: undefined, walOrShm: false, journal: undefined });
   let db: BigIntStats | undefined;
   let walOrShm = false;
-  let journal = false;
+  let journal: BigIntStats | undefined;
   for (const suffix of ['', ...SIDECARS]) {
     const rel = join(STORE_DIR, `${STORE_FILE}${suffix}`);
     const leaf = checkSidecar(p, guard, mode, rel, deadline);
     if (!leaf.ok) return leaf;
     if (suffix === '') db = leaf.value;
-    else if (suffix === NAMES.journalSuffix) journal = leaf.value !== undefined;
+    else if (suffix === NAMES.journalSuffix) journal = leaf.value;
     else walOrShm = walOrShm || leaf.value !== undefined;
   }
   if (db === undefined && (walOrShm || journal)) {
@@ -253,11 +253,12 @@ function isKnownStore(db: DatabaseSync, p: ProjectRef, version: StoreVersion): b
  * in one deferred transaction: one lock step, one wait of the remaining deadline and one snapshot.
  * The transaction always ends, with a rollback when a read fails.
  */
-function verifyStore(db: DatabaseSync, p: ProjectRef, deadline: StoreDeadline): ShellResult<StoreVersion> {
+function verifyStore(db: DatabaseSync, p: ProjectRef, deadline: StoreDeadline, recover = false): ShellResult<StoreVersion> {
   let begun = false;
   try {
     limitWait(db, deadline);
-    db.exec('BEGIN');
+    // A journal can belong to a live writer. Take the write lock before the checks in that case.
+    db.exec(recover ? 'BEGIN IMMEDIATE' : 'BEGIN');
     begun = true;
     const version = db.prepare('PRAGMA user_version').get()?.user_version;
     const known = knownVersion(version) && isKnownStore(db, p, version);
@@ -511,46 +512,85 @@ function discardCreated(p: ProjectRef, guard: StoreArchive, created: BigIntStats
   removeCreatedEmptyFile(storePath(p, join(STORE_DIR, STORE_FILE)), created);
 }
 
-/**
- * Verify an existing store through a read-only connection first. SQLite cannot recover a hot rollback
- * journal on that connection, so a store with a pending recovery is refused before any change.
- */
+const JOURNAL_MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+const JOURNAL_HEADER_BYTES = 28;
+
+function isBlockSize(size: number): boolean {
+  return size >= 512 && size <= 65_536 && (size & (size - 1)) === 0;
+}
+
+/** Refuse a malformed journal header before SQLite can discard it. SQLite checks the records. */
+function checkJournal(path: string, expected: BigIntStats): ShellResult<void> {
+  const head = readLeadingBytes(path, expected, JOURNAL_HEADER_BYTES);
+  if (!head.ok) return head;
+  const bytes = head.value;
+  // A writer can have a journal whose header is not yet synced. SQLite owns that journal too.
+  if (bytes.length === 0 || bytes[0] === 0) return ok(undefined);
+  if (bytes.length !== JOURNAL_HEADER_BYTES || !bytes.subarray(0, JOURNAL_MAGIC.length).equals(JOURNAL_MAGIC)) {
+    return curationErr('CURATION_STORE_JOURNAL');
+  }
+  const sector = bytes.readUInt32BE(20);
+  const page = bytes.readUInt32BE(24);
+  return isBlockSize(sector) && isBlockSize(page) && expected.size >= BigInt(sector)
+    ? ok(undefined) : curationErr('CURATION_STORE_JOURNAL');
+}
+
+function openVerified(
+  p: ProjectRef, path: string, expected: BigIntStats, access: 'read' | 'write' | 'recover', deadline: StoreDeadline,
+): ShellResult<{ readonly db: DatabaseSync; readonly version: StoreVersion }> {
+  const connection = connect(path, expected, access === 'read', deadline);
+  if (!connection.ok) return connection;
+  const db = connection.value;
+  const verified = verifyStore(db, p, deadline, access === 'recover');
+  if (verified.ok) return ok({ db, version: verified.value });
+  discard(db);
+  return verified;
+}
+
+/** A read never changes a file. Only a writer lets SQLite recover a guarded journal. */
 function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'write'): ShellResult<Store> {
   const guard = options.archive ?? archive;
   return withUmask(PRIVATE_UMASK, () => {
     const files = guardStore(p, guard, mode, options.deadline);
     if (!files.ok) return files;
     if (files.value.walOrShm) return curationErr('CURATION_STORE_FOREIGN');
-    if (files.value.db === undefined) return err('NOT_FOUND');
+    const expected = files.value.db;
+    if (expected === undefined) return err('NOT_FOUND');
     const path = storePath(p, join(STORE_DIR, STORE_FILE));
-    const header = checkHeader(path, files.value.db);
+    const header = checkHeader(path, expected);
     if (!header.ok) return header;
 
-    const reader = connect(path, files.value.db, true, options.deadline);
-    if (!reader.ok) return reader;
-    const verified = verifyStore(reader.value, p, options.deadline);
-    if (!verified.ok) {
-      discard(reader.value);
-      return verified;
+    if (mode === 'read' || files.value.journal === undefined) {
+      const reader = openVerified(p, path, expected, 'read', options.deadline);
+      if (!reader.ok) return reader;
+      if (mode === 'read') return settle(p, path, 'read', reader.value.db, options, reader.value.version);
+      discard(reader.value.db);
     }
-    if (mode === 'read') return settle(p, path, 'read', reader.value, options, verified.value);
-    discard(reader.value);
-    const writer = connect(path, files.value.db, false, options.deadline);
+
+    const current = guardStore(p, guard, 'write', options.deadline);
+    if (!current.ok) return current;
+    if (current.value.walOrShm) return curationErr('CURATION_STORE_FOREIGN');
+    if (!sameFile(current.value.db, expected)) return err('NOT_ACTIVE');
+    const currentHeader = checkHeader(path, expected);
+    if (!currentHeader.ok) return currentHeader;
+    const journal = current.value.journal;
+    if (journal !== undefined) {
+      if (files.value.journal !== undefined && !sameFile(journal, files.value.journal)) return err('CONCURRENT_CHANGE');
+      const checked = checkJournal(`${path}${NAMES.journalSuffix}`, journal);
+      if (!checked.ok) return checked;
+    }
+    const writer = openVerified(p, path, expected, journal === undefined ? 'write' : 'recover', options.deadline);
     if (!writer.ok) return writer;
-    const again = verifyStore(writer.value, p, options.deadline);
-    if (!again.ok) {
-      discard(writer.value);
-      return again;
-    }
-    if (again.value === LEGACY_VERSION) {
-      const safe = applySafetyPragmas(writer.value);
-      const upgraded = safe.ok ? upgradeStore(writer.value, p, options) : safe;
+    const { db, version } = writer.value;
+    if (version === LEGACY_VERSION) {
+      const safe = applySafetyPragmas(db);
+      const upgraded = safe.ok ? upgradeStore(db, p, options) : safe;
       if (!upgraded.ok) {
-        discard(writer.value);
+        discard(db);
         return upgraded;
       }
     }
-    return settle(p, path, 'write', writer.value, options, SCHEMA_VERSION);
+    return settle(p, path, 'write', db, options, SCHEMA_VERSION);
   });
 }
 
@@ -593,7 +633,7 @@ export function checkStoreUpgrade(p: ProjectRef, options: StoreOptions): ShellRe
  */
 export function hasLeftoverJournal(p: ProjectRef, options: StoreOptions): ShellResult<boolean> {
   const files = guardStore(p, options.archive ?? archive, 'read', options.deadline);
-  return files.ok ? ok(files.value.journal) : files;
+  return files.ok ? ok(files.value.journal !== undefined) : files;
 }
 
 export function closeStore(store: Store): Result<void> {
