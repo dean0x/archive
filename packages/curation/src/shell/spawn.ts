@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import type { ChildProcess, SpawnOptions, SpawnSyncOptions, SpawnSyncReturns } from 'node:child_process';
 import { dirname, join, win32 } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
@@ -107,7 +107,10 @@ export interface VersionDeps {
   readonly trusted?: TrustedCheck;
 }
 
-/** Run `--version` in the folder of the checked program. Limit the time and the size of the reply. */
+/**
+ * Run `--version` in the folder of the checked program. Limit the time and the size of the reply.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
+ */
 export function probeVersion(path: string, env: NodeJS.ProcessEnv): Result<string> {
   try {
     const stdout = execFileSync(path, ['--version'], {
@@ -142,6 +145,7 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
 /**
  * Ask the program by its status command whether it is signed in. The command has the limits of the version probe and
  * no input, and it starts by argv with no shell. A program with no such command passes: its answer says it.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
  */
 function askSignIn(check: SignInCheck, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
   if (check.by === 'answer') return ok(undefined);
@@ -179,7 +183,8 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
 export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'> &
   Partial<Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>>;
 export type SpawnChild = (file: string, args: readonly string[], options: SpawnOptions) => ChildLike;
-export type StopTree = (pid: number) => void;
+/** Return true if the tree stopped or the program already ended. */
+export type StopTree = (pid: number) => boolean;
 
 /** `set` starts a timer and returns the function that cancels it. */
 export interface Timers {
@@ -229,8 +234,8 @@ export interface CuratorRun {
   /** Settles after the child has exited and its working folder is removed. A stopped call is `CURATION_STALE`. */
   readonly result: Promise<Reply>;
   /**
-   * Send the termination signal, then the forced stop after the grace time, and resolve when the exit is confirmed.
-   * It fails when the exit is not confirmed within the grace time after the forced stop. A call that ended is ok.
+   * Request a stop. Force a stop after the grace time if the program still runs.
+   * Report an error if the program does not close in time or all Windows tree stop attempts fail.
    */
   readonly stop: () => Promise<ShellResult<void>>;
 }
@@ -265,15 +270,21 @@ export function startProgram(
   return start(path, args, { cwd, env, ...startOptions, stdio: ['pipe', 'pipe', 'ignore'] });
 }
 
-/** Use the system program to stop the tree. Wait only up to the limit. The child exit confirms the stop. */
-export function stopWindowsTree(source: EnvMap): StopTree {
-  const root = isPhysicalPath(source.SystemRoot, 'windows') ? source.SystemRoot : 'C:\\Windows';
+type SpawnTreeStop = (file: string, args: readonly string[], options: SpawnSyncOptions) =>
+  Pick<SpawnSyncReturns<unknown>, 'status' | 'error'>;
+
+/** Use the system program to stop the tree. Wait only up to the limit. */
+export function stopWindowsTree(source: EnvMap, start: SpawnTreeStop = spawnSync): StopTree {
+  const value = envValue(source, 'SystemRoot', 'windows');
+  const root = isPhysicalPath(value, 'windows') ? value : 'C:\\Windows';
   const path = win32.join(root, 'System32', 'taskkill.exe');
   return pid => {
-    spawnSync(path, ['/PID', String(pid), '/T', '/F'], {
+    const result = start(path, ['/PID', String(pid), '/T', '/F'], {
       shell: false, windowsHide: true, stdio: 'ignore', timeout: STOP_TREE_MS, killSignal: 'SIGKILL',
       env: { SystemRoot: root },
     });
+    // Status 128 means the program already ended.
+    return result.error === undefined && (result.status === 0 || result.status === 128);
   };
 }
 
@@ -420,15 +431,16 @@ type WatchDeps = Pick<Resolved, 'limits' | 'runner' | 'stopTree' | 'timers'> & {
  * Windows reserves the process ID while Node holds the handle open: both exitCode and signalCode are null.
  * Never use the ID after that, even if a pipe still waits for close.
  */
-function signalProgram(child: ChildLike, deps: WatchDeps, force: boolean): void {
+function signalProgram(child: ChildLike, deps: WatchDeps, force: boolean): boolean | undefined {
   if ((deps.system ?? SYSTEM) !== 'windows') {
     child.kill(force ? 'SIGKILL' : 'SIGTERM');
     return;
   }
   const { pid } = child;
   if (child.exitCode !== null || child.signalCode !== null || pid === undefined || !Number.isSafeInteger(pid) || pid < 1) return;
-  deps.stopTree(pid);
+  const stopped = deps.stopTree(pid);
   if (force && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  return stopped;
 }
 
 /** Stop on a tool line or the first byte over the limit. Discard an oversize reply. */
@@ -456,30 +468,35 @@ function collectOutput(child: ChildLike, runner: Runner, terminate: (why: StopRe
 export function watch(child: ChildLike, input: string, deps: WatchDeps): Watched {
   let reason: StopReason | undefined;
   let signalled = false;
+  let treeStopped: boolean | undefined;
   let closed = false;
   let settle: (exit: Exit) => void = () => undefined;
   const exit = new Promise<Exit>(resolveExit => { settle = resolveExit; });
   const cancels: (() => void)[] = [];
   const later = (fn: () => void, ms: number): void => { cancels.push(deps.timers.set(fn, ms)); };
+  const signal = (force: boolean): void => {
+    const stopped = signalProgram(child, deps, force);
+    if (stopped !== undefined) treeStopped = treeStopped === true || stopped;
+  };
 
   const terminate = (why: StopReason): void => {
     if (closed) return;
     reason ??= why;
     if (signalled) return;
     signalled = true;
-    signalProgram(child, deps, false);
+    signal(false);
     later(() => {
-      signalProgram(child, deps, true);
+      signal(true);
       later(() => settle({ kind: 'unconfirmed' }), deps.limits.killMs);
     }, deps.limits.killMs);
   };
 
-  // An error event follows a failed start or a failed signal. The close event and the exit code decide the result.
+  // Wait for close after a failed start or signal.
   child.on('error', () => undefined);
   child.on('close', code => {
     closed = true;
     for (const cancel of cancels.splice(0)) cancel();
-    settle({ kind: 'closed', code });
+    settle(treeStopped === false ? { kind: 'unconfirmed' } : { kind: 'closed', code });
   });
   const stdout = collectOutput(child, deps.runner, terminate);
   // The child can end before it reads its input. Its exit code and stdout decide the result.
