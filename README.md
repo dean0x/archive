@@ -130,7 +130,7 @@ The store needs no cloud service. All worktrees share one archive. A note from o
 | `archive doctor` | One check of the whole setup |
 | `archive uninstall` | The hooks removed, your archive kept |
 
-You need Node.js 22.22 or later and git, on macOS or Linux. The lessons need [Claude Code](https://claude.ai/download).
+You need Node.js 22.22 or later and git, on macOS or Linux. The archive does not run on Windows yet. The lessons need [Claude Code](https://claude.ai/download).
 
 ## Go deeper
 

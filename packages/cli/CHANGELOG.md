@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- On Windows, the CLI explains that the archive does not run there yet.
+
 ## [0.5.0] - 2027-01-02
 
 Archive now also reads the sessions of OpenCode, Goose, Cline, Crush and Aider. So one search finds the work of eleven coding agents. OpenCode, Goose and Crush can search the history of the project, and they get its notes. Cline and Aider have no search of their own: run `archive recall search` in the project folder.
