@@ -170,6 +170,31 @@ it('saves the mark when another reader completes the file first', () => {
   }
 });
 
+it.each([1, 2, 3, 4])('saves the mark when another session start is between its two steps at look %i', look => {
+  expect(writeConsentMark(p, '00000000-0000-4000-8000-00000000000f' as typeof SESSION, FIRST)).toEqual(ok(undefined));
+  const folder = storePath(p, archivePath(NAMES.marksDir));
+  const mark = join(folder, SESSION);
+  const stage = join(folder, unwrap(stagingName(SESSION)));
+  const realLstat = fs.lstatSync;
+  let looks = 0;
+  const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: string, options?: object) => {
+    if (target === mark && ++looks === look) {
+      writeFileSync(stage, `${FIRST}\n`, { mode: 0o600 });
+      linkSync(stage, mark);
+    }
+    return realLstat(target, options);
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  try {
+    expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
+  } finally {
+    lstat.mockRestore();
+    syncBuiltinESMExports();
+  }
+  expect(hasConsentMark(p, SESSION, FIRST)).toBe(true);
+  expect(statSync(mark).nlink).toBe(1);
+});
+
 it('does not read an incomplete or linked mark as valid', () => {
   expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
   const mark = storePath(p, join(archivePath(NAMES.marksDir), SESSION));

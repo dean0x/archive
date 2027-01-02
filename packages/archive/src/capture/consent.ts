@@ -111,7 +111,8 @@ export function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string
   const target = join(MARKS, parsed.value);
   if (hasConsentMark(p, parsed.value, id)) return ok(undefined);
   const guard = guardPath(p, target, 'write');
-  if (!guard.ok) return guard;
+  // Another session start can be between its two steps. Then look one more time.
+  if (!guard.ok) return hasConsentMark(p, parsed.value, id) ? ok(undefined) : guard;
   const made = makePrivateDir(storePath(p, MARKS));
   if (!made.ok) return made;
   const name = stagingName(parsed.value);
