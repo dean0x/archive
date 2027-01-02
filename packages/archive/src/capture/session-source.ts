@@ -101,10 +101,10 @@ function findInFolders(
 
 /** Check each extra folder just before use. Stop at the first match. */
 function* otherFolders(root: string, names: readonly string[], known: ReadonlySet<string>): Iterable<string> {
-  for (const name of names) {
-    if (known.has(name)) continue;
-    const stat = statPath(join(root, name));
-    if (stat.ok && stat.value?.isDirectory()) yield name;
+  for (const folder of names) {
+    if (known.has(folder)) continue;
+    const stat = statPath(join(root, folder));
+    if (stat.ok && stat.value?.isDirectory()) yield folder;
   }
 }
 
