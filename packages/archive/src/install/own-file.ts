@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { realFolder } from '../agents/served.js';
-import { listSourceDir, publishNewFile, statPath } from '../fsx.js';
+import { listSourceDir, publishNewFile, repairPublishedFile, statPath } from '../fsx.js';
 import { ownFolder, readGuarded } from './text-insert.js';
 
 /**
@@ -43,7 +43,7 @@ function usable(path: string, shared: boolean): string | undefined {
   return own.ok && own.value !== undefined ? real : undefined;
 }
 
-export function lookOwn(place: OwnPlace, bytes: Buffer): Result<OwnLook> {
+export function lookOwn(place: OwnPlace, bytes: Buffer, mayRepair?: () => boolean): Result<OwnLook> {
   let at = realFolder(place.base);
   if (at === undefined) return ok('unsafe');
   for (const [index, name] of place.folders.entries()) {
@@ -55,7 +55,11 @@ export function lookOwn(place: OwnPlace, bytes: Buffer): Result<OwnLook> {
     if (at === undefined) return ok('unsafe');
   }
   // One name is all that a folder of ours holds.
-  const names = listSourceDir(at, 1);
+  let names = listSourceDir(at, 1);
+  if (!names.ok && names.error.code === 'INPUT_TOO_LARGE' && mayRepair !== undefined &&
+      repairPublishedFile(join(at, place.file), bytes.length, found => found.equals(bytes) && mayRepair())) {
+    names = listSourceDir(at, 1);
+  }
   if (!names.ok) return ok(names.error.code === 'INPUT_TOO_LARGE' ? 'other' : 'unsafe');
   if (names.value.length === 0) return ok('absent');
   if (names.value[0] !== place.file) return ok('other');
@@ -101,7 +105,7 @@ function removeIfEmpty(folder: string): void {
 
 /** Make our file, private and complete or not at all. A failed step removes the folders that this call made. */
 export function makeOwn(place: OwnPlace, bytes: Buffer, { afterParse, mayWrite = () => true }: OwnWrite = {}): Result<OwnMade> {
-  const look = lookOwn(place, bytes);
+  const look = lookOwn(place, bytes, mayWrite);
   if (!look.ok) return look;
   if (look.value !== 'absent') return ok(look.value);
   if (!mayWrite()) return ok('refused');

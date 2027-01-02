@@ -15,6 +15,8 @@ If a purge cannot finish, `archive uninstall --purge` lists the folders that sti
 
 Archive keeps temporary search data in memory.
 
+Archive can resume session capture after a stop during a consent save.
+
 On Windows, the CLI explains that the archive does not run there yet.
 
 ## [0.5.0] - 2027-01-02

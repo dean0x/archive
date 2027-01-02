@@ -8,6 +8,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./fsx": {
+      "types": "./src/fsx.ts",
+      "default": "./dist/fsx.js"
     }
   },
   "scripts": {

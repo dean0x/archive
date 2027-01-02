@@ -1,9 +1,9 @@
 import { isUtf8 } from 'node:buffer';
-import { linkSync, unlinkSync } from 'node:fs';
+import { linkSync } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
 import { NAMES, err, ok, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
-import { createPrivateUnsynced, makePrivateDir, readPrivate, stagingName } from '../fsx.js';
+import { createPrivateUnsynced, makePrivateDir, readPrivate, repairPublishedFile, stagingName, unlinkIfPresent } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
 import { commonDirOf } from '../project.js';
 
@@ -91,9 +91,16 @@ export function hasConsentMark(p: ProjectRef, sessionId: SessionId, id: string):
   const parsed = parseSessionId(sessionId);
   if (!parsed.ok || commonDirOf(p) === null || typeof id !== 'string' || !ID.test(id)) return false;
   const relative = join(MARKS, parsed.value);
-  if (!guardPath(p, relative, 'read').ok) return false;
-  const mark = readPrivate(storePath(p, relative), MAX_ID_BYTES + 1);
-  return mark.ok && mark.value.equals(Buffer.from(`${id}\n`));
+  const path = storePath(p, relative);
+  const expected = Buffer.from(`${id}\n`);
+  const safe = guardPath(p, relative, 'read');
+  if (!safe.ok) {
+    if (safe.error.code !== 'UNTRUSTED_FILE' || !guardPath(p, MARKS, 'read').ok) return false;
+    repairPublishedFile(path, expected.length, found => found.equals(expected));
+    if (!guardPath(p, relative, 'read').ok) return false;
+  }
+  const mark = readPrivate(path, MAX_ID_BYTES + 1);
+  return mark.ok && mark.value.equals(expected);
 }
 
 /** Publish a complete mark without replacing an existing mark. The worker syncs it. */
@@ -102,9 +109,9 @@ export function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string
   if (!parsed.ok) return parsed;
   if (typeof id !== 'string' || !ID.test(id) || commonDirOf(p) === null) return err('BAD_INPUT');
   const target = join(MARKS, parsed.value);
+  if (hasConsentMark(p, parsed.value, id)) return ok(undefined);
   const guard = guardPath(p, target, 'write');
   if (!guard.ok) return guard;
-  if (hasConsentMark(p, parsed.value, id)) return ok(undefined);
   const made = makePrivateDir(storePath(p, MARKS));
   if (!made.ok) return made;
   const name = stagingName(parsed.value);
@@ -116,10 +123,10 @@ export function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string
   const written = createPrivateUnsynced(temp, `${id}\n`);
   if (!written.ok) return written;
   const published = linkMark(p, temp, target);
-  // A mark with two links does not pass the read guard.
-  try { unlinkSync(temp); } catch { return err('IO_ERROR'); }
-  if (!published.ok) return published;
-  return hasConsentMark(p, parsed.value, id) ? ok(undefined) : err('UNTRUSTED_FILE');
+  const cleaned = unlinkIfPresent(temp);
+  if (!cleaned.ok) return cleaned;
+  if (hasConsentMark(p, parsed.value, id)) return ok(undefined);
+  return published.ok ? err('UNTRUSTED_FILE') : published;
 }
 
 function linkMark(p: ProjectRef, temp: string, target: string): Result<void> {

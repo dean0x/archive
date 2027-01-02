@@ -9,7 +9,8 @@ import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import type { StoreOptions } from '../src/shell/db.js';
-import { createWorkFile, openFileIdentities } from '../src/shell/fsguard.js';
+import { createUserFile, createWorkFile, openFileIdentities, replaceUserFile } from '../src/shell/fsguard.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 
 useHomeTrap();
@@ -24,6 +25,19 @@ afterEach(() => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   rmSync(root, { recursive: true });
+});
+
+it('finishes the first publish and does not replace its file', () => {
+  const bytes = Buffer.from('complete');
+  const file = join(root, 'record');
+  const previous = `${file}.0123456789abcdef.tmp`;
+  const next = `${file}.fedcba9876543210.tmp`;
+  const original = unwrap(createUserFile(previous, bytes, 0o600, 'discard', 'no-sync'));
+  fs.linkSync(previous, file);
+  const made = unwrap(createUserFile(next, bytes, 0o600, 'discard', 'no-sync'));
+
+  expect.soft(replaceUserFile(next, made, file, undefined, bytes)).toEqual(err('CONCURRENT_CHANGE'));
+  expect(statSync(file, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n });
 });
 
 function openScratch(): number {

@@ -3,7 +3,8 @@ import {
   readSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { repairPublishedFile } from '@internal/archive/fsx';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -492,19 +493,30 @@ export function syncUserFile(path: string, expected: FileIdentity): Result<void>
   }
 }
 
+export function repairUserPublish(path: string, maxBytes: number, matches: (bytes: Buffer) => boolean): boolean {
+  const prefix = `${basename(path)}.`;
+  return repairPublishedFile(path, maxBytes, matches,
+    name => name.startsWith(prefix) && /^[0-9a-f]{16}\.tmp(?![\s\S])/u.test(name.slice(prefix.length)));
+}
+
 /**
  * Put a new file in place of a target. `made` must still be the file at `from`. With `replaced` the target
  * must still be that file, and a rename replaces it. Without `replaced` the target must be absent, and a hard
  * link creates it, so a file that appeared in the meantime is never overwritten.
  */
 export function replaceUserFile(
-  from: string, made: FileIdentity, to: string, replaced: FileIdentity | undefined,
+  from: string, made: FileIdentity, to: string, replaced: FileIdentity | undefined, expected?: Uint8Array,
 ): Result<void> {
   const source = inspectUserLeaf(from, 'file');
   if (!source.ok) return source;
   if (!sameFile(source.value, made)) return err('UNTRUSTED_FILE');
   const target = inspectUserLeaf(to, 'file');
-  if (!target.ok) return target;
+  if (!target.ok) {
+    if (replaced === undefined && expected !== undefined && repairUserPublish(to, expected.length, bytes => bytes.equals(expected))) {
+      return err('CONCURRENT_CHANGE');
+    }
+    return target;
+  }
   if (replaced === undefined ? target.value !== undefined : !sameFile(target.value, replaced)) {
     return err('CONCURRENT_CHANGE');
   }

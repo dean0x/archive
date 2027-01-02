@@ -6,8 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import {
-  createPrivate, inspectPrivate, publishNewFile, readPrivate, readUserFile, removePrivate, replaceUserFile, statPath,
-  syncDirectory,
+  createPrivate, inspectPrivate, publishNewFile, readPrivate, readUserFile, removePrivate, repairPublishedFile,
+  replaceUserFile, statPath, syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
 
@@ -739,7 +739,7 @@ interface Opened {
 }
 
 /** The one way to a file of a person: each read, change and removal here has these guards. */
-function openFile(path: string): Result<Opened | { readonly state: FileRefusal }> {
+function openFile(path: string, recover?: (path: string) => boolean): Result<Opened | { readonly state: FileRefusal }> {
   if (!isAbsolute(path) || normalize(path) !== path) return err('BAD_INPUT');
   const given = dirname(path);
   const folder = realFolder(given);
@@ -758,7 +758,8 @@ function openFile(path: string): Result<Opened | { readonly state: FileRefusal }
   };
 
   const target = join(folder, basename(path));
-  const read = readUserFile(target, MAX_BYTES);
+  let read = readUserFile(target, MAX_BYTES);
+  if (!read.ok && read.error.code === 'UNTRUSTED_FILE' && recover?.(target) === true) read = readUserFile(target, MAX_BYTES);
   if (read.ok) return ok({ target, file: read.value, sameFolder });
   if (read.error.code === 'UNTRUSTED_FILE') return ok({ state: 'unsafe' });
   if (read.error.code === 'INPUT_TOO_LARGE') return ok({ state: 'too-large' });
@@ -853,7 +854,10 @@ function createFile(
 export function insertIntoFile(
   path: string, addition: (bytes: Buffer) => Result<Insertion>, options: FileInsertOptions = {},
 ): Result<FileInsert> {
-  const opened = openFile(path);
+  const opened = openFile(path, target => options.create === true && repairPublishedFile(target, MAX_BYTES, found => {
+    const added = addition(Buffer.from(EMPTY_FILE));
+    return added.ok && added.value.state === 'inserted' && found.equals(added.value.bytes) && options.mayWrite?.() !== false;
+  }));
   if (!opened.ok) return opened;
   if ('state' in opened.value) return ok(opened.value);
   const { target, file } = opened.value;
