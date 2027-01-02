@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import type { ChildProcess, SpawnOptions, SpawnSyncOptions, SpawnSyncReturns } from 'node:child_process';
+import { dirname, join, win32 } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCheckOutput, parseCuratorOutput } from '../core/curator-io.js';
@@ -11,7 +11,7 @@ import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { versionAtLeast } from '../core/install.js';
+import { isPhysicalPath, versionAtLeast, windowsDirectory } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
@@ -20,7 +20,9 @@ import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
-import { checkOutside, safeConfigDirectory, safeSearchPath } from './executable.js';
+import { SYSTEMS } from '../core/system.js';
+import type { SystemName } from '../core/system.js';
+import { SYSTEM, checkOutside, envValue, programSearchPath, safeConfigDirectory, safeSearchPath } from './executable.js';
 import type { FolderArchive } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
@@ -39,20 +41,31 @@ import type { ArchivePort } from './ports.js';
 export const CHILD_TIMEOUT_MS = 180_000;
 export const CHILD_KILL_GRACE_MS = 5_000;
 
-const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_MAX_OUTPUT = 4_096;
+// Two attempts and two waits leave time for the worker to release the claim.
+const WINDOWS_TREE_STOP_MS = 3_000;
+const WINDOWS_STOP_GRACE_MS = 3_000;
 const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
 /** The file of the answer form in the working folder, for a program that reads it from a file. */
 const SCHEMA_FILE = 'answer-schema.json';
-/** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
-const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
-/**
- * The variables that a model child may see, copied as they are. It never gets a credential, a token or an endpoint.
- * `PATH` and the config folder are checked first and are added by `baseEnv`.
- */
-const BASE_ENV_KEYS = ['HOME', 'USER', 'LANG', 'TMPDIR'] as const;
+
+/** Use the system default if all temp variables are absent or empty. Linux often has no `TMPDIR`. */
+function tempRoot(source: EnvMap, system: SystemName): string {
+  const row = SYSTEMS[system];
+  for (const key of row.tempVariables) {
+    const value = envValue(source, key, system);
+    if (value !== undefined && value !== '') return system === 'windows' ? windowsDirectory(value) : value;
+  }
+  return row.defaultTempRoot;
+}
+
+function tempEnv(root: string, system: SystemName): Record<string, string> {
+  return Object.fromEntries(SYSTEMS[system].tempVariables.map(key => [key, root]));
+}
+
+const startOptions = { shell: false, ...(SYSTEM === 'windows' ? { windowsHide: true } : {}) } as const;
 
 export { CURATOR_ARGV };
 
@@ -60,24 +73,25 @@ export { CURATOR_ARGV };
 export type TrustedCheck = (p: ProjectRef) => Result<InstallRecord>;
 
 /**
- * The environment of a model child. `PATH` keeps only the safe folders of the source (absolute, resolved, outside
- * the project), and the call is refused when none is left, so no child searches its working folder. The config folder
- * of the program passes as its physical path when it is safe, and stays out when it is not.
+ * Pass only the named variables. The child never gets a credential, a token or an endpoint from the parent.
+ * Check the search path and the optional config folder first. On Windows, `TEMP` and `TMP` use one checked folder.
  */
-function baseEnv(
-  p: ProjectRef, archive: FolderArchive, source: EnvMap, configDirVariable: string,
+export function programEnv(
+  p: Pick<ProjectRef, 'root'>, archive: FolderArchive, source: EnvMap, configDirVariable: string, system = SYSTEM,
 ): Result<Record<string, string>> {
-  const searchPath = safeSearchPath(p, archive, source.PATH);
+  const searchPath = safeSearchPath(p, archive, programSearchPath(source, system), system);
   if (!searchPath.ok) return searchPath;
   const env: Record<string, string> = { PATH: searchPath.value };
-  for (const key of BASE_ENV_KEYS) {
-    const value = source[key];
+  for (const key of SYSTEMS[system].childVariables) {
+    const value = envValue(source, key, system);
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  const config = safeConfigDirectory(p, archive, source[configDirVariable]);
+  const config = safeConfigDirectory(p, archive, envValue(source, configDirVariable, system), system);
   if (config !== undefined) env[configDirVariable] = config;
   env[NAMES.internalEnv] = '1';
-  return ok(env);
+  if (system !== 'windows') return ok(env);
+  const temp = safeConfigDirectory(p, archive, tempRoot(source, system), system);
+  return temp === undefined ? err('UNTRUSTED_FILE') : ok({ ...env, ...tempEnv(temp, system) });
 }
 
 // ---- the version probe ----
@@ -96,9 +110,24 @@ export interface VersionDeps {
 }
 
 /**
- * The default version runner. It runs the trusted-record check first, then starts the recorded file by argv with no
- * shell, in the folder of the file (outside the project), with a short timeout, a small output cap and the base
- * environment plus the recursion guard. A search path with no safe folder refuses the probe before any start.
+ * Run `--version` in the folder of the checked program. Limit the time and the size of the reply.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
+ */
+export function probeVersion(path: string, env: NodeJS.ProcessEnv): Result<string> {
+  try {
+    const stdout = execFileSync(path, ['--version'], {
+      cwd: dirname(path), env, ...startOptions, timeout: SYSTEMS[SYSTEM].probeMs,
+      killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
+    });
+    return ok(stdout);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+/**
+ * Check the record and the child environment before the probe. Refuse a search path with no safe folder.
+ * Start the recorded file directly outside the project, with the recursion guard set.
  */
 export function createVersionRunner(deps: VersionDeps): VersionRunner {
   const runner = deps.runner ?? CLAUDE_CODE;
@@ -107,17 +136,9 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
     const trusted = check(p);
     if (!trusted.ok) return trusted;
     const { path } = trusted.value;
-    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
+    const env = programEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
-    try {
-      const stdout = execFileSync(path, ['--version'], {
-        cwd: dirname(path), env: env.value, shell: false, timeout: PROBE_TIMEOUT_MS,
-        killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
-      });
-      return ok(stdout);
-    } catch {
-      return err('IO_ERROR');
-    }
+    return probeVersion(path, env.value);
   };
 }
 
@@ -126,11 +147,12 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
 /**
  * Ask the program by its status command whether it is signed in. The command has the limits of the version probe and
  * no input, and it starts by argv with no shell. A program with no such command passes: its answer says it.
+ * At a limit, only the program itself stops, not a child of it. This is the same on all systems.
  */
 function askSignIn(check: SignInCheck, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
   if (check.by === 'answer') return ok(undefined);
   const done = spawnSync(path, [...check.args], {
-    cwd: dirname(path), env, shell: false, timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
+    cwd: dirname(path), env, ...startOptions, timeout: SYSTEMS[SYSTEM].probeMs, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
     stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
   });
   if (done.error !== undefined || done.status === null) return err('IO_ERROR');
@@ -151,7 +173,7 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
   return p => {
     const trusted = trustedCheck(p);
     if (!trusted.ok) return trusted;
-    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
+    const env = programEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
     return askSignIn(check, trusted.value.path, { ...env.value, ...runner.env.switches });
   };
@@ -160,8 +182,11 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
 // ---- the model call ----
 
 /** The part of a child process that this module uses. A test replaces it with a fake. */
-export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'>;
+export type ChildLike = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'> &
+  Partial<Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>>;
 export type SpawnChild = (file: string, args: readonly string[], options: SpawnOptions) => ChildLike;
+/** Return true only if the stop of the tree is confirmed. */
+export type StopTree = (pid: number) => boolean;
 
 /** `set` starts a timer and returns the function that cancels it. */
 export interface Timers {
@@ -177,7 +202,7 @@ export interface CuratorLimits {
 
 export interface CuratorDeps {
   readonly archive: Pick<ArchivePort, 'projectFolders' | 'readAnchorSibling' | 'scanSecrets' | 'guardPath'>;
-  /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder, `/tmp` when unset. */
+  /** The environment of the call. The default is `process.env`. Use `TMPDIR` on POSIX or `TEMP`, then `TMP`, on Windows. */
   readonly env?: () => EnvMap;
   /** The program of the call. The default is the row of Claude Code. */
   readonly runner?: Runner;
@@ -187,6 +212,7 @@ export interface CuratorDeps {
   readonly provider?: string;
   readonly version?: VersionRunner;
   readonly spawn?: SpawnChild;
+  readonly stopTree?: StopTree;
   readonly timers?: Timers;
   readonly limits?: CuratorLimits;
   /** The name part of the working folder. The default is 8 random bytes in hex. */
@@ -210,8 +236,8 @@ export interface CuratorRun {
   /** Settles after the child has exited and its working folder is removed. A stopped call is `CURATION_STALE`. */
   readonly result: Promise<Reply>;
   /**
-   * Send the termination signal, then the forced stop after the grace time, and resolve when the exit is confirmed.
-   * It fails when the exit is not confirmed within the grace time after the forced stop. A call that ended is ok.
+   * Request a stop. Force a stop after the grace time if the program still runs.
+   * Report an error if the program does not close in time or all Windows tree stop attempts fail.
    */
   readonly stop: () => Promise<ShellResult<void>>;
 }
@@ -224,6 +250,7 @@ interface Resolved {
   readonly provider: string | undefined;
   readonly version: VersionRunner;
   readonly spawn: SpawnChild;
+  readonly stopTree: StopTree;
   readonly timers: Timers;
   readonly limits: CuratorLimits;
   readonly nameSuffix: () => string;
@@ -238,6 +265,59 @@ export const realTimers: Timers = {
 
 const realSpawn: SpawnChild = (file, args, options) => spawn(file, [...args], options);
 
+/** Start the checked program directly with pipes for the request and answer. On Windows, hide the console. */
+export function startProgram(
+  path: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, start: SpawnChild = realSpawn,
+): ChildLike {
+  return start(path, args, { cwd, env, ...startOptions, stdio: ['pipe', 'pipe', 'ignore'] });
+}
+
+type SpawnTreeStop = (file: string, args: readonly string[], options: SpawnSyncOptions) =>
+  Pick<SpawnSyncReturns<unknown>, 'status' | 'error'>;
+
+function loadedLibraries(): readonly unknown[] {
+  const report: NodeJS.ProcessReport & { excludeNetwork?: boolean } = process.report;
+  const { excludeEnv, excludeNetwork } = report;
+  try {
+    report.excludeEnv = true;
+    if (excludeNetwork !== undefined) report.excludeNetwork = true;
+    const data = report.getReport();
+    if ('sharedObjects' in data && Array.isArray(data.sharedObjects)) return data.sharedObjects;
+    return [];
+  } catch {
+    return [];
+  } finally {
+    report.excludeEnv = excludeEnv;
+    if (excludeNetwork !== undefined) report.excludeNetwork = excludeNetwork;
+  }
+}
+
+function windowsSystemFolder(libraries: readonly unknown[]): string | undefined {
+  for (const path of libraries) {
+    if (!isPhysicalPath(path, 'windows') || win32.basename(path).toLowerCase() !== 'ntdll.dll') continue;
+    const folder = win32.dirname(path);
+    if (win32.basename(folder).toLowerCase() === 'system32') return folder;
+  }
+  return undefined;
+}
+
+/** Use the system program to stop the tree. Wait only up to the limit. */
+export function stopWindowsTree(libraries = loadedLibraries, start: SpawnTreeStop = spawnSync): StopTree {
+  return pid => {
+    const folder = windowsSystemFolder(libraries());
+    if (folder === undefined) return false;
+    const result = start(win32.join(folder, 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
+      shell: false, windowsHide: true, stdio: 'ignore', timeout: WINDOWS_TREE_STOP_MS, killSignal: 'SIGKILL',
+      cwd: folder, env: { SystemRoot: win32.dirname(folder) },
+    });
+    return result.error === undefined && result.status === 0;
+  };
+}
+
+export function defaultCuratorLimits(system: SystemName = SYSTEM): CuratorLimits {
+  return { runMs: CHILD_TIMEOUT_MS, killMs: system === 'windows' ? WINDOWS_STOP_GRACE_MS : CHILD_KILL_GRACE_MS };
+}
+
 function withDefaults(deps: CuratorDeps): Resolved {
   const env = deps.env ?? (() => process.env);
   const runner = deps.runner ?? CLAUDE_CODE;
@@ -250,8 +330,9 @@ function withDefaults(deps: CuratorDeps): Resolved {
     provider: deps.provider,
     version: deps.version ?? createVersionRunner({ archive: deps.archive, env, runner, trusted }),
     spawn: deps.spawn ?? realSpawn,
+    stopTree: deps.stopTree ?? stopWindowsTree(),
     timers: deps.timers ?? realTimers,
-    limits: deps.limits ?? { runMs: CHILD_TIMEOUT_MS, killMs: CHILD_KILL_GRACE_MS },
+    limits: deps.limits ?? defaultCuratorLimits(),
     nameSuffix: deps.nameSuffix ?? randomSuffix,
   };
 }
@@ -259,14 +340,13 @@ function withDefaults(deps: CuratorDeps): Resolved {
 interface Folder {
   readonly path: string;
   readonly identity: FileIdentity;
-  /** The physical path of the temp root that was checked. The child gets this value as `TMPDIR`. */
+  /** The physical temp root that the child gets in the temp variables for its system. */
   readonly root: string;
 }
 
 /** A new private folder under the temp root. The root must be safe and lie outside the project. */
 function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<Folder> {
-  const configured = source.TMPDIR;
-  const root = inspectTempRoot(typeof configured === 'string' && configured !== '' ? configured : DEFAULT_TEMP_ROOT);
+  const root = inspectTempRoot(tempRoot(source, SYSTEM));
   if (!root.ok) return root;
   const outside = checkOutside(p, deps.archive, root.value);
   if (!outside.ok) return outside;
@@ -291,7 +371,7 @@ function launch(
   deps: Resolved, check: () => ReturnType<CuratorRequest['checkLaunch']>,
 ): ShellResult<Started> {
   const { runner } = deps;
-  const env = { ...base, TMPDIR: folder.root, ...runner.env.switches };
+  const env = { ...base, ...tempEnv(folder.root, SYSTEM), ...runner.env.switches };
   const schemaFile = join(folder.path, SCHEMA_FILE);
   const args = runner.args({ ...call, schemaFile });
   if (!args.ok) return args;
@@ -305,7 +385,7 @@ function launch(
   try {
     const allowed = check();
     if (!allowed.ok) return allowed;
-    const child = deps.spawn(path, args.value, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = startProgram(path, args.value, folder.path, env, deps.spawn);
     return ok({ child, folder, dispatchAt: allowed.value });
   } catch {
     return err('IO_ERROR');
@@ -331,7 +411,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS }, runner.agent);
   if (!model.ok) return model;
   const source = deps.env();
-  const base = baseEnv(request.p, deps.archive, source, runner.env.configDirVariable);
+  const base = programEnv(request.p, deps.archive, source, runner.env.configDirVariable);
   if (!base.ok) return base;
   const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };
   return withUmask(PRIVATE_UMASK, () => {
@@ -375,57 +455,85 @@ function lineSplitter(visit: (line: string) => void): (chunk: Buffer) => void {
   };
 }
 
+type WatchDeps = Pick<Resolved, 'limits' | 'runner' | 'stopTree' | 'timers'> & { readonly system?: SystemName };
+
+function validPid(pid: ChildLike['pid']): pid is number {
+  return pid !== undefined && Number.isSafeInteger(pid) && pid > 0;
+}
+
 /**
- * Feed the child its stdin and watch it. A line that shows a tool at work stops the child at once. Stdout stops at the
- * cap: the first byte over it stops the child and the collected bytes are dropped. The run time and each wait after a
- * signal are bounded, so `exit` always settles.
+ * Windows reserves the process ID while Node holds the handle open: both exitCode and signalCode are null.
+ * Never use the ID after that, even if a pipe still waits for close.
  */
-function watch(child: ChildLike, input: string, deps: Resolved): Watched {
+function signalProgram(child: ChildLike, deps: WatchDeps, force: boolean): boolean | undefined {
+  if ((deps.system ?? SYSTEM) !== 'windows') {
+    child.kill(force ? 'SIGKILL' : 'SIGTERM');
+    return;
+  }
+  const { pid } = child;
+  if (child.exitCode !== null || child.signalCode !== null || !validPid(pid)) return;
+  const stopped = deps.stopTree(pid);
+  if (force && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  return stopped;
+}
+
+/** Stop on a tool line or the first byte over the limit. Discard an oversize reply. */
+function collectOutput(child: ChildLike, runner: Runner, terminate: (why: StopReason) => void): () => Buffer {
   const chunks: Buffer[] = [];
   let size = 0;
-  let over = false;
-  let reason: StopReason | undefined;
-  let signalled = false;
-  let closed = false;
-  let settle: (exit: Exit) => void = () => undefined;
-  const exit = new Promise<Exit>(resolveExit => { settle = resolveExit; });
-  const cancels: (() => void)[] = [];
-  const later = (fn: () => void, ms: number): void => { cancels.push(deps.timers.set(fn, ms)); };
-
-  const terminate = (why: StopReason): void => {
-    if (closed) return;
-    reason ??= why;
-    if (signalled) return;
-    signalled = true;
-    child.kill('SIGTERM');
-    later(() => {
-      child.kill('SIGKILL');
-      later(() => settle({ kind: 'unconfirmed' }), deps.limits.killMs);
-    }, deps.limits.killMs);
-  };
-
-  // An error event follows a failed start or a failed signal. The close event and the exit code decide the result.
-  child.on('error', () => undefined);
-  child.on('close', code => {
-    closed = true;
-    for (const cancel of cancels.splice(0)) cancel();
-    settle({ kind: 'closed', code });
-  });
   const lines = lineSplitter(line => {
-    if (deps.runner.output.isToolLine(line)) terminate('tool');
+    if (runner.output.isToolLine(line)) terminate('tool');
   });
   child.stdout?.on('data', (chunk: Buffer) => {
-    if (over) return;
+    if (size > MAX_STDOUT_BYTES) return;
     lines(chunk);
     size += chunk.length;
     if (size > MAX_STDOUT_BYTES) {
-      over = true;
       chunks.length = 0;
       terminate('oversize');
       return;
     }
     chunks.push(chunk);
   });
+  return () => Buffer.concat(chunks);
+}
+
+/** Send the request and watch the reply. Bound the run and each wait for exit, even if the stop fails. */
+export function watch(child: ChildLike, input: string, deps: WatchDeps): Watched {
+  let reason: StopReason | undefined;
+  let signalled = false;
+  let treeStopped: boolean | undefined;
+  let closed = false;
+  let settle: (exit: Exit) => void = () => undefined;
+  const exit = new Promise<Exit>(resolveExit => { settle = resolveExit; });
+  const cancels: (() => void)[] = [];
+  const later = (fn: () => void, ms: number): void => { cancels.push(deps.timers.set(fn, ms)); };
+  const signal = (force: boolean): void => {
+    const stopped = signalProgram(child, deps, force);
+    if (stopped !== undefined) treeStopped = treeStopped === true || stopped;
+  };
+
+  const terminate = (why: StopReason): void => {
+    if (closed) return;
+    reason ??= why;
+    if (signalled) return;
+    signalled = true;
+    if ((deps.system ?? SYSTEM) === 'windows' && validPid(child.pid)) treeStopped = false;
+    signal(false);
+    later(() => {
+      signal(true);
+      later(() => settle({ kind: 'unconfirmed' }), deps.limits.killMs);
+    }, deps.limits.killMs);
+  };
+
+  // Wait for close after a failed start or signal.
+  child.on('error', () => undefined);
+  child.on('close', code => {
+    closed = true;
+    for (const cancel of cancels.splice(0)) cancel();
+    settle(treeStopped === false ? { kind: 'unconfirmed' } : { kind: 'closed', code });
+  });
+  const stdout = collectOutput(child, deps.runner, terminate);
   // The child can end before it reads its input. Its exit code and stdout decide the result.
   child.stdin?.on('error', () => undefined);
   child.stdin?.end(input);
@@ -437,7 +545,7 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
       terminate('stopped');
       return (await exit).kind === 'closed' ? ok(undefined) : err('IO_ERROR');
     },
-    output: () => ({ stdout: Buffer.concat(chunks), reason }),
+    output: () => ({ stdout: stdout(), reason }),
   };
 }
 

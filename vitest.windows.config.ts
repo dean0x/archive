@@ -42,6 +42,7 @@ export default defineConfig({
       'packages/curation/test/report.test.ts',
       'packages/curation/test/rules.test.ts',
       'packages/curation/test/validate.test.ts',
+      'packages/curation/test/windows-program.test.ts',
       'packages/curation/test/worker-facts.test.ts',
       'tests/consumer-fixture.test.ts',
       'tests/probe-controls.test.ts',

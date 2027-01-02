@@ -26,6 +26,8 @@ Claude Code writes the lessons, for all agents together. Without a Claude Code t
 
 In a Git project, `init` also installs curation. With no program set for the lessons, `init` still succeeds if it finds no `claude` file. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
 
+The `archive` command does not yet run on Windows. The curation library can find a native Claude Code executable directly, through a WinGet link, or next to its npm launcher. On Windows, use the native install or npm under your home folder or Program Files. If the library finds only an install it cannot use, the lessons wait. `init` and `doctor` report what to install when the command is available.
+
 If a program is set, but it is not on your search path and no longer at its recorded place, `init` keeps the setting and says that the lessons wait. Correct your `PATH`, then run `archive init` again.
 
 `archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again. With no curator set, `status` names `archive init`.

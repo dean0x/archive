@@ -595,9 +595,10 @@ const EXECUTE_BITS = 0o111n;
 const ROOT_UID = 0n;
 
 /** The physical path of `path`, with every link resolved. A path that does not resolve is `UNTRUSTED_FILE`. */
-export function physicalPath(path: string): Result<string> {
+export function physicalPath(path: string, directory = false): Result<string> {
   try {
-    return ok(realpathSync(path));
+    const physical = realpathSync(path);
+    return !directory || statSync(physical).isDirectory() ? ok(physical) : err('UNTRUSTED_FILE');
   } catch {
     return err('UNTRUSTED_FILE');
   }
@@ -617,10 +618,13 @@ export function diskIdentity(path: string): Result<string | undefined> {
 }
 
 /**
- * Select the first entry named `name`. Resolve its parent but keep the name of a symbolic link.
- * The caller bounds the list.
+ * Select the first program on the bounded list. Keep the launcher path for a link or a Windows program.
+ * On Windows, `null` means that the search found only an unknown launcher.
  */
-export function findOnPath(dirs: readonly string[], name: string): Result<{ readonly path: string; readonly link: boolean }> {
+export function findOnPath(
+  dirs: readonly string[], name: string, windows = false,
+): Result<{ readonly path: string; readonly link: boolean } | null> {
+  if (windows) return findWindowsProgram(dirs, name);
   for (const dir of dirs) {
     const candidate = join(dir, name);
     let link: boolean;
@@ -639,19 +643,75 @@ export function findOnPath(dirs: readonly string[], name: string): Result<{ read
   return err('NOT_FOUND');
 }
 
+function npmClaude(launcher: string): string {
+  return join(dirname(launcher), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+}
+
+function windowsShim(path: string): Result<boolean> {
+  if (basename(path).toLowerCase() === 'volta-shim.exe') return ok(true);
+  if (!/\.exe$/iu.test(path)) return ok(false);
+  try {
+    return ok(lstatSync(`${path.slice(0, -4)}.shim`, { throwIfNoEntry: false })?.isFile() === true);
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+}
+
+/** An unknown launcher does not hide a program further along the search path. */
+function findWindowsProgram(dirs: readonly string[], name: string): Result<{ path: string; link: boolean } | null> {
+  if (!/^[a-z0-9_-]{1,64}$/iu.test(name)) return err('BAD_INPUT');
+  let unknown = false;
+  for (const dir of dirs) {
+    for (const suffix of ['exe', 'cmd']) {
+      const file = `${name}.${suffix}`;
+      const candidate = join(dir, file);
+      try {
+        lstatSync(candidate);
+      } catch (cause) {
+        if (errorCode(cause) === 'ENOENT') continue;
+        return err('UNTRUSTED_FILE');
+      }
+      try {
+        const path = join(realpathSync(dirname(candidate)), file);
+        if (suffix === 'exe') {
+          const target = physicalPath(path);
+          const shim = target.ok ? windowsShim(target.value) : ok(false);
+          if (!shim.ok) return shim;
+          if (!shim.value) return ok({ path, link: true });
+        } else if (file.toLowerCase() === 'claude.cmd' && lstatSync(npmClaude(path))) {
+          return ok({ path, link: true });
+        }
+      } catch (cause) {
+        if (suffix === 'exe' || errorCode(cause) !== 'ENOENT') return err('UNTRUSTED_FILE');
+      }
+      unknown = true;
+    }
+  }
+  return unknown ? ok(null) : err('NOT_FOUND');
+}
+
 const ownsExecutable = (stat: BigIntStats): boolean => stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
 
-/** Resolve a symbolic link that this user or root owns. Its parent must be a physical path. */
-export function launcherTarget(path: string): Result<string> {
+/**
+ * Check the launcher and its physical parent before and after the lookup. On POSIX the user or root must own the link.
+ * On Windows use the executable itself or the npm program next to the launcher. Never read or start the command file.
+ */
+export function launcherTarget(path: string, windows = false): Result<string> {
   const parent = dirname(path);
+  const npm = windows && /\\claude\.cmd$/iu.test(path);
+  const accepted = (stat: BigIntStats): boolean => {
+    if (!windows) return stat.isSymbolicLink() && ownsExecutable(stat);
+    if (npm) return stat.isFile();
+    return /\.exe$/iu.test(path) && (stat.isFile() || stat.isSymbolicLink());
+  };
   try {
     if (realpathSync(parent) !== parent) return err('UNTRUSTED_FILE');
     const before = lstatSync(path, { bigint: true });
-    if (!before.isSymbolicLink() || !ownsExecutable(before)) return err('UNTRUSTED_FILE');
-    const target = physicalPath(path);
+    if (!accepted(before)) return err('UNTRUSTED_FILE');
+    const target = physicalPath(npm ? npmClaude(path) : path);
     if (!target.ok) return target;
     const after = lstatSync(path, { bigint: true });
-    const stable = sameFile(before, after) && after.isSymbolicLink() && ownsExecutable(after) && realpathSync(parent) === parent;
+    const stable = sameFile(before, after) && accepted(after) && realpathSync(parent) === parent;
     return stable ? target : err('UNTRUSTED_FILE');
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
@@ -659,11 +719,11 @@ export function launcherTarget(path: string): Result<string> {
 }
 
 /**
- * The identity of an executable that curation may launch. The path must be its own physical path, so no link lies
- * on the way. The leaf must be a regular file that this user or root owns, with an execute bit and no write bit
- * for the group or for others. An absent file is `NOT_FOUND`. Any other doubt is `UNTRUSTED_FILE`.
+ * Require a regular file at its own physical path. On POSIX the user or root must own it, with an execute bit
+ * and no write bit for the group or for others. On Windows require an `.exe`. The caller checks its location.
+ * An absent file is `NOT_FOUND`. Any other doubt is `UNTRUSTED_FILE`.
  */
-export function inspectExecutable(path: string): Result<BigIntStats> {
+export function inspectExecutable(path: string, windows = false): Result<BigIntStats> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   let stat: BigIntStats;
   try {
@@ -671,6 +731,11 @@ export function inspectExecutable(path: string): Result<BigIntStats> {
     stat = lstatSync(path, { bigint: true });
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
+  }
+  if (windows) {
+    if (!stat.isFile() || !/\.exe$/iu.test(path)) return err('UNTRUSTED_FILE');
+    const shim = windowsShim(path);
+    return shim.ok && !shim.value ? ok(stat) : err('UNTRUSTED_FILE');
   }
   const safe = stat.isFile() && ownsExecutable(stat) && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
   return safe ? ok(stat) : err('UNTRUSTED_FILE');

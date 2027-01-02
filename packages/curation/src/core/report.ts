@@ -224,6 +224,8 @@ export function missingRunnerLine({ title }: Pick<RunnerName, 'title'>): string 
   return `${title} is not on the search path. The lessons wait. Correct your PATH, then run ${CLI_COMMAND_NAME} init again.`;
 }
 
+export const unsupportedRunnerLine = (message: string): string => `${message} The lessons wait.`;
+
 /** What `init` says about a runner that is set: its company gets excerpts of the sessions. */
 export function writerLine(runner: Pick<RunnerName, 'title' | 'company'>, provider: string | null): string {
   const named = provider === null ? runnerLabel(runner) : `${runnerLabel(runner)}, provider ${provider},`;

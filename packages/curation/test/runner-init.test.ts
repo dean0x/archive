@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { curationErr } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../src/core/install.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { CLAUDE_CODE } from '../src/core/runners.js';
+import * as executable from '../src/shell/executable.js';
 import { executableIdentity } from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
 import { install, uninstall } from '../src/shell/install.js';
@@ -402,6 +404,23 @@ describe('the note of an open choice for init', () => {
     expect(programs.starts()).toEqual([]);
   });
 
+  it('lets init succeed and explains how to replace a Windows install that cannot be used', () => {
+    const env = createTestProject();
+    const lifecycle = lifecycleFor(standIns());
+    const find = vi.spyOn(executable, 'locateProgram').mockImplementation((_, __, name) =>
+      name === 'claude' ? curationErr('CURATION_LAUNCHER') : err('NOT_FOUND'));
+    try {
+      expect(lifecycle.install(env.project).ok).toBe(true);
+      expect(lifecycle.missingRunnerNote(env.project)).toBe(
+        'This install of Claude Code is not supported on Windows. Use the native install or npm under your home folder or Program Files. The lessons wait.',
+      );
+      expect(lifecycle.findCurator(env.project, 'claude-code')).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' },
+        note: expect.stringContaining('not supported on Windows') });
+    } finally {
+      find.mockRestore();
+    }
+  });
+
   it('names only Claude Code in a managed init', () => {
     const env = createTestProject();
     const lifecycle = lifecycleFor(standIns('codex'), { [NAMES.consentFileEnv]: '/managed/consent.json' });
@@ -434,6 +453,26 @@ describe('the note of a set program that is gone', () => {
       .toBe('Codex is not on the search path. The lessons wait. Correct your PATH, then run archive init again.');
     expect(records(env)).toEqual(before);
     expect(programs.starts()).toEqual([]);
+  });
+
+  it('reports an unsupported install only when the recorded Claude Code also cannot start', () => {
+    const env = createTestProject();
+    const programs = standIns('claude');
+    const lifecycle = lifecycleFor(programs);
+    good(install(env.project, depsFor(programs)));
+    const before = records(env);
+    const find = vi.spyOn(executable, 'locateProgram').mockReturnValue(curationErr('CURATION_LAUNCHER'));
+    try {
+      expect(lifecycle.missingRunnerNote(env.project, true)).toBeUndefined();
+      programs.remove('claude');
+      expect(lifecycle.install(env.project).ok).toBe(true);
+      expect(records(env)).toEqual(before);
+      expect(lifecycle.missingRunnerNote(env.project, true)).toContain('not supported on Windows');
+      expect(lifecycle.missingRunnerNote(env.project)).toContain('The lessons wait.');
+      expect(programs.starts()).toEqual([]);
+    } finally {
+      find.mockRestore();
+    }
   });
 
   it('is absent while the program is on the search path, or while the recorded one can still start', () => {

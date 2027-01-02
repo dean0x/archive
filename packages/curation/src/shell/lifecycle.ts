@@ -7,13 +7,13 @@ import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
 import { checkStoreUpgrade, closeStore, deadlineIn, openStoreReadOnly } from './db.js';
-import { missingRunnerLine, openRunnerLine, writerLine } from '../core/report.js';
+import { missingRunnerLine, openRunnerLine, unsupportedRunnerLine, writerLine } from '../core/report.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
-import { askingFoldersOnce } from './executable.js';
+import { askingFoldersOnce, programMissing } from './executable.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import {
@@ -69,13 +69,13 @@ export interface Lifecycle {
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
   readonly writerNote: (p: ProjectRef) => string | undefined;
-  /** The line of `init` while the set runner has no program: none on the search path, and the recorded one can not start. */
-  readonly missingRunnerNote: (p: ProjectRef) => string | undefined;
+  /** Explain why the lessons wait. `doctor` asks only about an unsupported install, with or without a set runner. */
+  readonly missingRunnerNote: (p: ProjectRef, unsupportedOnly?: boolean) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   /** The names that `init --curator` takes in this version. */
   readonly curatorNames: () => readonly string[];
   /** Is the program of this curator there? It writes nothing, so `init` can ask before its first write. */
-  readonly findCurator: (p: Pick<ProjectRef, 'root'>, agent: string) => Result<void>;
+  readonly findCurator: (p: Pick<ProjectRef, 'root'>, agent: string) => Result<void> & { readonly note?: string };
   /** Set the curator that the user names, with the install of curation. True when a record changed. */
   readonly chooseCurator: (p: ProjectRef, agent: string) => Result<boolean>;
   readonly uninstall: Uninstall;
@@ -122,8 +122,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   /** The mode of `init`, as the install asks it. */
   const initRunner = (p: ProjectRef) => readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
   /** The row and the record of the set runner. `undefined`: none is set, or this version has no row for it. */
-  const fixedRunner = (p: ProjectRef) => {
-    const state = initRunner(p);
+  const fixedRunner = (state: ReturnType<typeof initRunner>) => {
     if (!state.ok || state.value.kind !== 'fixed') return undefined;
     const row = runnerOf(state.value.agent, options.runners);
     return row === undefined ? undefined : { row, record: state.value.record };
@@ -147,21 +146,35 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
     },
     writerNote: p => {
-      const fixed = fixedRunner(p);
+      const fixed = fixedRunner(initRunner(p));
       return fixed === undefined ? undefined : writerLine(fixed.row, fixed.record?.provider ?? null);
     },
-    missingRunnerNote: p => {
-      const fixed = fixedRunner(p);
-      // The worker starts the recorded program, so the lessons wait only when that one fails its check too.
+    missingRunnerNote: (p, unsupportedOnly = false) => {
+      const state = initRunner(p);
+      if (!state.ok) return undefined;
+      if (state.value.kind === 'open') {
+        let note: string | undefined;
+        for (const { agent } of rowsOf(state.value.names, options.runners)) {
+          const found = findRunner(p, installDeps, agent);
+          if (found.ok || !programMissing(found.error.code)) return undefined;
+          if (found.error.code === 'CURATION_LAUNCHER') note = unsupportedRunnerLine(found.error.message);
+        }
+        return note;
+      }
+      const fixed = fixedRunner(state);
+      // A recorded program that can still start does not need a note.
       if (fixed === undefined || validateRunner(p, fixed.row.agent, installDeps).ok) return undefined;
       const found = findRunner(p, installDeps, fixed.row.agent);
-      return !found.ok && found.error.code === 'NOT_FOUND' ? missingRunnerLine(fixed.row) : undefined;
+      if (found.ok) return undefined;
+      if (found.error.code === 'CURATION_LAUNCHER') return unsupportedRunnerLine(found.error.message);
+      return !unsupportedOnly && found.error.code === 'NOT_FOUND' ? missingRunnerLine(fixed.row) : undefined;
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
     curatorNames: () => (options.runners ?? RUNNERS).map(row => row.agent),
     findCurator: (p, agent) => {
       const found = findRunner(p, installDeps, agent);
-      return toContractResult(found.ok ? ok(undefined) : found);
+      const result = toContractResult(found.ok ? ok(undefined) : found);
+      return !found.ok && found.error.code === 'CURATION_LAUNCHER' ? { ...result, note: found.error.message } : result;
     },
     chooseCurator: (p, agent) => {
       const done = installCuration(p, installDeps, { agent });

@@ -6,6 +6,7 @@ import { ok } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import { packBatch } from '../src/core/curator-io.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
+import { toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { parseCuratorModel } from '../src/core/model.js';
 import { RUNNER_RECORD_NAME } from '../src/core/runner-record.js';
@@ -59,7 +60,7 @@ async function modelOfCall(env: TestProject, programs: StandIns, runner: Runner)
   const flag = runner.agent === 'claude-code' ? '--model' : '-m';
   const tmp = realpathSync(mkdtempSync(join(homedir(), 'tmp-')));
   const run = runCurator({ p: env.project, batch: batch(), checkLaunch: () => ok(undefined) }, {
-    archive, runner, trusted: p => locateProgram(p, archive, runner.program, programs.path()),
+    archive, runner, trusted: p => toContractResult(locateProgram(p, archive, runner.program, { PATH: programs.path() })),
     env: () => ({ PATH: programs.path(), HOME: homedir(), TMPDIR: tmp }), limits: { runMs: 10_000, killMs: 2_000 },
   });
   good(await run.result);
