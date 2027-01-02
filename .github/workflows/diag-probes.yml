@@ -55,6 +55,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - run: node diag/probes/inherit.mjs
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
       - run: node --disable-warning=ExperimentalWarning diag/probes/flow.mjs
         timeout-minutes: 8
       - run: node --disable-warning=ExperimentalWarning diag/probes/flow2.mjs
