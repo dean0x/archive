@@ -132,13 +132,13 @@ if (windows) {
   icacls(shared, '/remove:g', '*S-1-5-11', '/q');
   say('shared: init after the right is gone', cli(inside, ['init']));
   icacls(shared, '/grant', '*S-1-5-11:(OI)(CI)M', '/q');
-  say('shared again: hook', hook(inside, session(inside, 'the cashew question', '33333333-3333-4333-8333-333333333333')));
+  say('shared again: hook', hook(inside, session(inside, 'the cashew question')));
   await sleep(4_000);
   say('shared again: files', files(join(inside, '.git', 'archive-store')));
   say('shared again: forget', cli(inside, ['forget', A]));
   say('shared again: remove', cli(inside, ['uninstall', '--purge']));
   icacls(shared, '/remove:g', '*S-1-5-11', '/q');
-  say('closed again: hook', hook(inside, join(home, '.claude', 'projects', inside.replaceAll(/[^A-Za-z0-9]/gu, '-'), '33333333-3333-4333-8333-333333333333.jsonl')));
+  say('closed again: hook', hook(inside, join(home, '.claude', 'projects', inside.replaceAll(/[^A-Za-z0-9]/gu, '-'), `${A}.jsonl`)));
   say('closed again: search finds it', await finds(inside, 'cashew'));
   say('closed again: remove', cli(inside, ['uninstall', '--purge']));
 

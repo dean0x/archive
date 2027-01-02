@@ -5,6 +5,7 @@ import { listSourceDir, statPath } from '../fsx.js';
 import type { SessionSource } from '../parser/session.js';
 import { sourceOwner } from './source-root.js';
 import type { RootCache } from './source-root.js';
+import { system } from '../system.js';
 
 const MAX_SUBAGENT_NAMES = 10_000;
 const MAX_SUBAGENT_SOURCES = 1_000;
@@ -56,7 +57,7 @@ function subagentSources(folderPath: string, sessionId: SessionId, requireAll: b
  * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`. If the only file of the
  * session has no `cwd` yet, the result is `no-cwd-yet`: Claude Code can still write it.
  */
-export function findSession(
+function findInFolders(
   p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options: LocateOptions = {},
 ): Result<LocatedSession | 'no-cwd-yet'> {
   const id = parseSessionId(sessionId);
@@ -94,6 +95,18 @@ export function findSession(
   }
   if (gitFailed) return err('GIT_FAILED');
   return noCwdYet && refusal === 'NOT_FOUND' ? ok('no-cwd-yet') : err(refusal);
+}
+
+/**
+ * `findInFolders`, and on Windows then a look in each other source folder. One folder there can have more than one name, and
+ * Claude Code names the source folder by the name that it got. The first `cwd` still decides who owns the session.
+ */
+export function findSession(...args: Parameters<typeof findInFolders>): ReturnType<typeof findInFolders> {
+  const [p, root, folders, ...rest] = args;
+  const found = findInFolders(...args);
+  if (!system.hasAccessList || found.ok || found.error.code !== 'NOT_FOUND') return found;
+  const names = listSourceDir(root, MAX_SUBAGENT_NAMES);
+  return names.ok ? findInFolders(p, root, names.value.filter(name => !folders.includes(name)), ...rest) : found;
 }
 
 /** `findSession` for a caller that needs the sources now: a session with no `cwd` yet is `NOT_A_PROJECT`. */
